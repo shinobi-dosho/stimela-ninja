@@ -18,8 +18,8 @@ from shinobi.backends import registered_backend_names
 from shinobi.backends._stream import TeardownIncomplete, install_signal_handlers, terminate_all
 from shinobi.clickutil import build_options, input_files_argument, resolve_inputs
 from shinobi.config import AppConfig
-from shinobi.dag import graph_nodes, render_dag
-from shinobi.dataset_access import DatasetAccessError, resolve_scope_dataset_accesses, scope_has_dataset_contract
+from shinobi.dag import graph_nodes, render_dag, render_step
+from shinobi.dataset_access import resolve_scope_dataset_accesses, scope_has_dataset_contract
 from shinobi.backends._stream import set_capture_limits
 from shinobi.logsetup import setup_file_logging
 from shinobi.exceptions import ShinobiError
@@ -34,10 +34,9 @@ from shinobi.offload import (
     submit_slurm,
     submit_worker_slurm,
 )
-from shinobi.policies import build_argv
 from shinobi.storage import SharedStorageError
 from shinobi.steps.dispatch import _dispatch, _prepare_inputs
-from shinobi.steps.schema import Recipe, Scope, StepRef, paths_overlap
+from shinobi.steps.schema import Cab, Recipe, Scope, StepRef, paths_overlap
 
 
 @click.group()
@@ -524,9 +523,9 @@ def _run_remote(
 @click.option(
     "--dryrun",
     is_flag=True,
-    help="Show what would run as a graph, without actually running it.",
+    help="Show what would run, without running it: a recipe's graph, or a single step's command line or function call.",
 )
-@click.option("--dryrun-details", is_flag=True, help="Include parameter previews and filesystem access reasons; requires --dryrun.")
+@click.option("--dryrun-details", is_flag=True, help="For a recipe, include parameter previews and filesystem access reasons; requires --dryrun.")
 @click.option(
     "--cache-dir",
     "cache_dir",
@@ -724,6 +723,10 @@ def run(
 
     def _callback(_input_files=(), **kwargs):
         nonlocal scope
+        # Refused here rather than at resolution so `--help` still lists
+        # the scope's parameters.
+        if builder is None and func is None and not isinstance(scope, (Cab, Recipe)):
+            raise click.ClickException(f"{target!r} is a bare Scope with no function to run; target a Cab, Recipe, @shinobi.step or @shinobi.pystep")
         builder_origin = None
         if builder is not None:
             scope, arguments = _construct_builder(builder, resolve_inputs(builder.inputs_model, _input_files, kwargs))
@@ -741,14 +744,15 @@ def run(
                 except (RecipeGraphError, ValueError) as exc:
                     raise click.ClickException(str(exc)) from None
             else:
-                prepared = _prepare_inputs(scope, {**call_kwargs})
-                if scope_has_dataset_contract(scope):
-                    # As a recipe dry run does: refuse what the run would.
-                    try:
+                try:
+                    prepared = _prepare_inputs(scope, {**call_kwargs})
+                    if scope_has_dataset_contract(scope):
+                        # As a recipe dry run does: refuse what the run would.
                         resolve_scope_dataset_accesses(scope, prepared, workspace=Path.cwd())
-                    except DatasetAccessError as exc:
-                        raise click.ClickException(str(exc)) from None
-                click.echo(" ".join(build_argv(scope, prepared)))
+                    preview = render_step(scope, func, prepared)
+                except ShinobiError as exc:
+                    raise click.ClickException(str(exc)) from None
+                click.echo(preview)
             return
 
         backend = ctx.meta.get("backend_override")

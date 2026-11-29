@@ -166,6 +166,25 @@ stays symbolic. Previews do not execute steps or evaluate default factories:
 A nested recipe is validated together with its parent, so a mis-wired
 sub-recipe fails the dry run rather than the real one.
 
+A single-step target has no graph. A ``Cab`` target prints its cab's command
+line. For a ``@shinobi.step`` function bound to a cab, that is still the cab's
+command line, not a promise of what the function will run. A ``@pystep`` or
+other function step without a cab prints the function and its validated
+inputs as a call, with long values abbreviated:
+
+.. code-block:: console
+
+    $ ninja run plain.py:greet --text hi --dryrun
+    plain.greet(text='hi')
+
+Unlike a recipe preview, the dry run validates the inputs, so their default
+factories run, and plans the target's declared strict ``MeasurementSetV2``
+dataset accesses. Invalid inputs, an unsupported cab flavour or a refused
+dataset access plan fail it as they would the run. Route- and
+backend-specific refusals, backend selection and availability, and the image
+and venv are checked only at run time. ``--dryrun-details`` adds nothing for a
+single step.
+
 Add ``--cache-dir DIR`` / ``--no-cache`` to control step-level result caching
 (a step must also opt in via its own ``Scope.cache``, an enclosing recipe's,
 or ``AppConfig.cache.enabled`` -- these flags alone don't turn caching on).

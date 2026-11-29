@@ -183,6 +183,149 @@ def test_run_cab_target_dryrun_shows_argv_and_does_not_execute(monkeypatch):
     assert "--text" in result.output
 
 
+PYSTEP_PLAIN = """
+from shinobi import pystep
+
+
+@pystep()
+def greet(text: str) -> None:
+    raise RuntimeError("dry run executed the pystep")
+"""
+
+PYSTEP_GREET = """
+from pydantic import Field
+
+from shinobi import pystep
+
+
+@pystep()
+def greet(text: str, count: int = Field(default=1, gt=0)) -> None:
+    raise RuntimeError("dry run executed the pystep")
+"""
+
+CAB_GREET = """
+from pydantic import BaseModel, Field
+
+from shinobi import Cab
+
+
+class In(BaseModel):
+    count: int = Field(default=1, gt=0)
+
+
+class Out(BaseModel):
+    pass
+
+
+greet = Cab(name="greet", command="/bin/echo", inputs_model=In, outputs_model=Out)
+"""
+
+
+def _write_target(tmp_path, request, source):
+    # `_resolve_target` registers a file target under its stem in
+    # sys.modules, so each test gets its own.
+    stem = "target_" + "".join(c if c.isalnum() else "_" for c in request.node.name)
+    module = tmp_path / f"{stem}.py"
+    module.write_text(source)
+    return module
+
+
+@pytest.mark.parametrize("details", [[], ["--dryrun-details"]])
+def test_run_pystep_dryrun_previews_the_call_without_running_it(tmp_path, request, monkeypatch, details):
+    monkeypatch.setattr("shinobi.cli._dispatch", lambda *args, **kwargs: pytest.fail("dry-run dispatched the pystep"))
+    module = _write_target(tmp_path, request, PYSTEP_PLAIN)
+    result = CliRunner().invoke(main, ["run", f"{module}:greet", "--text", "hi", "--dryrun", *details])
+    assert result.exit_code == 0, result.output
+    assert result.output == f"{module.stem}.greet(text='hi')\n"
+
+
+@pytest.mark.parametrize(("source", "extra"), [(PYSTEP_GREET, ["--text", "hi"]), (CAB_GREET, [])], ids=["pystep", "cab"])
+def test_run_single_step_dryrun_refuses_invalid_inputs_cleanly(tmp_path, request, source, extra):
+    module = _write_target(tmp_path, request, source)
+    result = CliRunner().invoke(main, ["run", f"{module}:greet", *extra, "--count", "-1", "--dryrun"])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, SystemExit)
+    assert "Error: " in result.output
+    assert "parameter validation failed" in result.output
+
+
+@pytest.mark.parametrize("dryrun", [[], ["--dryrun"]], ids=["run", "dryrun"])
+def test_run_python_flavour_cab_is_refused_cleanly(tmp_path, request, monkeypatch, dryrun):
+    module = _write_target(
+        tmp_path,
+        request,
+        "from pydantic import BaseModel\n"
+        "from shinobi import Cab\n"
+        "class Empty(BaseModel): pass\n"
+        "pycab = Cab(name='pycab', command='mod.func', flavour='python', inputs_model=Empty, outputs_model=Empty)\n",
+    )
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(main, ["run", f"{module}:pycab", *dryrun])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, SystemExit)
+    assert "Error: cab 'pycab' has flavour 'python'" in result.output
+
+
+BARE_SCOPE = """
+from pydantic import BaseModel
+
+from shinobi.steps.schema import Scope
+
+
+class In(BaseModel):
+    text: str = "x"
+
+
+class Out(BaseModel):
+    pass
+
+
+bare = Scope(name="bare", inputs_model=In, outputs_model=Out)
+"""
+
+
+@pytest.mark.parametrize("dryrun", [[], ["--dryrun"]], ids=["run", "dryrun"])
+def test_run_bare_scope_without_a_function_is_refused(tmp_path, request, monkeypatch, dryrun):
+    module = _write_target(tmp_path, request, BARE_SCOPE)
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(main, ["run", f"{module}:bare", *dryrun])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, SystemExit)
+    assert "Error: " in result.output
+    assert "is a bare Scope with no function to run" in result.output
+
+
+def test_run_bare_scope_help_still_lists_its_parameters(tmp_path, request):
+    module = _write_target(tmp_path, request, BARE_SCOPE)
+    result = CliRunner().invoke(main, ["run", f"{module}:bare", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "--text" in result.output
+    assert "bare Scope" not in result.output
+
+
+def test_run_step_function_bound_to_a_cab_dryrun_shows_the_cab_argv(tmp_path, request, monkeypatch):
+    # Documented behaviour: the preview is the cab's command line, not what
+    # the orchestration function would do with it. The body must not run.
+    monkeypatch.setattr("shinobi.cli._dispatch", lambda *args, **kwargs: pytest.fail("dry-run dispatched the step"))
+    module = _write_target(
+        tmp_path,
+        request,
+        "from pydantic import BaseModel\n"
+        "import shinobi\n"
+        "from shinobi import Cab\n"
+        "class In(BaseModel):\n"
+        "    text: str = 'x'\n"
+        "class Out(BaseModel): pass\n"
+        "echo = Cab(name='echo', command='/bin/echo', inputs_model=In, outputs_model=Out)\n"
+        "@shinobi.step(echo)\n"
+        "def wrapped(ctx):\n"
+        "    raise RuntimeError('orchestration body ran')\n",
+    )
+    result = CliRunner().invoke(main, ["run", f"{module}:wrapped", "--text", "hi", "--dryrun"])
+    assert result.exit_code == 0, result.output
+    assert result.output == "/bin/echo --text hi\n"
+
+
 def test_run_recipe_target_dryrun_shows_declared_graph():
     result = CliRunner().invoke(main, ["run", f"{FIXTURES}:chained", "--dryrun"])
     assert result.exit_code == 0, result.output
