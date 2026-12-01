@@ -7,6 +7,13 @@ from shinobi.exceptions import UnsupportedFlavourError
 from shinobi.products import product_argv_value
 
 
+def is_executable_flavour(cab) -> bool:
+    """Whether `build_argv` can format `cab`: the one flavour rule that
+    every refusal (dispatch, recipe planning, offload, dataset routes) uses.
+    """
+    return cab.flavour in EXECUTABLE_FLAVOURS
+
+
 def require_executable_flavour(cab) -> None:
     """Refuse a cab whose flavour has no argv, before any inputs exist.
 
@@ -18,7 +25,7 @@ def require_executable_flavour(cab) -> None:
     Raises:
         UnsupportedFlavourError: If `cab.flavour` is not executable.
     """
-    if cab.flavour not in EXECUTABLE_FLAVOURS:
+    if not is_executable_flavour(cab):
         raise UnsupportedFlavourError(
             f"cab '{cab.name}' has flavour '{cab.flavour}', which Dosho doesn't "
             f"execute (only {sorted(EXECUTABLE_FLAVOURS)} today) -- its `command` "
@@ -30,16 +37,20 @@ def require_executable_steps(scope, func=None) -> None:
     """Refuse a declared step that would run an unexecutable cab.
 
     A `Cab` with no function runs its own argv, so its flavour is checked.
-    A `Recipe` is walked recursively, checking each step that runs its cab
-    directly. A step with an orchestration function is opaque: the function
-    may never run the cab, so `_run_cab` refuses it only if it does.
+    A `Recipe` with no function is walked recursively. A step with an
+    orchestration function, bound to a cab or a recipe, is opaque: the
+    function may never run its scope, so it is not checked here, and
+    `_run_cab`/`_run_recipe` refuse the scope only if the function runs it.
 
     Raises:
-        UnsupportedFlavourError: Naming the offending step and recipe.
+        UnsupportedFlavourError: Naming the offending step and its recipe,
+            in the scheduler's ``step ... in recipe ... failed:`` form.
     """
     from shinobi.steps.schema import Cab, Recipe
 
-    if isinstance(scope, Cab) and func is None:
+    if func is not None:
+        return
+    if isinstance(scope, Cab):
         require_executable_flavour(scope)
     elif isinstance(scope, Recipe):
         for ref in scope.steps:
@@ -48,7 +59,7 @@ def require_executable_steps(scope, func=None) -> None:
             except UnsupportedFlavourError as exc:
                 if isinstance(ref.step, Recipe):
                     raise
-                raise UnsupportedFlavourError(f"step '{ref.name}' in recipe '{scope.name}': {exc}") from exc
+                raise UnsupportedFlavourError(f"step '{ref.name}' in recipe '{scope.name}' failed: {exc}") from exc
 
 
 def build_argv(cab, resolved):
@@ -60,4 +71,4 @@ def build_argv(cab, resolved):
         raise UnsupportedFlavourError(str(exc)) from exc
 
 
-__all__ = ["build_argv", "EXECUTABLE_FLAVOURS", "require_executable_flavour", "require_executable_steps"]
+__all__ = ["build_argv", "EXECUTABLE_FLAVOURS", "is_executable_flavour", "require_executable_flavour", "require_executable_steps"]

@@ -166,9 +166,10 @@ stays symbolic. Previews do not execute steps or evaluate default factories:
 A nested recipe is validated together with its parent, so a mis-wired
 sub-recipe fails the dry run rather than the real one. The same holds for a
 step that runs a cab with an unsupported flavour, at any depth: the dry run
-refuses it, and the real run refuses it before any step starts. A step whose
-``@shinobi.step`` function is bound to such a cab is refused only if the
-function runs the cab.
+refuses it, and the real run refuses it before any step starts. A step with
+its own function, bound to a cab or to a recipe, is opaque to that check: it
+is refused only if the function runs its cab or recipe, and then before any
+of that recipe's steps start.
 
 A single-step target has no graph. A ``Cab`` target prints its cab's command
 line. For a ``@shinobi.step`` function bound to a cab, that is still the cab's

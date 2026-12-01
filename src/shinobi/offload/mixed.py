@@ -47,7 +47,7 @@ def freeze_mixed(recipe, inputs, *, config, workspace, code_roots=(), include_mo
     """Capture a recursively constructed graph without rebuilding it on nodes."""
     from shinobi.fits_access import scope_tree_has_fits_contract
     from shinobi.dataset_access import scope_tree_has_dataset_contract
-    from shinobi.policies import EXECUTABLE_FLAVOURS
+    from shinobi.policies import is_executable_flavour
 
     _reject_mixed_loops(recipe)
     build_graph(recipe)
@@ -67,7 +67,7 @@ def freeze_mixed(recipe, inputs, *, config, workspace, code_roots=(), include_mo
             raise BundleError("mixed allocation loop boundaries are not yet supported")
         if ref.func is not None and not isinstance(ref.func, PystepCallable):
             raise BundleError(f"{ref.name}: arbitrary orchestration cannot be frozen")
-        if isinstance(scope, Cab) and scope.flavour not in EXECUTABLE_FLAVOURS:
+        if isinstance(scope, Cab) and not is_executable_flavour(scope):
             raise BundleError(f"{ref.name}: unsupported cab flavour {scope.flavour!r}")
         if not isinstance(scope, (Cab, Recipe)) and not isinstance(ref.func, PystepCallable):
             raise BundleError(f"{ref.name}: opaque scope has no supported executable")
