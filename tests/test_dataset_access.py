@@ -514,22 +514,40 @@ simulate = Cab(
 )
 """
 
+SINGLE_CREATE_PYSTEP_MODULE = """
+from shinobi import DatasetAccess, MeasurementSetV2
+from shinobi.steps.pyfunc import pystep
 
-def test_single_step_dryrun_refuses_a_create_outside_the_workspace(tmp_path, monkeypatch):
+
+@pystep(dataset_accesses=[DatasetAccess(field="ms", mode="create")])
+def simulate(ms: MeasurementSetV2) -> None:
+    raise RuntimeError("dry run executed the pystep")
+"""
+
+
+@pytest.mark.parametrize(
+    ("stem", "source", "option"),
+    [("pipeline_cab", SINGLE_CREATE_MODULE, "--target"), ("pipeline_pystep", SINGLE_CREATE_PYSTEP_MODULE, "--ms")],
+    ids=["cab", "pystep"],
+)
+def test_single_step_dryrun_refuses_a_create_outside_the_workspace(tmp_path, monkeypatch, stem, source, option):
     from click.testing import CliRunner
 
     from shinobi.cli import main
 
-    module = tmp_path / "pipeline.py"
-    module.write_text(SINGLE_CREATE_MODULE)
+    module = tmp_path / f"{stem}.py"
+    module.write_text(source)
     workspace = tmp_path / "runs"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
     runner = CliRunner()
-    outside = runner.invoke(main, ["run", f"{module}:simulate", "--target", str(tmp_path / "new.ms"), "--dryrun"])
+    outside = runner.invoke(main, ["run", f"{module}:simulate", option, str(tmp_path / "new.ms"), "--dryrun"])
     assert outside.exit_code != 0
+    assert isinstance(outside.exception, SystemExit)
+    assert "Error: " in outside.output
     assert "outside the workspace" in outside.output
-    assert runner.invoke(main, ["run", f"{module}:simulate", "--target", "new.ms", "--dryrun"]).exit_code == 0
+    inside = runner.invoke(main, ["run", f"{module}:simulate", option, "new.ms", "--dryrun"])
+    assert inside.exit_code == 0, inside.output
 
 
 def test_mutating_dataset_scatter_and_nested_recipe_are_bounded_refusals(tmp_path):
