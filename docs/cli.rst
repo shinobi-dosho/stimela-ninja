@@ -164,7 +164,11 @@ stays symbolic. Previews do not execute steps or evaluate default factories:
     $ ninja run myrecipe.py:selfcal --ms data.ms --dryrun --dryrun-details
 
 A nested recipe is validated together with its parent, so a mis-wired
-sub-recipe fails the dry run rather than the real one.
+sub-recipe fails the dry run rather than the real one. The same holds for a
+step that runs a cab with an unsupported flavour, at any depth: the dry run
+refuses it, and the real run refuses it before any step starts. A step whose
+``@shinobi.step`` function is bound to such a cab is refused only if the
+function runs the cab.
 
 A single-step target has no graph. A ``Cab`` target prints its cab's command
 line. For a ``@shinobi.step`` function bound to a cab, that is still the cab's
@@ -357,7 +361,9 @@ venv steps by their original venv).
 
 ``--target 'path/to/file.py:name'`` overrides the recorded target -- required
 for manifests that don't record one, such as runs launched programmatically
-rather than via ``ninja run``.
+rather than via ``ninja run``. As with ``ninja run``, a target must be a
+``Cab``, ``Recipe``, ``@shinobi.step`` or ``@shinobi.pystep``; a bare
+``Scope`` with no function is refused.
 
 The recorded backend is used by default; the global ``ninja --backend`` flag
 overrides it (the escape hatch when the recorded backend doesn't exist on the

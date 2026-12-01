@@ -264,6 +264,14 @@ def _resolve_target(target: str):
         raise click.ClickException(f"invalid target definition {target!r}:\n{exc}") from None
 
 
+def _require_runnable(target: str, scope: Scope, func) -> None:
+    """Refuse a resolved target that has nothing to run: a bare `Scope`
+    that is neither a `Cab` nor a `Recipe` and carries no function.
+    """
+    if func is None and not isinstance(scope, (Cab, Recipe)):
+        raise click.ClickException(f"{target!r} is a bare Scope with no function to run; target a Cab, Recipe, @shinobi.step or @shinobi.pystep")
+
+
 def _builder_options(builder, ctx):
     """Check generated spellings against each other and actual outer controls."""
     options = build_options(builder.inputs_model, enforce_required=False)
@@ -725,8 +733,8 @@ def run(
         nonlocal scope
         # Refused here rather than at resolution so `--help` still lists
         # the scope's parameters.
-        if builder is None and func is None and not isinstance(scope, (Cab, Recipe)):
-            raise click.ClickException(f"{target!r} is a bare Scope with no function to run; target a Cab, Recipe, @shinobi.step or @shinobi.pystep")
+        if builder is None:
+            _require_runnable(target, scope, func)
         builder_origin = None
         if builder is not None:
             scope, arguments = _construct_builder(builder, resolve_inputs(builder.inputs_model, _input_files, kwargs))
@@ -741,7 +749,7 @@ def run(
             if isinstance(scope, Recipe):
                 try:
                     click.echo(render_dag(graph_nodes(scope, call_kwargs, workspace=Path.cwd()), details=dryrun_details, width=shutil.get_terminal_size((120, 24)).columns))
-                except (RecipeGraphError, ValueError) as exc:
+                except (RecipeGraphError, ValueError, ShinobiError) as exc:
                     raise click.ClickException(str(exc)) from None
             else:
                 try:
@@ -881,6 +889,7 @@ def replay(ctx: click.Context, run_manifest: str, target_override: str | None, a
         scope, func = obj, None
     else:
         raise click.ClickException(f"{target!r} is neither a Cab, Recipe, nor a @shinobi.step function")
+    _require_runnable(target, scope, func)
 
     try:
         scope = apply_manifest_pins(scope, manifest.root)

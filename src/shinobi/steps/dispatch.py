@@ -44,7 +44,7 @@ from shinobi.snapshots import SnapshotGuard, announce_run, eligible_fields, get_
 from shinobi.config import AppConfig
 from shinobi.exceptions import BackendError, CabRunError, DatasetLifecycleUnavailableError, DatasetLifecycleViolationError, ParameterError, ShinobiError, StepError
 from shinobi.graph import build_graph
-from shinobi.policies import build_argv
+from shinobi.policies import build_argv, require_executable_flavour, require_executable_steps
 from shinobi.resources import Budget, Resources
 from shinobi.results import BackendRun, StepResult, explain_returncode
 from shinobi.sandbox import (
@@ -1128,6 +1128,9 @@ def _dispatch(
     from shinobi.derived import validate_derived_read_scope
 
     validate_derived_read_scope(scope)
+    # Before any claim, lifecycle, cache or filesystem work: a cab that can
+    # never run must not get as far as deleting or creating anything.
+    require_executable_steps(scope, func)
     from shinobi.fits_access import FITS_KINDS
     from shinobi.datasets import dataset_declarations as discover_datasets
     from shinobi.products import framework_type
@@ -2294,6 +2297,10 @@ def _run_cab(
     planned_inputs: BaseModel | dict[str, Any] | _ProductReservations | None = None,
     product_captures: dict[int, tuple[StepResult, list[str] | None]] | None = None,
 ) -> StepResult:
+    # `build_argv` would refuse this too, but only after the sandbox, stale
+    # output clearing and parent creation below. `ctx.run()` from a bound
+    # function reaches here without `_dispatch`'s planning-time refusal.
+    require_executable_flavour(cab)
     # Sandboxed run (shinobi.sandbox): the tool's cwd is a private scratch
     # dir; path-typed inputs are anchored back at the workspace so the tool
     # still reads/mutates the caller's real files. argv and the backend's

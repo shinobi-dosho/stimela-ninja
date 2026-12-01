@@ -69,10 +69,13 @@ backend shells out via `subprocess.run(argv_list, ...)` with a **list**
 `shinobi.policies.build_argv()` explicitly rejects any cab whose `flavour`
 isn't `"binary"` with `UnsupportedFlavourError`, *before* argv is ever built
 — so a non-executable `command` can never reach subprocess as `argv[0]` in
-the first place, let alone be interpreted as code. This check runs even
-during `ninja run --dryrun` (it's in `build_argv()`, which dispatch always
-calls before touching the backend), so a recipe hitting an
-unsupported-flavour cab is reported clearly rather than silently mishandled.
+the first place, let alone be interpreted as code. Dispatch makes the same
+refusal earlier, through `shinobi.policies.require_executable_flavour()`,
+before it clears stale outputs, creates a sandbox or touches the backend.
+`require_executable_steps()` applies it to every step of a recipe that runs
+its cab directly, before the first step starts and during
+`ninja run --dryrun`, so a recipe hitting an unsupported-flavour cab is
+reported clearly rather than silently mishandled.
 
 If proper support for a code-carrying flavour is ever added: don't
 `eval()`/`exec()` the embedded string in-process. The safe shape is to write

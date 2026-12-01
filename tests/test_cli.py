@@ -266,6 +266,67 @@ def test_run_python_flavour_cab_is_refused_cleanly(tmp_path, request, monkeypatc
     assert "Error: cab 'pycab' has flavour 'python'" in result.output
 
 
+PYTHON_FLAVOUR_RECIPE = """
+from pydantic import BaseModel
+
+from shinobi import Cab, Recipe
+
+
+class Empty(BaseModel):
+    pass
+
+
+first = Cab(name="first", command="true", backend="record", inputs_model=Empty, outputs_model=Empty)
+pycab = Cab(name="pycab", command="mod.func", flavour="python", inputs_model=Empty, outputs_model=Empty)
+
+# max_workers=1 runs steps in declaration order, so without an up-front
+# refusal "first" would run before "py" failed.
+rec = Recipe(name="rec", inputs_model=Empty, outputs_model=Empty, max_workers=1)
+rec.add_step("first", first)
+rec.add_step("py", pycab)
+
+inner = Recipe(name="inner", inputs_model=Empty, outputs_model=Empty)
+inner.add_step("py", pycab)
+outer = Recipe(name="outer", inputs_model=Empty, outputs_model=Empty, max_workers=1)
+outer.add_step("first", first)
+outer.add_step("sub", inner)
+
+bound = Recipe(name="bound", inputs_model=Empty, outputs_model=Empty)
+
+
+@bound.step(pycab)
+def py(ctx):
+    return None
+"""
+
+
+@pytest.mark.parametrize("dryrun", [[], ["--dryrun"]], ids=["run", "dryrun"])
+@pytest.mark.parametrize(("name", "where"), [("rec", "rec"), ("outer", "inner")], ids=["top-level", "nested"])
+def test_run_recipe_with_a_python_flavour_step_is_refused_before_any_step(tmp_path, request, monkeypatch, dryrun, name, where):
+    from shinobi.backends.recording import RecordingBackend
+    from shinobi.steps import register_step_backend
+
+    recorder = RecordingBackend()
+    register_step_backend("record", recorder)
+    module = _write_target(tmp_path, request, PYTHON_FLAVOUR_RECIPE)
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(main, ["run", f"{module}:{name}", *dryrun])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, SystemExit)
+    assert f"Error: step 'py' in recipe '{where}': cab 'pycab' has flavour 'python'" in result.output
+    assert not recorder.calls, "a step ran before the refusal"
+
+
+def test_run_recipe_dryrun_leaves_a_bound_function_step_to_run_time(tmp_path, request, monkeypatch):
+    # The function is opaque: it may never run its cab, so planning cannot
+    # refuse it. `_run_cab` refuses it if it does.
+    module = _write_target(tmp_path, request, PYTHON_FLAVOUR_RECIPE)
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(main, ["run", f"{module}:bound", "--dryrun"])
+    assert result.exit_code == 0, result.output
+    assert "py" in result.output
+
+
 BARE_SCOPE = """
 from pydantic import BaseModel
 
