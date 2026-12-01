@@ -15,6 +15,9 @@ are unique among siblings, and an edge or note only ever connects siblings,
 so each scope's drawing is unambiguous. A qualified name (`sub.a`) would not be: step
 names are free strings, and `Recipe.add_loop` itself declares dotted ones
 (`selfcal.3.image`) that a nested path could spell identically.
+
+A single-step target (a `Cab` or a function step) has no graph;
+`render_step` previews the command line or function call it would invoke.
 """
 
 from __future__ import annotations
@@ -26,7 +29,7 @@ from typing import Any
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from shinobi.steps.schema import Recipe
+    from shinobi.steps.schema import Recipe, Scope
 
 
 @dataclass
@@ -170,6 +173,34 @@ def _display_value(value: Any) -> str:
     preview.maxstring = 80
     preview.maxother = 80
     return preview.repr(value).replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+
+def render_step(scope: "Scope", func: Any, prepared: dict[str, Any]) -> str:
+    """Preview what a single, non-recipe step would invoke.
+
+    A `Cab` renders its own argv, joined by spaces, even when `func` wraps
+    it: for a `@shinobi.step` function bound to a cab that is the cab's
+    command line, not a promise of what the function will run.
+    `UnsupportedFlavourError` propagates for a flavour that has no argv.
+
+    Any other scope requires `func` (a `ValueError` otherwise) and renders as
+    a call of that function (unwrapping a `@pystep` adapter) with the
+    validated inputs as keyword arguments, each value bounded like a recipe
+    dry run's parameter previews.
+    """
+    from shinobi.policies import build_argv
+    from shinobi.steps.schema import Cab
+
+    if isinstance(scope, Cab):
+        return " ".join(build_argv(scope, prepared))
+    if func is None:
+        raise ValueError(f"scope {scope.name!r} is not a Cab and has no function to preview")
+    target = getattr(func, "__wrapped__", func)
+    name = getattr(target, "__qualname__", None) or getattr(target, "__name__", None) or type(target).__name__
+    module = getattr(target, "__module__", None)
+    label = f"{module}.{name}" if module else name
+    arguments = ", ".join(f"{key}={_display_value(value)}" for key, value in prepared.items())
+    return f"{label}({arguments})"
 
 
 def _wired_products(ref, *, details: bool = False) -> tuple[str, ...]:

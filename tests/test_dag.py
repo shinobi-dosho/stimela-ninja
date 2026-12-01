@@ -1,10 +1,11 @@
 import pytest
 from pydantic import BaseModel
 
-from shinobi.dag import TraceStep, graph_nodes, render_dag
+from shinobi.dag import TraceStep, graph_nodes, render_dag, render_step
+from shinobi.exceptions import UnsupportedFlavourError
 from shinobi.graph import RecipeGraphError
 from shinobi.resources import Resources
-from shinobi.steps.schema import Cab, InputRef, OutputRef, Recipe, StepRef
+from shinobi.steps.schema import Cab, InputRef, OutputRef, Recipe, Scope, StepRef
 
 
 class In(BaseModel):
@@ -582,3 +583,55 @@ def test_scatter_preview_bounds_long_values_and_escapes_newlines():
     assert "first\\nsecond" in rendered
     assert "..." in rendered
     assert max(map(len, rendered.splitlines())) < 200
+
+
+# -- render_step: a single, non-recipe step's preview --
+
+
+def test_render_step_for_a_cab_joins_its_argv():
+    from shinobi.policies import build_argv
+
+    cab = Cab(name="echo", command="/bin/echo", inputs_model=In, outputs_model=OkOut)
+    prepared = {"name": "hello"}
+    assert render_step(cab, None, prepared) == " ".join(build_argv(cab, prepared))
+
+
+def test_render_step_for_a_pystep_is_one_bounded_call_line():
+    from shinobi.steps.pyfunc import pystep
+
+    @pystep()
+    def combine(values: list[int], label: str) -> None:
+        pass
+
+    rendered = render_step(combine.step, combine.func, {"values": list(range(100)), "label": "first\nsecond" + "x" * 1000})
+    assert rendered.startswith(f"{__name__}.{combine.func.__wrapped__.__qualname__}(values=[0, 1, 2, 3, 4, ...], label='first\\nsecond")
+    assert rendered.endswith(")")
+    assert "\n" not in rendered
+    assert len(rendered) < 300
+
+
+def _manual_func(ctx):
+    pass
+
+
+def test_render_step_for_a_manual_step_ref_names_its_function():
+    ref = StepRef(name="manual", step=Scope(name="manual", inputs_model=In, outputs_model=OkOut), func=_manual_func)
+    assert render_step(ref.step, ref.func, {"name": "x"}) == f"{__name__}._manual_func(name='x')"
+
+
+def test_render_step_refuses_a_python_flavour_cab():
+    cab = Cab(name="pycab", command="mod.func", flavour="python", inputs_model=In, outputs_model=OkOut)
+    with pytest.raises(UnsupportedFlavourError, match="has flavour 'python'"):
+        render_step(cab, None, {"name": "x"})
+
+
+def test_render_step_for_a_cab_wrapped_in_a_function_still_shows_the_cab_argv():
+    from shinobi.policies import build_argv
+
+    cab = Cab(name="echo", command="/bin/echo", inputs_model=In, outputs_model=OkOut)
+    assert render_step(cab, _manual_func, {"name": "x"}) == " ".join(build_argv(cab, {"name": "x"}))
+
+
+def test_render_step_requires_a_function_for_a_non_cab_scope():
+    with pytest.raises(ValueError, match="not a Cab and has no function"):
+        render_step(Scope(name="bare", inputs_model=In, outputs_model=OkOut), None, {"name": "x"})
