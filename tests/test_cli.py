@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 
 import pytest
@@ -264,6 +265,122 @@ def test_run_python_flavour_cab_is_refused_cleanly(tmp_path, request, monkeypatc
     assert result.exit_code != 0
     assert isinstance(result.exception, SystemExit)
     assert "Error: cab 'pycab' has flavour 'python'" in result.output
+
+
+PYTHON_FLAVOUR_RECIPE = """
+from pydantic import BaseModel
+
+from shinobi import Cab, Recipe
+from shinobi.results import StepResult
+
+
+class Empty(BaseModel):
+    pass
+
+
+first = Cab(name="first", command="true", backend="record", inputs_model=Empty, outputs_model=Empty)
+pycab = Cab(name="pycab", command="mod.func", flavour="python", inputs_model=Empty, outputs_model=Empty)
+
+# max_workers=1 runs steps in declaration order, so without an up-front
+# refusal "first" would run before "py" failed.
+rec = Recipe(name="rec", inputs_model=Empty, outputs_model=Empty, max_workers=1)
+rec.add_step("first", first)
+rec.add_step("py", pycab)
+
+inner = Recipe(name="inner", inputs_model=Empty, outputs_model=Empty)
+inner.add_step("py", pycab)
+outer = Recipe(name="outer", inputs_model=Empty, outputs_model=Empty, max_workers=1)
+outer.add_step("first", first)
+outer.add_step("sub", inner)
+
+# Functions are opaque: each binds a python-flavour cab or a recipe holding
+# one, and only some of them run it.
+bound = Recipe(name="bound", inputs_model=Empty, outputs_model=Empty)
+
+
+@bound.step(pycab)
+def py(ctx):
+    return None  # falls back to ctx.run()
+
+
+skips = Recipe(name="skips", inputs_model=Empty, outputs_model=Empty)
+
+
+@skips.step(inner)
+def sub(ctx):
+    return StepResult(name="sub", returncode=0, inputs=Empty(), outputs=Empty())
+
+
+first_then_py = Recipe(name="first_then_py", inputs_model=Empty, outputs_model=Empty, max_workers=1)
+first_then_py.add_step("first", first)
+first_then_py.add_step("py", pycab)
+runs = Recipe(name="runs", inputs_model=Empty, outputs_model=Empty)
+
+
+@runs.step(first_then_py)
+def sub(ctx):  # noqa: F811 -- a second recipe's step of the same name
+    return ctx.run()
+"""
+
+
+@pytest.fixture
+def recorder():
+    from shinobi.backends.recording import RecordingBackend
+    from shinobi.steps import register_step_backend
+
+    recorder = RecordingBackend()
+    register_step_backend("record", recorder)
+    return recorder
+
+
+@pytest.mark.parametrize("dryrun", [[], ["--dryrun"]], ids=["run", "dryrun"])
+@pytest.mark.parametrize(("name", "where"), [("rec", "rec"), ("outer", "inner")], ids=["top-level", "nested"])
+def test_run_recipe_with_a_python_flavour_step_is_refused_before_any_step(tmp_path, request, monkeypatch, recorder, dryrun, name, where):
+    module = _write_target(tmp_path, request, PYTHON_FLAVOUR_RECIPE)
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(main, ["run", f"{module}:{name}", *dryrun])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, SystemExit)
+    assert f"Error: step 'py' in recipe '{where}' failed: cab 'pycab' has flavour 'python'" in result.output
+    assert not recorder.calls, "a step ran before the refusal"
+
+
+@pytest.mark.parametrize(("name", "steps"), [("bound", ["py"]), ("skips", ["sub", "py"]), ("runs", ["sub", "first", "py"])])
+def test_run_recipe_dryrun_leaves_function_bound_steps_to_run_time(tmp_path, request, monkeypatch, name, steps):
+    from shinobi.dag import graph_nodes
+
+    module = _write_target(tmp_path, request, PYTHON_FLAVOUR_RECIPE)
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(main, ["run", f"{module}:{name}", "--dryrun"])
+    assert result.exit_code == 0, result.output
+    assert "has flavour" not in result.output
+    scope = getattr(sys.modules[module.stem], name)
+    assert [node.name for node in graph_nodes(scope, {})] == steps
+
+
+def test_run_recipe_whose_function_skips_a_python_flavour_recipe_succeeds(tmp_path, request, monkeypatch, recorder):
+    module = _write_target(tmp_path, request, PYTHON_FLAVOUR_RECIPE)
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(main, ["run", f"{module}:skips"])
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [
+        ("bound", "step 'py' in recipe 'bound' failed: cab 'pycab' has flavour 'python'"),
+        ("runs", "step 'sub' in recipe 'runs' failed: step 'py' in recipe 'first_then_py' failed: cab 'pycab' has flavour 'python'"),
+    ],
+)
+def test_run_function_that_runs_a_python_flavour_scope_is_refused_before_its_steps(tmp_path, request, monkeypatch, recorder, name, message):
+    # `runs` reaches `_run_recipe` through ctx.run(), skipping `_dispatch`'s
+    # check; "first" must still not run.
+    module = _write_target(tmp_path, request, PYTHON_FLAVOUR_RECIPE)
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(main, ["run", f"{module}:{name}"])
+    assert result.exit_code != 0
+    assert f"Error: {message}" in result.output
+    assert not recorder.calls, "a step ran before the refusal"
 
 
 BARE_SCOPE = """

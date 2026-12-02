@@ -246,6 +246,25 @@ def test_replay_invalid_manifest_inputs_error(tmp_path, recipe_file, recorder):
     assert not recorder.calls
 
 
+def test_replay_refuses_a_bare_scope_target(tmp_path, recipe_file, recorder):
+    bare = tmp_path / "replay_bare.py"
+    bare.write_text(
+        "from pydantic import BaseModel\n"
+        "from shinobi.steps.schema import Scope\n"
+        "class I(BaseModel):\n"
+        "    x: int = 0\n"
+        "class O(BaseModel):\n"
+        "    pass\n"
+        "bare = Scope(name='bare', inputs_model=I, outputs_model=O)\n"
+    )
+    mpath = _write(_manifest(recipe_file), tmp_path)
+    result = CliRunner().invoke(main, ["replay", str(mpath), "--target", f"{bare}:bare"])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, SystemExit)
+    assert f"Error: '{bare}:bare' is a bare Scope with no function to run" in result.output
+    assert not recorder.calls
+
+
 def test_replay_unreadable_manifest_errors(tmp_path, recorder):
     bad = tmp_path / "bad.run.json"
     bad.write_text("{not json")

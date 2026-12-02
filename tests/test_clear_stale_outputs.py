@@ -23,6 +23,7 @@ import pytest
 from pydantic import BaseModel
 
 import shinobi
+from shinobi.exceptions import UnsupportedFlavourError
 from shinobi.loaders import build_model
 from shinobi.sandbox import clear_stale_outputs
 from shinobi.steps.schema import Cab, ParamMeta, Scope
@@ -297,6 +298,28 @@ def test_the_config_switch_turns_the_whole_thing_off(workspace, monkeypatch):
 
     assert cab(backend="native", outputvis=outputvis).success
     assert not cab(backend="native", outputvis=outputvis).success
+
+
+@pytest.mark.parametrize("sandbox", [False, True])
+@pytest.mark.parametrize("bound", [False, True], ids=["cab", "bound-step"])
+def test_an_unexecutable_flavour_is_refused_before_anything_is_cleared_or_created(workspace, sandbox, bound):
+    """A cab that can never run must not delete the last product, or create
+    output parents or a sandbox, on its way to being refused. A bound
+    function that falls back to `ctx.run()` reaches `_run_cab` directly,
+    after the workspace claim an opaque function needs; that claim is the
+    only thing it may leave behind."""
+    cab = _mstransform_cab(Path("mod.func"), sandbox=sandbox).model_copy(update={"flavour": "python"})
+    target = shinobi.step(cab)(lambda ctx: None) if bound else cab
+    stale = _ms(workspace / "obs_mst.ms")
+    claim = {workspace / ".shinobi", workspace / ".shinobi" / "workspace-owner.json", workspace / ".shinobi" / "workspace-owner.json.lock"}
+    before = sorted(workspace.rglob("*"))
+
+    for outputvis in (stale, workspace / "new" / "obs_mst.ms"):
+        with pytest.raises(UnsupportedFlavourError, match="has flavour 'python'"):
+            target(backend="native", outputvis=outputvis)
+
+    assert (stale / "table.dat").read_text() == "rows"
+    assert sorted(path for path in workspace.rglob("*") if path not in claim) == before
 
 
 def test_pystep_write_paths_clears_the_stale_product(workspace):

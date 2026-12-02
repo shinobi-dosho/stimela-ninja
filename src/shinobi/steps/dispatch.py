@@ -44,7 +44,7 @@ from shinobi.snapshots import SnapshotGuard, announce_run, eligible_fields, get_
 from shinobi.config import AppConfig
 from shinobi.exceptions import BackendError, CabRunError, DatasetLifecycleUnavailableError, DatasetLifecycleViolationError, ParameterError, ShinobiError, StepError
 from shinobi.graph import build_graph
-from shinobi.policies import build_argv
+from shinobi.policies import build_argv, is_executable_flavour, require_executable_flavour, require_executable_steps
 from shinobi.resources import Budget, Resources
 from shinobi.results import BackendRun, StepResult, explain_returncode
 from shinobi.sandbox import (
@@ -251,7 +251,7 @@ def _dataset_execution_backends(scope: Scope, func: Callable | None, inherited: 
         if isinstance(current, Cab):
             if current_func is not None:
                 raise DatasetLifecycleUnavailableError(f"contained {format_name} execution refused: cab orchestration functions are not an ordinary dataset route")
-            if current.flavour != "binary":
+            if not is_executable_flavour(current):
                 raise DatasetLifecycleUnavailableError(f"contained {format_name} execution refused: cab flavour {current.flavour!r} is not the supported binary route")
         elif not isinstance(current_func, PystepCallable):
             raise DatasetLifecycleUnavailableError(
@@ -1128,6 +1128,9 @@ def _dispatch(
     from shinobi.derived import validate_derived_read_scope
 
     validate_derived_read_scope(scope)
+    # Before any claim, lifecycle, cache or filesystem work: a cab that can
+    # never run must not get as far as deleting or creating anything.
+    require_executable_steps(scope, func)
     from shinobi.fits_access import FITS_KINDS
     from shinobi.datasets import dataset_declarations as discover_datasets
     from shinobi.products import framework_type
@@ -2294,6 +2297,10 @@ def _run_cab(
     planned_inputs: BaseModel | dict[str, Any] | _ProductReservations | None = None,
     product_captures: dict[int, tuple[StepResult, list[str] | None]] | None = None,
 ) -> StepResult:
+    # `build_argv` would refuse this too, but only after the sandbox, stale
+    # output clearing and parent creation below. `ctx.run()` from a bound
+    # function reaches here without `_dispatch`'s planning-time refusal.
+    require_executable_flavour(cab)
     # Sandboxed run (shinobi.sandbox): the tool's cwd is a private scratch
     # dir; path-typed inputs are anchored back at the workspace so the tool
     # still reads/mutates the caller's real files. argv and the backend's
@@ -2717,6 +2724,10 @@ def _run_recipe(
     A recipe where nothing declares anything never builds one and schedules
     exactly as it always did.
     """
+    # As `_run_cab` does for a cab: a function-bound recipe's `ctx.run()`
+    # arrives here without `_dispatch`'s check, and none of its steps may
+    # start if one of them can never run.
+    require_executable_steps(recipe)
     config = config or AppConfig.load()  # resolve once; workers never call load()
     # Access planning is a pre-dispatch operation over the same declared
     # graph. Strict MSv2 execution is still refused by `_dispatch`; this

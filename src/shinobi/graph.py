@@ -29,7 +29,7 @@ import heapq
 import re
 from dataclasses import dataclass
 
-from shinobi.policies import EXECUTABLE_FLAVOURS
+from shinobi.policies import is_executable_flavour
 from shinobi.datasets import dataset_declarations
 from shinobi.steps.schema import Cab, InputRef, Mutability, OutputRef, Recipe, path_fields
 from shinobi.wranglers import parse_output_action
@@ -437,7 +437,7 @@ def check_offloadable(recipe: "Recipe", *, worker: bool = False, allow_dataset_p
         # rather than mis-run it (venv-in-sbatch is deliberately not built).
         if not worker and (scope.venv is not None or scope.backend == "venv"):
             reasons.append(f"step '{ref.name}' runs in a venv -- venv execution is not supported by offloaded engines in this version; run it locally")
-        if isinstance(scope, Cab) and scope.flavour not in EXECUTABLE_FLAVOURS:
+        if isinstance(scope, Cab) and not is_executable_flavour(scope):
             reasons.append(
                 f"step '{ref.name}' uses cab '{scope.name}' with flavour '{scope.flavour}' -- only "
                 "'binary' cabs compile to an argv an external engine can run (see dosho for real ports)"
