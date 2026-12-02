@@ -19,7 +19,7 @@
 ## Checklist
 
 - [ ] `pytest -q` passes locally
-- [ ] `ruff check src tests` is clean
+- [ ] `ruff check .` and `ruff format --check .` are clean
 - [ ] Docs updated if public API changed (`uv run sphinx-build -b html docs docs/_build/html`)
 - [ ] Added/updated tests for the change
 - [ ] I read [`CONTRIBUTING.md`](https://github.com/shinobi-dosho/stimela-ninja/blob/main/CONTRIBUTING.md) and this change is consistent with its
