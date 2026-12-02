@@ -61,8 +61,10 @@ Each simulation case stays together as one block. Scatter counts appear below
 step names, and wired product names appear below each block. Add `--dryrun-details` alongside `--dryrun` to inspect parameter
 previews and filesystem access reasons, including paths.
 
-`max_workers` limits concurrent recipe tasks; `threads` controls tool
-parallelism. Outputs go under
+`threads` controls tool parallelism. Each simulation, WSClean and DDFacet
+job declares `threads` CPUs and each CASA job one CPU, so the host's CPU count
+decides how many jobs run at once; `max_workers` (16 by default) is only an
+upper bound on concurrent tasks. Outputs go under
 `noise-products/<array>/dec<declination>/<single|continuum>/robust-<index>/`,
 where the index follows the order in `settings.yaml`. Each array/declination
 also has a `noise.ms` and a `products.json` inventory of its FITS files.

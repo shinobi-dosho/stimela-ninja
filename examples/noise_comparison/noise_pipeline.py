@@ -17,7 +17,7 @@ from typing import Annotated, Any
 import dosho
 from dosho import images
 from pydantic import BaseModel, Field, field_validator, model_validator
-from shinobi import DatasetAccess, DatasetMode, MSv2, Recipe, pystep, recipe_builder
+from shinobi import DatasetAccess, DatasetMode, FITSImage, MSv2, ProductMember, Recipe, pystep, recipe_builder
 from shinobi.steps.schema import OutputRef
 
 
@@ -51,7 +51,8 @@ class Settings(BaseModel):
     nchan: int = Field(default=4, ge=2)
     single_channel: int = Field(default=0, ge=0)
     threads: int = Field(default=2, ge=1)
-    max_workers: int = Field(default=2, ge=1)
+    # Declared CPU resources are the binding limit on concurrent tasks.
+    max_workers: int = Field(default=16, ge=1)
     # Used only by noise_slurm.py: site routing and resources for each case's
     # allocation, and the number of cases running at once.
     sbatch_opts: dict[str, str] = Field(default_factory=dict)
@@ -164,6 +165,7 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
     """
     from pydantic import create_model
     from shinobi.cabs import adapt_definition
+    from shinobi.resources import Resources
 
     # The catalogue calls --telescope a string. A Path annotation makes our
     # supplied layout an explicit, staged read input; the CLI is unchanged.
@@ -191,6 +193,7 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
         column=settings.column,
         sefd=case["sefd"],
         nworkers=settings.threads,
+        resources=Resources(cpus=settings.threads),
         **settings.simms,
     )
     shared_ms = OutputRef(step=simulate, field="ms")
@@ -214,6 +217,7 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
         size=case["size"],
         scale=case["scale"],
         threads=settings.threads,
+        resources=Resources(cpus=settings.threads),
         **settings.wsclean,
     )
     pipeline.add_step(
@@ -232,6 +236,7 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
         image_n_pix=case["npix"],
         image_cell=case["dpix"],
         parallel_ncpu=settings.threads,
+        resources=Resources(cpus=settings.threads),
         **settings.ddfacet,
     )
     casa = f"{prefix}casa"
@@ -247,6 +252,7 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
         cell_arcsec=case["dpix"],
         column=settings.column,
         tclean=settings.casa,
+        resources=Resources(cpus=1),
     )
     # Fixed path outputs in a separate step preserve strict MS access.
     pipeline.add_step(
@@ -257,6 +263,7 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
         dirty=case["casa_dirty"],
         psf=case["casa_psf"],
         metadata=case["casa_metadata"],
+        resources=Resources(cpus=1),
     )
     pipeline.add_step(f"{prefix}inventory", inventory, manifest=case["manifest"], directories=case["directories"])
     pipeline.steps[-1].after = [f"{prefix}wsclean", f"{prefix}ddfacet", f"{prefix}casa_fits"]
@@ -286,8 +293,8 @@ class NativeOutputs(BaseModel):
 
 
 class FitsOutputs(BaseModel):
-    dirty: Path
-    psf: Path
+    dirty: ProductMember[FITSImage]
+    psf: ProductMember[FITSImage]
     metadata: Path
 
 
@@ -365,7 +372,9 @@ def export_dirty(ctx, products: Path, dirty: str, psf: str, metadata: str) -> Fi
     metadata_path = Path(metadata)
     metadata_path.parent.mkdir(parents=True, exist_ok=True)
     metadata_path.write_text(json.dumps(info, indent=2, default=str) + "\n")
-    return FitsOutputs(dirty=Path(dirty), psf=Path(psf), metadata=metadata_path)
+    # Plain dicts: inside the CASA image Shinobi's types are stubs, and the host
+    # builds the declared FITS products from these values.
+    return FitsOutputs(dirty={"coordinates": {}, "value": dirty}, psf={"coordinates": {}, "value": psf}, metadata=metadata_path)
 
 
 # Native, declared catalogue of completed image/PSF products.

@@ -28,6 +28,12 @@ def test_default_experiment_keeps_full_grid(example, monkeypatch):
     assert sum(len(ref.params[ref.scatter.fields[0]]) for ref in imagers) == 1260
     assert all(ref.params["ntime"] == 450 for ref in simulations)
     assert all(ref.placement is None for ref in recipe.steps)
+    # Declared CPUs, not max_workers, limit how many tasks run at once.
+    assert recipe.max_workers == 16
+    cpus = {"simulate": 2, "wsclean": 2, "ddfacet": 2, "casa": 1, "casa_fits": 1}
+    for ref in recipe.steps:
+        tool = ref.name.split("_", 2)[2]
+        assert (ref.step.resources.cpus if ref.step.resources else None) == cpus.get(tool), ref.name
 
 
 def test_settings_select_grid_without_rewriting_recipe(example, tmp_path):

@@ -17,7 +17,9 @@ integration_seconds: 32
 nchan: 4
 single_channel: 0
 threads: 2
-max_workers: 2
+# Declared CPU resources (threads per tool, one per CASA job) bind first;
+# max_workers only caps the number of concurrent tasks.
+max_workers: 16
 # Used only by noise_slurm.py. sbatch_opts names site routing and resources
 # for each case's allocation; max_parallel limits cases running at once.
 sbatch_opts:
