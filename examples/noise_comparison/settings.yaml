@@ -4,13 +4,15 @@ declinations:
 - 5
 - 20
 - 30
+# Seven values uniformly spaced over [-2, 2]: exact thirds, as the
+# published campaign used.
 robust:
 - -2
-- -1.33
-- -0.67
+- -1.3333333333333333
+- -0.6666666666666666
 - 0
-- 0.67
-- 1.33
+- 0.6666666666666666
+- 1.3333333333333333
 - 2
 duration_seconds: 14400
 integration_seconds: 32
@@ -28,6 +30,7 @@ sbatch_opts:
   mem: 32G
   time: "04:00:00"
 max_parallel: 3
+# selected_arrays: [meerkat, gmrt] runs only those arrays (default: all).
 arrays:
   meerkat:
     layout: examples/noise_comparison/layouts/meerkat.yaml

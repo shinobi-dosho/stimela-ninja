@@ -47,6 +47,10 @@ class Settings(BaseModel):
     arrays: dict[Annotated[str, Field(pattern=r"^[a-z0-9-]+$")], ArraySettings] = Field(min_length=1)
     declinations: list[Annotated[int, Field(ge=-90, le=90)]] = Field(min_length=1)
     robust: list[Annotated[float, Field(ge=-2, le=2)]] = Field(min_length=1)
+    # Names from `arrays` to run, in `arrays` order; None runs them all. A
+    # later settings file merges into the `arrays` mapping and cannot remove
+    # an entry, so this list selects arrays instead.
+    selected_arrays: list[str] | None = Field(default=None, min_length=1)
     # Four 16-MHz channels (64 MHz) is a configurable working assumption.
     nchan: int = Field(default=4, ge=2)
     single_channel: int = Field(default=0, ge=0)
@@ -90,9 +94,18 @@ class Settings(BaseModel):
             raise ValueError("duration_seconds must be an exact number of integrations")
         if self.single_channel >= self.nchan:
             raise ValueError("single_channel must be smaller than nchan")
+        if self.selected_arrays is not None:
+            if len(set(self.selected_arrays)) != len(self.selected_arrays):
+                raise ValueError("selected_arrays must be unique")
+            if unknown := sorted(set(self.selected_arrays) - self.arrays.keys()):
+                raise ValueError(f"selected_arrays: {', '.join(unknown)} not in arrays")
         if clash := sorted(self.casa.keys() & set(CASA_JOB_KEYWORDS.split())):
             raise ValueError(f"casa: {', '.join(clash)} are set per job")
         return self
+
+    def instruments(self) -> list[str]:
+        """The selected array names, in `arrays` order."""
+        return [name for name in self.arrays if self.selected_arrays is None or name in self.selected_arrays]
 
 
 class NoInputs(BaseModel):
@@ -280,7 +293,7 @@ def recipe(settings: Settings) -> Recipe:
     """Declare all simulations and imaging jobs for the experiment."""
     pipeline = Recipe(name="array-noise", inputs_model=NoInputs, outputs_model=NoInputs, max_workers=settings.max_workers)
     for dec in settings.declinations:
-        for instrument in settings.arrays:
+        for instrument in settings.instruments():
             add_case(pipeline, settings, dict(case_inputs(settings, instrument, dec)), prefix=f"{instrument}_dec{dec:+d}_")
     return pipeline
 

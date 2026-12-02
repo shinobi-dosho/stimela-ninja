@@ -23,7 +23,7 @@ def recipe(settings: Settings) -> Recipe:
     branch = Recipe(name="noise-case", inputs_model=CaseInputs, outputs_model=NoInputs, max_workers=settings.max_workers)
     add_case(branch, settings, {field: InputRef(field=field) for field in CaseInputs.model_fields})
 
-    cases = [case_inputs(settings, instrument, dec) for dec in settings.declinations for instrument in settings.arrays]
+    cases = [case_inputs(settings, instrument, dec) for dec in settings.declinations for instrument in settings.instruments()]
     columns = {field: [getattr(case, field) for case in cases] for field in CaseInputs.model_fields}
     pipeline = Recipe(name="array-noise", inputs_model=NoInputs, outputs_model=NoInputs, max_workers=settings.max_parallel)
     pipeline.add_step(

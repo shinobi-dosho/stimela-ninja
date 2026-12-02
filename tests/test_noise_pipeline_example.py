@@ -5,10 +5,21 @@ from pathlib import Path
 
 import pytest
 import yaml
+from click.testing import CliRunner
 
+from shinobi.cli import main
 from shinobi.graph import build_graph
 from shinobi.dag import graph_nodes, render_dag
+from shinobi.loaders._modelgen import deep_merge
 from shinobi.steps.schema import OutputRef
+
+REPO = Path(__file__).resolve().parents[1]
+EXAMPLE = REPO / "examples" / "noise_comparison"
+
+
+def leaves(recipe):
+    """Leaf tasks a flat recipe runs: one per scatter slice or unscattered step."""
+    return sum(len(next(ref.params[field] for field in ref.scatter.fields if field in ref.params)) if ref.scatter else 1 for ref in recipe.steps)
 
 
 @pytest.fixture
@@ -113,6 +124,8 @@ def test_external_settings_layout_is_relative_to_invocation(example, tmp_path, m
         ({"integration_seconds": 7}, "exact number of integrations"),
         ({"single_channel": 4}, "single_channel must be smaller than nchan"),
         ({"casa": {"robust": 0}}, "casa: robust are set per job"),
+        ({"selected_arrays": ["nope"]}, "selected_arrays: nope not in arrays"),
+        ({"selected_arrays": ["gmrt", "gmrt"]}, "selected_arrays must be unique"),
     ],
 )
 def test_settings_reject_inconsistent_experiments(example, change, message):
@@ -120,3 +133,21 @@ def test_settings_reject_inconsistent_experiments(example, change, message):
     data = {**yaml.safe_load(source.read_text()), **change}
     with pytest.raises(ValueError, match=message):
         example.Settings.model_validate(data)
+
+
+def test_smoke_overlay_selects_one_case(example, monkeypatch):
+    # The same command as README.md, from the repository root.
+    monkeypatch.chdir(REPO)
+    files = [str(EXAMPLE / "settings.yaml"), str(EXAMPLE / "smoke.yaml")]
+    result = CliRunner().invoke(main, ["--config", str(EXAMPLE / "config.yaml"), "run", f"{EXAMPLE / 'noise_pipeline.py'}:recipe", *files, "--dryrun"])
+    assert result.exit_code == 0, result.output
+    assert "meerkat_dec-25_wsclean" in result.output and "[scatter; 2 slices]" in result.output
+    assert "gmrt" not in result.output and "dec+5" not in result.output
+    data = {}
+    for path in files:
+        data = deep_merge(data, yaml.safe_load(Path(path).read_text()))
+    settings = example.Settings.model_validate(data)
+    assert settings.instruments() == ["meerkat"] and len(settings.arrays) == 6
+    recipe = example.recipe(**data)
+    build_graph(recipe)
+    assert leaves(recipe) == 10

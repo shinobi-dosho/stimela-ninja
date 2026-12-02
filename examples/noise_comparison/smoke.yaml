@@ -1,0 +1,4 @@
+# Pass after settings.yaml. Lists replace and mappings merge, so choose arrays with selected_arrays.
+selected_arrays: [meerkat]
+declinations: [-25]
+robust: [0]

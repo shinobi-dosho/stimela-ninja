@@ -14,15 +14,17 @@ one allocation per array/declination case.
 
 | File | What to change |
 | --- | --- |
-| `settings.yaml` | Arrays, declinations, robustness values, observing duration, integration time and concurrency; fixed arguments for each tool under `simms`, `wsclean`, `ddfacet` and `casa`; Slurm options `sbatch_opts` and `max_parallel`, used only by `noise_slurm.py`. |
+| `settings.yaml` | Arrays (and `selected_arrays` to run a subset), declinations, robustness values, observing duration, integration time and concurrency; fixed arguments for each tool under `simms`, `wsclean`, `ddfacet` and `casa`; Slurm options `sbatch_opts` and `max_parallel`, used only by `noise_slurm.py`. |
+| `smoke.yaml` | An overlay for a quick check: one array, one declination, one robustness value. |
 | `config.yaml` | Execution backend, caching, sandboxing and provenance. |
 | `layouts/*.yaml` | Antenna positions; paths in `settings.yaml` are relative to the invocation working directory. |
 
 The supplied grid has six arrays, five declinations, seven robustness values,
 two channel selections and three imagers: **30 simulations and 1,260 image/PSF
-pairs**. To try a smaller experiment, keep one entry in `arrays` and set
-`declinations` to `[-25]` and `robust` to `[0]`. This produces six pairs from
-one simulation. No Python changes are needed.
+pairs**. The seven robustness values are exact thirds spanning -2 to 2.
+To try a smaller experiment, pass `smoke.yaml` after `settings.yaml`: it
+selects MeerKAT at declination -25 with robust 0, six pairs from one
+simulation. No Python changes are needed.
 
 The default observation is four hours with 32-second integrations. Change
 `duration_seconds` and `integration_seconds` together; their ratio must be a
@@ -43,13 +45,17 @@ From the repository root:
 ```sh
 ninja --config examples/noise_comparison/config.yaml run examples/noise_comparison/noise_pipeline.py:recipe examples/noise_comparison/settings.yaml --dryrun
 ninja --config examples/noise_comparison/config.yaml run examples/noise_comparison/noise_pipeline.py:recipe examples/noise_comparison/settings.yaml
+# Smoke test: the same recipe on the smaller grid in smoke.yaml.
+ninja --config examples/noise_comparison/config.yaml run examples/noise_comparison/noise_pipeline.py:recipe examples/noise_comparison/settings.yaml examples/noise_comparison/smoke.yaml
 ```
 
 Every scalar setting is also an option, and options override the file:
 adding `--declinations -25 --robust 0` keeps every array but only one
 declination and one weighting. `--help` lists them all. Arrays and tool
-arguments are mappings, so they come only from a settings file; a second file
-after the first overrides just the keys it sets.
+arguments are mappings, so they come only from a settings file. A second file
+after the first overrides just the keys it sets: mappings merge key by key and
+lists replace whole. A later file therefore cannot remove an entry from
+`arrays`; list the arrays to run in `selected_arrays` instead.
 
 For a run from another directory, use absolute paths for the target,
 execution config and settings, and update layout paths in the settings for
