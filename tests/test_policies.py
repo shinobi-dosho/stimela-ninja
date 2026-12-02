@@ -186,6 +186,34 @@ def test_non_binary_flavour_rejected_before_building_argv():
         build_argv(cab, {})
 
 
+def _flavour_recipes(tmp_path):
+    """A recipe whose second step can never run, after a step that would
+    leave a marker; and the same shape inside a placed (mixed) recipe."""
+    from shinobi.steps.schema import Recipe, SlurmPlacement
+
+    empty = build_model("Empty", {})
+    marker = tmp_path / "first-ran"
+    first = Cab(name="first", command=f"touch {marker}", inputs_model=empty, outputs_model=empty)
+    pycab = Cab(name="pycab", command="mod.func", flavour="python", inputs_model=empty, outputs_model=empty)
+    rec = Recipe(name="rec", inputs_model=empty, outputs_model=empty, max_workers=1)
+    rec.add_step("first", first)
+    rec.add_step("py", pycab)
+    placed = Recipe(name="placed", inputs_model=empty, outputs_model=empty)
+    placed.add_step("branch", rec, placement=SlurmPlacement())
+    return marker, rec, placed
+
+
+@pytest.mark.parametrize("which", ["plain", "placed"])
+def test_python_api_recipe_refuses_an_unexecutable_step_before_any_step(tmp_path, monkeypatch, which):
+    # Python callers get the same exception type as the CLI, and a placed
+    # recipe is refused by the shared check, not mixed.py's BundleError.
+    monkeypatch.chdir(tmp_path)
+    marker, rec, placed = _flavour_recipes(tmp_path)
+    with pytest.raises(UnsupportedFlavourError, match="step 'py' in recipe 'rec' failed: cab 'pycab' has flavour 'python'"):
+        (rec if which == "plain" else placed)(backend="native", cache=False)
+    assert not marker.exists(), "a step ran before the refusal"
+
+
 # -- pattern-matched (dynamically-named) params, e.g. QuartiCal's K.type --
 
 

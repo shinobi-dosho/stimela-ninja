@@ -81,11 +81,17 @@ def graph_nodes(recipe: "Recipe", inputs: dict[str, Any] | None = None, *, works
     recipe's `group`, with edges among themselves only: the executor runs
     the sub-recipe as one node, so its steps wait on whatever the node waits
     on, and its dependents wait on the node.
+
+    A step that would run a cab with an unexecutable flavour raises
+    `UnsupportedFlavourError`, as the run would before dispatching anything.
     """
     from shinobi.dataset_access import plan_recipe_accesses
     from shinobi.graph import build_graph
+    from shinobi.policies import require_executable_steps
 
     from shinobi.offload.mixed import has_placement, plan_declared
+
+    require_executable_steps(recipe)
 
     if inputs is not None and has_placement(recipe):
         plan_declared(recipe, inputs, workspace or Path.cwd())
