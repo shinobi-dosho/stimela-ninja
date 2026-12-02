@@ -34,6 +34,8 @@ max_parallel: 3
 # value, for these declinations.
 control_declinations:
 - -15
+# Side of the central square, in pixels, in which image noise is measured.
+noise_pixels: 256
 # selected_arrays: [meerkat, gmrt] runs only those arrays (default: all).
 arrays:
   meerkat:

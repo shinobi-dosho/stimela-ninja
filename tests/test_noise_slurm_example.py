@@ -36,21 +36,26 @@ def test_each_case_is_one_placed_scatter_slice(examples, settings):
     _, slurm = examples
     recipe = slurm.recipe(**settings)
     build_graph(recipe)
-    (cases,) = recipe.steps
+    cases, gather = recipe.steps
     assert cases.placement.sbatch_opts == settings["sbatch_opts"]
     assert cases.placement.max_parallel == settings["max_parallel"]
     assert len(cases.params["ms"]) == 4
     branch = cases.step
     build_graph(branch)
-    assert [ref.name for ref in branch.steps] == ["simulate", "wsclean", "ddfacet", "casa", "casa_fits", "wsclean_controls", "inventory"]
+    assert [ref.name for ref in branch.steps] == ["simulate", "wsclean", "ddfacet", "casa", "casa_fits", "wsclean_controls", "measure", "inventory"]
     assert [len(prefixes) for prefixes in cases.params["control_prefix"]] == [0, 0, 2, 2]
     assert set(cases.scatter.fields) == set(branch.inputs_model.model_fields)
+    # One more allocation tabulates every case's metrics.
+    assert gather.after == ["cases"]
+    assert gather.placement.sbatch_opts == settings["sbatch_opts"]
+    assert gather.params["metrics"] == [Path(path) for path in cases.params["metrics"]]
 
 
 def test_cases_declare_the_local_parameters(examples, settings):
     local, slurm = examples
     flat = {ref.name: ref for ref in local.recipe(**settings).steps}
-    (cases,) = slurm.recipe(**settings).steps
+    cases, gather = slurm.recipe(**settings).steps
+    assert gather.params == flat["gather"].params
     names = [f"{instrument}_dec{dec:+d}_" for dec in settings["declinations"] for instrument in settings["arrays"]]
     for index, prefix in enumerate(names):
         for ref in cases.step.steps:
@@ -69,5 +74,5 @@ def test_compiles_to_one_driver_per_case(examples, settings, tmp_path, monkeypat
     config = AppConfig.model_validate(yaml.safe_load((ROOT / "config.yaml").read_text()))
     bundle = freeze_mixed(slurm.recipe(**settings), {}, config=config, workspace=tmp_path, code_roots=(ROOT,))
     plan = plan_mixed(bundle)
-    assert [unit.name for unit in plan.units] == [f"array-noise.cases[{index}]" for index in range(4)]
+    assert [unit.name for unit in plan.units] == [*(f"array-noise.cases[{index}]" for index in range(4)), "array-noise.gather"]
     assert not any(tmp_path.iterdir())

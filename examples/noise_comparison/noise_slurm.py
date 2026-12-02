@@ -12,14 +12,14 @@ pass it to `ninja compile --code-root` (see README.md).
 
 from __future__ import annotations
 
-from noise_pipeline import CaseInputs, NoInputs, Settings, add_case, case_inputs
+from noise_pipeline import CaseInputs, NoInputs, Settings, add_case, add_gather, case_inputs
 from shinobi import Recipe, SlurmPlacement, recipe_builder
 from shinobi.steps.schema import InputRef
 
 
 @recipe_builder(inputs_model=Settings)
 def recipe(settings: Settings) -> Recipe:
-    """Place each array/declination case in its own Slurm allocation."""
+    """Place each array/declination case in its own Slurm allocation, then gather."""
     branch = Recipe(name="noise-case", inputs_model=CaseInputs, outputs_model=NoInputs, max_workers=settings.max_workers)
     add_case(branch, settings, {field: InputRef(field=field) for field in CaseInputs.model_fields})
 
@@ -33,4 +33,6 @@ def recipe(settings: Settings) -> Recipe:
         placement=SlurmPlacement(sbatch_opts=settings.sbatch_opts, max_parallel=settings.max_parallel),
         **columns,
     )
+    # Tabulate every case's metrics in one more allocation once all have run.
+    add_gather(pipeline, settings, cases, after=["cases"], placement=SlurmPlacement(sbatch_opts=settings.sbatch_opts))
     return pipeline

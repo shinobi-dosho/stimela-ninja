@@ -44,10 +44,19 @@ def test_default_experiment_keeps_full_grid(example, monkeypatch):
     assert all(ref.params["weighting_rank_filter"] == 0 and ref.params["channel_range"] == (0, 4) for ref in controls)
     assert all(ref.params["ntime"] == 450 for ref in simulations)
     assert all(ref.placement is None for ref in recipe.steps)
+    measures = [ref.name for ref in recipe.steps if ref.name.endswith("_measure")]
+    assert len(measures) == 30
+    *cases, gather = recipe.steps
+    assert gather.name == "gather" and gather.after == measures
+    assert gather.params["metrics"] == [Path(f"noise-products/{ref.name.rsplit('_', 1)[0].replace('_', '/')}/metrics.json") for ref in cases if ref.name in measures]
+    assert gather.params["table_json"] == "noise-products/metrics.json" and gather.params["table_csv"] == "noise-products/metrics.csv"
+    # 30 cases of 1 + 4 x 14 + controls + 2 steps, and the gather.
+    assert len(recipe.steps) == 241 and leaves(recipe) == 1813
     # Declared CPUs, not max_workers, limit how many tasks run at once.
     assert recipe.max_workers == 16
-    cpus = {"simulate": 2, "wsclean": 2, "ddfacet": 2, "casa": 1, "casa_fits": 1, "wsclean_controls": 2}
-    for ref in recipe.steps:
+    cpus = {"simulate": 2, "wsclean": 2, "ddfacet": 2, "casa": 1, "casa_fits": 1, "wsclean_controls": 2, "measure": 1}
+    assert gather.step.resources is None
+    for ref in cases:
         tool = ref.name.split("_", 2)[2]
         assert (ref.step.resources.cpus if ref.step.resources else None) == cpus.get(tool), ref.name
 
@@ -65,7 +74,8 @@ def test_settings_select_grid_without_rewriting_recipe(example, tmp_path, contro
     with_controls = set(data["control_declinations"]) & set(data["declinations"])
     recipe = example.recipe(**data)
     graph = build_graph(recipe)
-    assert len(recipe.steps) == 14
+    assert len(recipe.steps) == 17
+    assert recipe.steps[-1].after == ["meerkat_dec-25_measure", "meerkat_dec+10_measure"]
     for dec in data["declinations"]:
         name = f"meerkat_dec{dec:+d}"
         refs = {ref.name.removeprefix(name + "_"): ref for ref in recipe.steps if ref.name.startswith(name + "_")}
@@ -82,6 +92,7 @@ def test_settings_select_grid_without_rewriting_recipe(example, tmp_path, contro
         inventory_index = graph.names.index(name + "_inventory")
         producers = {name + suffix for suffix in ("_wsclean", "_ddfacet", "_casa_fits", "_wsclean_controls")}
         assert {graph.names[i] for i in graph.deps[inventory_index]} == producers
+        assert {graph.names[i] for i in graph.deps[graph.names.index(name + "_measure")]} == producers
         controls = refs["wsclean_controls"]
         assert controls.wiring["ms"] == [ms]
         assert controls.params["channel_range"] == (0, 8) and controls.params["weighting_rank_filter"] == 0
@@ -91,6 +102,14 @@ def test_settings_select_grid_without_rewriting_recipe(example, tmp_path, contro
         assert len(directories) == 12 + count
         assert [str(path) for path in directories[12:]] == [f"noise-products/meerkat/dec{dec:+d}/continuum-rank-filter-off/robust-{index}/wsclean" for index in range(count)]
         assert controls.params["prefix"] == [str(path / "image") for path in directories[12:]]
+        measure = refs["measure"].params
+        assert measure["directories"] == directories and measure["noise_pixels"] == 256
+        assert measure["metrics"] == f"noise-products/meerkat/dec{dec:+d}/metrics.json"
+        assert (measure["instrument"], measure["declination"]) == ("meerkat", dec)
+        assert measure["modes"] == ["single"] * 6 + ["continuum"] * (6 + count)
+        assert measure["robust"] == [-1] * 3 + [0.5] * 3 + [-1] * 3 + [0.5] * 3 + [-1, 0.5][:count]
+        assert measure["variants"] == ["default"] * 12 + ["rank-filter-off"] * count
+        assert [path.name for path in directories] == ["wsclean", "ddfacet", "casa"] * 4 + ["wsclean"] * count
 
 
 def test_dryrun_keeps_product_wiring_without_expanding_paths(example):
@@ -104,7 +123,7 @@ def test_dryrun_keeps_product_wiring_without_expanding_paths(example):
     assert "[scatter; 4 slices]" in compact
     parallel = next(line for line in compact.splitlines() if "meerkat_dec-25_wsclean" in line)
     assert "meerkat_dec-25_ddfacet" in parallel and "meerkat_dec-25_casa" in parallel
-    assert compact.count("▼") == 6
+    assert compact.count("▼") == 8
     assert "[scatter; 0 slices]" in compact and "cpus=2" in compact
     assert "noise-products" not in compact
     assert "robust" not in compact
@@ -146,6 +165,7 @@ def test_external_settings_layout_is_relative_to_invocation(example, tmp_path, m
         ({"casa": {"robust": 0}}, "casa: robust are set per job"),
         ({"selected_arrays": ["nope"]}, "selected_arrays: nope not in arrays"),
         ({"control_declinations": [-15, -15]}, "control_declinations must be unique"),
+        ({"noise_pixels": 600}, "noise_pixels exceeds npix of meerkat, vla-b"),
         ({"wsclean": {"niter": 0, "weighting_rank_filter": 3}}, "wsclean: weighting_rank_filter is set only"),
         ({"selected_arrays": ["gmrt", "gmrt"]}, "selected_arrays must be unique"),
     ],
@@ -173,4 +193,4 @@ def test_smoke_overlay_selects_one_case(example, monkeypatch):
     assert settings.instruments() == ["meerkat"] and len(settings.arrays) == 6
     recipe = example.recipe(**data)
     build_graph(recipe)
-    assert leaves(recipe) == 11
+    assert leaves(recipe) == 13

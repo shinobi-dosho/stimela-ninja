@@ -2,10 +2,11 @@
 
 settings.yaml supplies the settings; each scalar one is also a `ninja run`
 option that overrides the file. Python loops declare the experiment; Shinobi schedules
-its simulations and imaging jobs.
+its simulations, imaging jobs and measurements.
 
-The CASA steps run this whole file inside their image, where Shinobi, Dosho
-and Pydantic are inert stubs. Host-only imports stay inside `recipe`.
+The CASA and measurement steps run this whole file inside their images, where
+Shinobi, Dosho and Pydantic are inert stubs. Host-only imports stay inside
+`recipe`.
 """
 
 from __future__ import annotations
@@ -54,6 +55,8 @@ class Settings(BaseModel):
     # Declinations (among `declinations`) whose continuum WSClean jobs are
     # repeated with the weighting rank filter off, as controls.
     control_declinations: list[Annotated[int, Field(ge=-90, le=90)]] = Field(default_factory=lambda: [-15])
+    # Side of the central square in which image noise is measured.
+    noise_pixels: int = Field(default=256, ge=2)
     # Four 16-MHz channels (64 MHz) is a configurable working assumption.
     nchan: int = Field(default=4, ge=2)
     single_channel: int = Field(default=0, ge=0)
@@ -102,6 +105,8 @@ class Settings(BaseModel):
                 raise ValueError("selected_arrays must be unique")
             if unknown := sorted(set(self.selected_arrays) - self.arrays.keys()):
                 raise ValueError(f"selected_arrays: {', '.join(unknown)} not in arrays")
+        if small := [name for name in self.instruments() if self.arrays[name].npix < self.noise_pixels]:
+            raise ValueError(f"noise_pixels exceeds npix of {', '.join(small)}")
         # The main jobs keep WSClean's default rank filter; only the controls set it.
         if clash := sorted(self.wsclean.keys() & {"weighting_rank_filter", "weighting-rank-filter"}):
             raise ValueError(f"wsclean: {', '.join(clash)} is set only for the rank-filter-off controls")
@@ -121,6 +126,8 @@ class NoInputs(BaseModel):
 class CaseInputs(BaseModel):
     """Values that differ between array/declination cases."""
 
+    instrument: str
+    declination: int
     ms: Path
     layout: Path
     direction: str
@@ -148,6 +155,11 @@ class CaseInputs(BaseModel):
     manifest: str
     # Every imaging job's product directory: the main jobs, then the controls.
     directories: list[Path]
+    # Labels for each directory's measurement, and the case's metrics file.
+    pair_mode: list[str]
+    pair_robust: list[float]
+    pair_variant: list[str]
+    metrics: str
 
 
 def case_inputs(settings: Settings, instrument: str, dec: int) -> CaseInputs:
@@ -157,7 +169,12 @@ def case_inputs(settings: Settings, instrument: str, dec: int) -> CaseInputs:
     jobs = [directory / mode / f"robust-{index}" for mode in ("single", "continuum") for index in range(len(settings.robust))]
     controls_robust = list(settings.robust) if dec in settings.control_declinations else []
     controls = [directory / "continuum-rank-filter-off" / f"robust-{index}" for index in range(len(controls_robust))]
+    labels = [(mode, value) for mode in ("single", "continuum") for value in settings.robust]
+    pairs = [(job / imager, mode, value, "default") for job, (mode, value) in zip(jobs, labels) for imager in ("wsclean", "ddfacet", "casa")]
+    pairs += [(job / "wsclean", "continuum", value, "rank-filter-off") for job, value in zip(controls, controls_robust)]
     return CaseInputs(
+        instrument=instrument,
+        declination=dec,
         ms=directory / "noise.ms",
         layout=array.layout.resolve(),
         direction=f"J2000,{settings.ra},{dec:+d}d0m0s",
@@ -181,12 +198,16 @@ def case_inputs(settings: Settings, instrument: str, dec: int) -> CaseInputs:
         control_prefix=[str(job / "wsclean/image") for job in controls],
         control_temp=[str(job / "wsclean-scratch") for job in controls],
         manifest=str(directory / "products.json"),
-        directories=[job / imager for job in jobs for imager in ("wsclean", "ddfacet", "casa")] + [job / "wsclean" for job in controls],
+        directories=[pair[0] for pair in pairs],
+        pair_mode=[pair[1] for pair in pairs],
+        pair_robust=[pair[2] for pair in pairs],
+        pair_variant=[pair[3] for pair in pairs],
+        metrics=str(directory / "metrics.json"),
     )
 
 
 def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix: str = "") -> None:
-    """Declare one case: the simulation, three imagers, FITS export, controls and inventory.
+    """Declare one case: the simulation, three imagers, FITS export, controls, measurement and inventory.
 
     `case` maps each CaseInputs field to its value, or to an InputRef when the
     case is a branch recipe whose inputs supply those values (noise_slurm.py).
@@ -315,12 +336,26 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
         **settings.wsclean,
     )
     producers = [f"{prefix}{tool}" for tool in ("wsclean", "ddfacet", "casa_fits", "wsclean_controls")]
+    pipeline.add_step(
+        f"{prefix}measure",
+        measure,
+        instrument=case["instrument"],
+        declination=case["declination"],
+        directories=case["directories"],
+        modes=case["pair_mode"],
+        robust=case["pair_robust"],
+        variants=case["pair_variant"],
+        noise_pixels=settings.noise_pixels,
+        metrics=case["metrics"],
+        resources=Resources(cpus=1),
+    )
+    pipeline.steps[-1].after = producers
     pipeline.add_step(f"{prefix}inventory", inventory, manifest=case["manifest"], directories=case["directories"])
     pipeline.steps[-1].after = producers
 
     for ref in pipeline.steps[first:]:
         tool = ref.name.removeprefix(prefix)
-        image_key = {"simulate": "simms", "casa": "casa-tasks", "casa_fits": "casa-tasks", "wsclean_controls": "wsclean"}.get(tool, tool)
+        image_key = {"simulate": "simms", "casa": "casa-tasks", "casa_fits": "casa-tasks", "wsclean_controls": "wsclean", "measure": "base-astro"}.get(tool, tool)
         if image_key in settings.images:
             ref.step = ref.step.model_copy(update={"image": settings.images[image_key]})
 
@@ -329,10 +364,20 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
 def recipe(settings: Settings) -> Recipe:
     """Declare all simulations and imaging jobs for the experiment."""
     pipeline = Recipe(name="array-noise", inputs_model=NoInputs, outputs_model=NoInputs, max_workers=settings.max_workers)
-    for dec in settings.declinations:
-        for instrument in settings.instruments():
-            add_case(pipeline, settings, dict(case_inputs(settings, instrument, dec)), prefix=f"{instrument}_dec{dec:+d}_")
+    cases = [case_inputs(settings, instrument, dec) for dec in settings.declinations for instrument in settings.instruments()]
+    for case in cases:
+        add_case(pipeline, settings, dict(case), prefix=f"{case.instrument}_dec{case.declination:+d}_")
+    add_gather(pipeline, settings, cases, after=[ref.name for ref in pipeline.steps if ref.name.endswith("_measure")])
     return pipeline
+
+
+def add_gather(pipeline: Recipe, settings: Settings, cases: list[CaseInputs], after: list[str], placement: Any = None) -> None:
+    """Declare the step that tabulates every case's metrics once they exist."""
+    output = settings.output_dir
+    pipeline.add_step(
+        "gather", gather, metrics=[Path(case.metrics) for case in cases], table_json=str(output / "metrics.json"), table_csv=str(output / "metrics.csv"), placement=placement
+    )
+    pipeline.steps[-1].after = after
 
 
 # Minimal read-only CASA dirty imaging and a separate FITS export step.
@@ -451,3 +496,250 @@ def inventory(manifest: str, directories: list[Path]) -> Inventory:
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps({"products": products}, indent=2) + "\n")
     return Inventory(manifest=manifest_path)
+
+
+class Metrics(BaseModel):
+    metrics: Path
+
+
+@pystep(image=getattr(images, "BASE_ASTRO"), write_paths=["metrics"])
+def measure(instrument: str, declination: int, directories: list[Path], modes: list[str], robust: list[float], variants: list[str], noise_pixels: int, metrics: str) -> Metrics:
+    """Measure noise and PSF widths for one case's dirty image/PSF pairs.
+
+    `directories` holds one imager product directory per pair, aligned with
+    `modes`, `robust` and `variants`. The helpers below are copied unchanged
+    from the published campaign's analyze_noise_campaign.py; only the robust
+    labels (from the settings) and the `variant` column are new. They and
+    their imports stay inside this function because a local step's cache
+    identity is the function's own source.
+    """
+    import json
+    import re
+
+    import numpy as np
+    from astropy.io import fits
+    from scipy.ndimage import label, map_coordinates
+    from scipy.optimize import least_squares
+
+    FILES = {
+        "wsclean": ("image-dirty.fits", "image-psf.fits"),
+        "ddfacet": ("image.dirty.fits", "image.psf.fits"),
+        "casa": ("dirty.fits", "psf.fits"),
+    }
+
+    def half_power_widths(plane, scale):
+        """Direct first half-power crossings, independent of a Gaussian model."""
+        cy, cx = np.unravel_index(np.nanargmax(plane), plane.shape)
+        plane = plane / plane[cy, cx]
+        radius = np.arange(0, min(cx, cy, plane.shape[1] - 1 - cx, plane.shape[0] - 1 - cy) - 1, 0.125)
+        angles = np.arange(0, 360, 0.5)
+        theta = np.deg2rad(angles)[:, None]
+        cuts = map_coordinates(plane, [cy + np.cos(theta) * radius, cx - np.sin(theta) * radius], order=3)
+        found = cuts <= 0.5
+        if not found.any(axis=1).all():
+            raise ValueError("Saved PSF does not contain every half-power crossing")
+        end = found.argmax(axis=1)
+        row = np.arange(len(end))
+        left, right = cuts[row, end - 1], cuts[row, end]
+        crossing = radius[end - 1] + (0.5 - left) / (right - left) * (radius[end] - radius[end - 1])
+        widths = (crossing[:360] + crossing[360:]) * scale
+        major = int(np.argmax(widths))
+        return {
+            "major_arcsec": float(widths[major]),
+            "minor_arcsec": float(widths[(major + 180) % 360]),
+            "pa_deg": float(angles[major]),
+            "radial_step_pixels": 0.125,
+            "angular_step_deg": 0.5,
+        }
+
+    def fit_psf(plane, scale, cutoff):
+        """Fit the connected central lobe with pixel-scaled initialization/bounds."""
+        cy, cx = np.unravel_index(np.argmax(plane), plane.shape)
+        normalized = plane / plane[cy, cx]
+        regions, _ = label(normalized >= cutoff)
+        mask = regions == regions[cy, cx]
+        yy, xx = np.indices(plane.shape)
+        x, y, z = (
+            (xx[mask] - cx).astype(float),
+            (yy[mask] - cy).astype(float),
+            normalized[mask],
+        )
+        if len(z) < 12:
+            raise ValueError("PSF core is undersampled for a six-parameter Gaussian fit")
+        covariance = np.cov(np.array([x, y]), aweights=z)
+        eigenvalues, vectors = np.linalg.eigh(covariance)
+        initial = np.sqrt(np.maximum(eigenvalues, 0.25)) * 1.5
+        angle = np.arctan2(vectors[1, 1], vectors[0, 1])
+        upper = float(max(plane.shape))
+
+        def model(p):
+            amplitude, dx, dy, a, b, theta = p
+            u = (x - dx) * np.cos(theta) + (y - dy) * np.sin(theta)
+            v = -(x - dx) * np.sin(theta) + (y - dy) * np.cos(theta)
+            return amplitude * np.exp(-0.5 * ((u / a) ** 2 + (v / b) ** 2))
+
+        fit = least_squares(
+            lambda p: model(p) - z,
+            [1, 0, 0, initial[1], initial[0], angle],
+            bounds=(
+                [0.5, -2, -2, 0.2, 0.2, -2 * np.pi],
+                [1.5, 2, 2, upper, upper, 2 * np.pi],
+            ),
+        )
+        a, b = sorted(fit.x[3:5], reverse=True)
+        return {
+            "cutoff": cutoff,
+            "major_arcsec": float(a * scale * 2.354820045),
+            "minor_arcsec": float(b * scale * 2.354820045),
+            "residual_rms": float(np.sqrt(np.mean(fit.fun**2))),
+            "pixels": len(z),
+            "converged": bool(fit.success),
+            "at_bound": bool(np.any(fit.active_mask)),
+        }
+
+    def measure_pair(dirty_path, psf_path, noise_pixels=None):
+        dirty, header = fits.getdata(dirty_path, header=True)
+        psf, psf_header = fits.getdata(psf_path, header=True)
+        dirty, psf = np.squeeze(dirty), np.squeeze(psf)
+        if dirty.ndim != 2 or psf.ndim != 2 or not np.isfinite(dirty).all() or not np.isfinite(psf).all():
+            raise ValueError("Expected finite, single-plane dirty and PSF images")
+        scale = abs(float(psf_header["CDELT1"])) * 3600
+        if not np.isclose(scale, abs(float(psf_header["CDELT2"])) * 3600):
+            raise ValueError("PSF pixels must have equal angular scales")
+        fits_by_cutoff = [fit_psf(psf, scale, threshold) for threshold in (0.2, 0.35, 0.5)]
+        widths = np.array([[fit["major_arcsec"], fit["minor_arcsec"]] for fit in fits_by_cutoff])
+        y, x = dirty.shape
+        size = noise_pixels if noise_pixels is not None else min(x, y) // 2
+        cx = round(header.get("CRPIX1", x // 2 + 1) - 1)
+        cy = round(header.get("CRPIX2", y // 2 + 1) - 1)
+        left, bottom = cx - size // 2, cy - size // 2
+        if size < 2 or left < 0 or bottom < 0 or left + size > x or bottom + size > y:
+            raise ValueError("Requested common noise region does not fit the image")
+        central = dirty[bottom : bottom + size, left : left + size]
+        return {
+            "dirty": str(dirty_path),
+            "psf": str(psf_path),
+            "unit": header.get("BUNIT"),
+            "fits_unit": header.get("BUNIT"),
+            "weighting_header": header.get("WSCWEIGH"),
+            "unit_source": "FITS BUNIT",
+            "noise_std": float(np.std(central, ddof=1)),
+            "noise_rms": float(np.sqrt(np.mean(central**2))),
+            "noise_mad": float(1.4826022185 * np.median(abs(central - np.median(central)))),
+            "noise_region": {
+                "size_pixels": size,
+                "center_pixel_zero_based": [cx, cy],
+                "width_arcsec": size * abs(float(header["CDELT1"])) * 3600,
+            },
+            "psf_peak": float(psf.max()),
+            "pixel_arcsec": scale,
+            "direct": half_power_widths(psf, scale),
+            "fits": fits_by_cutoff,
+            "fit_width_spread_fraction": (np.ptp(widths, axis=0) / np.median(widths, axis=0)).tolist(),
+            "native_beam": {key: psf_header.get(key) for key in ("BMAJ", "BMIN", "BPA")},
+        }
+
+    def wsclean_robust(weighting):
+        """Read actual weighting, so historical narrow sweeps retain correct labels."""
+        match = re.fullmatch(r"Briggs'\(([-+0-9.eE]+)\)", weighting or "")
+        if match is None:
+            raise ValueError(f"Expected WSClean Briggs weighting in FITS WSCWEIGH: {weighting!r}")
+        return float(match[1])
+
+    if not len(directories) == len(modes) == len(robust) == len(variants):
+        raise ValueError("directories, modes, robust and variants must have equal lengths")
+    rows = []
+    for folder, mode, nominal, variant in zip(directories, modes, robust, variants):
+        imager = folder.name
+        dirty_name, psf_name = FILES[imager]
+        dirty, psf = folder / dirty_name, folder / psf_name
+        if not dirty.is_file() or not psf.is_file():
+            raise ValueError(f"missing dirty image or PSF in {folder}")
+        row = measure_pair(dirty, psf, noise_pixels=noise_pixels)
+        # Labels come from the settings; check them against what the imagers
+        # record. WSClean's WSCWEIGH card may print the robust value to six
+        # significant digits, e.g. Briggs'(-1.33333), hence the tolerance.
+        if imager == "wsclean" and not np.isclose(wsclean_robust(row["weighting_header"]), nominal, rtol=0, atol=1e-5):
+            raise ValueError(f"{dirty}: WSCWEIGH {row['weighting_header']!r} does not match robust {nominal}")
+        if imager == "casa" and json.loads((folder / "metadata.json").read_text())["settings"]["robust"] != nominal:
+            raise ValueError(f"{folder / 'metadata.json'}: tclean robust does not match robust {nominal}")
+        if imager == "casa" and not row["unit"]:
+            metadata = json.loads((folder / "metadata.json").read_text())
+            settings = metadata["settings"]
+            expected = {
+                "niter": 0,
+                "stokes": "I",
+                "specmode": "mfs",
+                "pbcor": False,
+            }
+            if any(settings.get(key) != value for key, value in expected.items()):
+                raise ValueError("Blank CASA BUNIT requires the known dirty-residual recipe")
+            row["unit"] = "Jy/beam"
+            row["unit_source"] = "CASA tclean residual contract; native FITS BUNIT is blank"
+            row["unit_reference"] = "https://science.nrao.edu/facilities/alma/naasc-workshops/nrao-cd-berkeley19/08_imaging.pdf"
+        row.update(instrument=instrument, declination_deg=declination, mode=mode, imager=imager, variant=variant, robust=float(nominal))
+        rows.append(row)
+    path = Path(metrics)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    result = {"instrument": instrument, "declination_deg": declination, "noise_pixels": noise_pixels, "rows": rows}
+    path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    return Metrics(metrics=path)
+
+
+# Native table of every case's measurements.
+
+
+class MetricsTable(BaseModel):
+    table_json: Path
+    table_csv: Path
+
+
+@pystep(backend="native", write_paths=["table_json", "table_csv"])
+def gather(metrics: list[Path], table_json: str, table_csv: str) -> MetricsTable:
+    """Concatenate per-case metrics into one JSON and one flat CSV table."""
+    import csv
+
+    labels = ("instrument", "declination_deg", "mode", "imager", "variant", "robust")
+    rows, cases, seen = [], [], set()
+    for path in metrics:
+        case = json.loads(path.read_text())
+        cases.append(
+            {"metrics": str(path), "instrument": case["instrument"], "declination_deg": case["declination_deg"], "noise_pixels": case["noise_pixels"], "rows": len(case["rows"])}
+        )
+        for row in case["rows"]:
+            key = tuple(row[name] for name in labels)
+            if key in seen:
+                raise ValueError(f"duplicate measurement {dict(zip(labels, key))} in {path}")
+            seen.add(key)
+            rows.append(row)
+
+    def flatten(row):
+        # Label columns first; nested values become `<key>_<name>` columns,
+        # each Gaussian fit `fit_<cutoff>_<name>`, and lists one column per item.
+        flat = {name: row[name] for name in labels}
+        for key, value in row.items():
+            if key in labels:
+                continue
+            if key == "fits":
+                for fit in value:
+                    flat.update({f"fit_{fit['cutoff']}_{name}": item for name, item in fit.items() if name != "cutoff"})
+                continue
+            items = value.items() if isinstance(value, dict) else [(None, value)]
+            for name, item in items:
+                column = key if name is None else f"{key}_{name}"
+                if isinstance(item, list):
+                    parts = ("major", "minor") if column == "fit_width_spread_fraction" else range(len(item))
+                    flat.update({f"{column}_{part}": one for part, one in zip(parts, item)})
+                else:
+                    flat[column] = item
+        return flat
+
+    flat = [flatten(row) for row in rows]
+    json_path, csv_path = Path(table_json), Path(table_csv)
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps({"rows": rows, "cases": cases}, indent=2, allow_nan=False) + "\n")
+    with csv_path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(name for one in flat for name in one)), restval="")
+        writer.writeheader()
+        writer.writerows(flat)
+    return MetricsTable(table_json=json_path, table_csv=csv_path)
