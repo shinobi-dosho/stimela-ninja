@@ -16,7 +16,7 @@ from typing import Annotated, Any
 
 import dosho
 from dosho import images
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from shinobi import DatasetAccess, DatasetMode, FITSImage, MSv2, ProductMember, Recipe, pystep, recipe_builder
 from shinobi.steps.schema import OutputRef
 
@@ -51,6 +51,9 @@ class Settings(BaseModel):
     # later settings file merges into the `arrays` mapping and cannot remove
     # an entry, so this list selects arrays instead.
     selected_arrays: list[str] | None = Field(default=None, min_length=1)
+    # Declinations (among `declinations`) whose continuum WSClean jobs are
+    # repeated with the weighting rank filter off, as controls.
+    control_declinations: list[Annotated[int, Field(ge=-90, le=90)]] = Field(default_factory=lambda: [-15])
     # Four 16-MHz channels (64 MHz) is a configurable working assumption.
     nchan: int = Field(default=4, ge=2)
     single_channel: int = Field(default=0, ge=0)
@@ -81,11 +84,11 @@ class Settings(BaseModel):
     ddfacet: dict[str, Any]
     casa: dict[str, Any]
 
-    @field_validator("declinations")
+    @field_validator("declinations", "control_declinations")
     @classmethod
-    def _unique(cls, declinations: list[int]) -> list[int]:
+    def _unique(cls, declinations: list[int], info: ValidationInfo) -> list[int]:
         if len(set(declinations)) != len(declinations):
-            raise ValueError("declinations must be unique")
+            raise ValueError(f"{info.field_name} must be unique")
         return declinations
 
     @model_validator(mode="after")
@@ -99,6 +102,9 @@ class Settings(BaseModel):
                 raise ValueError("selected_arrays must be unique")
             if unknown := sorted(set(self.selected_arrays) - self.arrays.keys()):
                 raise ValueError(f"selected_arrays: {', '.join(unknown)} not in arrays")
+        # The main jobs keep WSClean's default rank filter; only the controls set it.
+        if clash := sorted(self.wsclean.keys() & {"weighting_rank_filter", "weighting-rank-filter"}):
+            raise ValueError(f"wsclean: {', '.join(clash)} is set only for the rank-filter-off controls")
         if clash := sorted(self.casa.keys() & set(CASA_JOB_KEYWORDS.split())):
             raise ValueError(f"casa: {', '.join(clash)} are set per job")
         return self
@@ -135,7 +141,12 @@ class CaseInputs(BaseModel):
     casa_dirty: list[str]
     casa_psf: list[str]
     casa_metadata: list[str]
+    # One entry per rank-filter-off control; empty for most cases.
+    control_weight: list[tuple[str, float]]
+    control_prefix: list[str]
+    control_temp: list[str]
     manifest: str
+    # Every imaging job's product directory: the main jobs, then the controls.
     directories: list[Path]
 
 
@@ -144,6 +155,8 @@ def case_inputs(settings: Settings, instrument: str, dec: int) -> CaseInputs:
     array = settings.arrays[instrument]
     directory = settings.output_dir / instrument / f"dec{dec:+d}"
     jobs = [directory / mode / f"robust-{index}" for mode in ("single", "continuum") for index in range(len(settings.robust))]
+    controls_robust = list(settings.robust) if dec in settings.control_declinations else []
+    controls = [directory / "continuum-rank-filter-off" / f"robust-{index}" for index in range(len(controls_robust))]
     return CaseInputs(
         ms=directory / "noise.ms",
         layout=array.layout.resolve(),
@@ -164,13 +177,16 @@ def case_inputs(settings: Settings, instrument: str, dec: int) -> CaseInputs:
         casa_dirty=[str(job / "casa/dirty.fits") for job in jobs],
         casa_psf=[str(job / "casa/psf.fits") for job in jobs],
         casa_metadata=[str(job / "casa/metadata.json") for job in jobs],
+        control_weight=[("briggs", value) for value in controls_robust],
+        control_prefix=[str(job / "wsclean/image") for job in controls],
+        control_temp=[str(job / "wsclean-scratch") for job in controls],
         manifest=str(directory / "products.json"),
-        directories=[job / imager for job in jobs for imager in ("wsclean", "ddfacet", "casa")],
+        directories=[job / imager for job in jobs for imager in ("wsclean", "ddfacet", "casa")] + [job / "wsclean" for job in controls],
     )
 
 
 def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix: str = "") -> None:
-    """Declare one case: the simulation, three imagers, FITS export and inventory.
+    """Declare one case: the simulation, three imagers, FITS export, controls and inventory.
 
     `case` maps each CaseInputs field to its value, or to an InputRef when the
     case is a branch recipe whose inputs supply those values (noise_slurm.py).
@@ -278,12 +294,33 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
         metadata=case["casa_metadata"],
         resources=Resources(cpus=1),
     )
+    # Continuum WSClean controls with the weighting rank filter off. Every
+    # case declares the step, so a Slurm branch serves all cases; a case
+    # without controls scatters over empty lists.
+    pipeline.add_step(
+        f"{prefix}wsclean_controls",
+        wsclean,
+        scatter=["weight", "prefix", "temp_dir"],
+        ms=[shared_ms],
+        column=settings.column,
+        weight=case["control_weight"],
+        channel_range=(0, settings.nchan),
+        prefix=case["control_prefix"],
+        temp_dir=case["control_temp"],
+        size=case["size"],
+        scale=case["scale"],
+        threads=settings.threads,
+        weighting_rank_filter=0,
+        resources=Resources(cpus=settings.threads),
+        **settings.wsclean,
+    )
+    producers = [f"{prefix}{tool}" for tool in ("wsclean", "ddfacet", "casa_fits", "wsclean_controls")]
     pipeline.add_step(f"{prefix}inventory", inventory, manifest=case["manifest"], directories=case["directories"])
-    pipeline.steps[-1].after = [f"{prefix}wsclean", f"{prefix}ddfacet", f"{prefix}casa_fits"]
+    pipeline.steps[-1].after = producers
 
     for ref in pipeline.steps[first:]:
         tool = ref.name.removeprefix(prefix)
-        image_key = {"simulate": "simms", "casa": "casa-tasks", "casa_fits": "casa-tasks"}.get(tool, tool)
+        image_key = {"simulate": "simms", "casa": "casa-tasks", "casa_fits": "casa-tasks", "wsclean_controls": "wsclean"}.get(tool, tool)
         if image_key in settings.images:
             ref.step = ref.step.model_copy(update={"image": settings.images[image_key]})
 

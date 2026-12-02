@@ -4,6 +4,9 @@ One script declares the experiment: simulate noise once for each array and
 declination, then image the **same Measurement Set** with WSClean, DDFacet and
 CASA at each Briggs robustness value. Each imager produces a dirty image and
 PSF for a single channel and for the full band. No deconvolution is performed.
+As a control, the full-band WSClean jobs are repeated with WSClean's weighting
+rank filter turned off (`-weighting-rank-filter 0`) at the declinations in
+`control_declinations`; the main jobs keep WSClean's default filter.
 
 Edit the configuration, then run the recipe. Shinobi handles dependencies,
 parallel execution, caching and output checks. `noise_pipeline.py` runs every
@@ -21,10 +24,11 @@ one allocation per array/declination case.
 
 The supplied grid has six arrays, five declinations, seven robustness values,
 two channel selections and three imagers: **30 simulations and 1,260 image/PSF
-pairs**. The seven robustness values are exact thirds spanning -2 to 2.
+pairs**, plus 42 WSClean controls (six arrays, seven robustness values) at
+declination -15. The seven robustness values are exact thirds spanning -2 to 2.
 To try a smaller experiment, pass `smoke.yaml` after `settings.yaml`: it
-selects MeerKAT at declination -25 with robust 0, six pairs from one
-simulation. No Python changes are needed.
+selects MeerKAT at declination -25 with robust 0, six pairs and one control
+from one simulation. No Python changes are needed.
 
 The default observation is four hours with 32-second integrations. Change
 `duration_seconds` and `integration_seconds` together; their ratio must be a
@@ -72,15 +76,18 @@ job declares `threads` CPUs and each CASA job one CPU, so the host's CPU count
 decides how many jobs run at once; `max_workers` (16 by default) is only an
 upper bound on concurrent tasks. Outputs go under
 `noise-products/<array>/dec<declination>/<single|continuum>/robust-<index>/`,
-where the index follows the order in `settings.yaml`. Each array/declination
-also has a `noise.ms` and a `products.json` inventory of its FITS files.
+where the index follows the order in `settings.yaml`. Controls go under
+`noise-products/<array>/dec<declination>/continuum-rank-filter-off/robust-<index>/wsclean/`.
+Each array/declination also has a `noise.ms` and a `products.json` inventory
+of its FITS files.
 
 ## Run on Slurm
 
 `noise_slurm.py` declares the same cases as one branch recipe and scatters it
 over the array/declination grid with explicit Slurm placement. Compiling it
 submits one Slurm array: each task runs one case (its simulation, then the
-three imagers and the CASA FITS export as local scatters, then the inventory)
+three imagers, the CASA FITS export and any controls as local scatters, then
+the inventory)
 inside its own allocation. At most `max_parallel` cases run at once, and
 `max_workers` limits concurrent tasks within each case. Set `sbatch_opts` in
 `settings.yaml` to your site's partition and resources; one task on one node

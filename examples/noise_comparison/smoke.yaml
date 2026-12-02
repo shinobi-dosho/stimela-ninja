@@ -2,3 +2,4 @@
 selected_arrays: [meerkat]
 declinations: [-25]
 robust: [0]
+control_declinations: [-25]

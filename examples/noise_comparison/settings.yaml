@@ -30,6 +30,10 @@ sbatch_opts:
   mem: 32G
   time: "04:00:00"
 max_parallel: 3
+# Continuum WSClean controls with -weighting-rank-filter 0, at every robust
+# value, for these declinations.
+control_declinations:
+- -15
 # selected_arrays: [meerkat, gmrt] runs only those arrays (default: all).
 arrays:
   meerkat:

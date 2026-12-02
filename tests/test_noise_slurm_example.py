@@ -27,7 +27,8 @@ def settings():
     arrays = {name: data["arrays"][name] for name in ("meerkat", "gmrt")}
     for array in arrays.values():
         array["layout"] = str((ROOT.parents[1] / array["layout"]).resolve())
-    data.update(arrays=arrays, declinations=[-25, 10], robust=[-1, 0.5])
+    # Controls at +10 only, so the branch serves cases with and without them.
+    data.update(arrays=arrays, declinations=[-25, 10], robust=[-1, 0.5], control_declinations=[10])
     return data
 
 
@@ -41,7 +42,8 @@ def test_each_case_is_one_placed_scatter_slice(examples, settings):
     assert len(cases.params["ms"]) == 4
     branch = cases.step
     build_graph(branch)
-    assert [ref.name for ref in branch.steps] == ["simulate", "wsclean", "ddfacet", "casa", "casa_fits", "inventory"]
+    assert [ref.name for ref in branch.steps] == ["simulate", "wsclean", "ddfacet", "casa", "casa_fits", "wsclean_controls", "inventory"]
+    assert [len(prefixes) for prefixes in cases.params["control_prefix"]] == [0, 0, 2, 2]
     assert set(cases.scatter.fields) == set(branch.inputs_model.model_fields)
 
 
