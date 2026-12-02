@@ -179,7 +179,7 @@ def test_run_cab_target_dryrun_shows_argv_and_does_not_execute(monkeypatch):
     monkeypatch.setattr("shinobi.cli._dispatch", unexpected_dispatch)
     result = CliRunner().invoke(main, ["run", f"{FIXTURES}:greet", "--dryrun", "--text", "echo-me"])
     assert result.exit_code == 0, result.output
-    # a bare Cab dryrun echoes its build_argv (see AGENTS.md), not a box graph
+    # a bare Cab dryrun echoes its build_argv (see docs/cli.rst), not a box graph
     assert "/bin/echo" in result.output
     assert "--text" in result.output
 

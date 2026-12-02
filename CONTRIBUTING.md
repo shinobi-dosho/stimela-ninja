@@ -13,13 +13,20 @@ By participating you agree to abide by our
 
 Our guiding principle is to **keep things simple and robust, while staying
 flexible and effective**. We favour small, focused changes and prefer solving
-problems with plain Python over adding new layers of machinery.
+problems with plain Python over adding new layers of machinery. Before adding
+a feature, check whether Stimela classic or Stimela 2 solved the problem more
+simply, and add complexity only when a current use case requires it.
 
 A recipe declares its steps and their data dependencies in Python. The whole
 graph must be available for validation and preview before execution. Keep
 parameter definitions declarative; do not add an expression language or
-runtime control flow to YAML. Reuse shared schema and graph helpers so loading,
-execution and previews agree.
+runtime control flow to YAML. Search for an existing behaviour before
+implementing it, and put a shared rule in one helper that every caller goes
+through rather than keeping near-copies, so loading, execution and previews
+agree.
+Pydantic models are authoritative for inputs, outputs and configuration, and
+`pydantic-settings` handles configuration precedence; do not introduce another
+validation or configuration stack.
 
 For background, see the [recipe guide](https://stimela-ninja.readthedocs.io/en/latest/concepts/recipes.html)
 and [cab ownership contract](https://stimela-ninja.readthedocs.io/en/latest/design_cab_boundary.html).
@@ -168,6 +175,8 @@ tests** (`tests/test_docker_live.py`, `tests/test_slurm_live.py`) **auto-skip
 when the infrastructure isn't present** —
 they probe at runtime (`shutil.which(...)` plus a liveness check such as
 `docker image inspect` or `sinfo`), so you don't need to set any opt-in flag.
+A new live test must do the same, skipping with a clear reason when its
+runtime is unavailable.
 To run them locally, see the docstrings at the top of
 each file for the exact setup (including the throwaway Slurm cluster in
 `tests/slurm_live/`).
