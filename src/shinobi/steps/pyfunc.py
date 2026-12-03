@@ -492,6 +492,7 @@ class _ContainerLauncher:
         from shinobi.backends.container import build_container_argv, container_stopper, new_container_name
 
         container_name = new_container_name()
+        config = self.ctx._config or AppConfig.load()
         dataset_plan = self.ctx.dataset_backend_plan(self.backend_name, run_prepared)
         private_tmp = self.tmp_root / f"shinobi-pystep-{uuid.uuid4().hex}" if self.tmp_root is not None else None
         full_argv, image_digest = build_container_argv(
@@ -503,10 +504,11 @@ class _ContainerLauncher:
             extra_dirs=extra_dirs,
             extra_readonly_paths=readonly_files,
             dataset_mounts=[(str(mount.source), mount.writable) for mount in dataset_plan.mounts] if dataset_plan is not None else None,
-            run_as_host_user=(self.ctx._config or AppConfig.load()).backend.run_as_host_user,
+            run_as_host_user=config.backend.run_as_host_user,
             pin=self.ctx._pin,
             container_name=container_name,
             private_tmp_host=str(private_tmp) if private_tmp is not None else None,
+            execution=config.execution,
         )
         if private_tmp is not None:
             private_tmp.mkdir(mode=0o700)

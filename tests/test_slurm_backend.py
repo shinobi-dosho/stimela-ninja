@@ -56,6 +56,44 @@ def test_script_wraps_command_in_apptainer_when_cab_has_image():
     assert "tool:latest" in script
 
 
+def test_script_exports_thread_env_for_containerised_step(no_thread_env):
+    """The job's container is told its core count just as a local one is."""
+    backend = SlurmBackend(workdir="/work")
+    cab = make_cab(image="tool:latest", resources=Resources(cpus=2.5))
+    script = backend._script(cab, ["tool"], {}, Path("/tmp/o"), Path("/tmp/e"))
+    assert "#SBATCH --cpus-per-task=3" in script
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        assert f"--env {var}=3" in script
+
+
+def test_forwarded_host_value_is_quoted_in_the_script(no_thread_env, monkeypatch):
+    """A forwarded value is the user's text, not ours: it must reach the job
+    script as one shell word, never as script syntax.
+    """
+    import shlex
+
+    odd = "4; touch /tmp/pwned $(id) 'q'"
+    monkeypatch.setenv("OMP_NUM_THREADS", odd)
+    backend = SlurmBackend(workdir="/work")
+    cab = make_cab(image="tool:latest", resources=Resources(cpus=2))
+    script = backend._script(cab, ["tool"], {}, Path("/tmp/o"), Path("/tmp/e"))
+    assert shlex.quote(f"OMP_NUM_THREADS={odd}") in script
+    command = next(line for line in script.splitlines() if line.startswith("apptainer "))
+    words = shlex.split(command)
+    assert words[words.index(f"OMP_NUM_THREADS={odd}") - 1] == "--env"
+
+
+def test_slurm_backend_takes_the_runs_config(no_thread_env, tmp_path):
+    from shinobi.backends import get_backend
+    from shinobi.config import AppConfig, ExecutionConfig
+
+    backend = get_backend("slurm", config=AppConfig(execution=ExecutionConfig(limit_threads=False)), workdir="/work")
+    cab = make_cab(image="tool:latest", resources=Resources(cpus=2))
+    script = backend._script(cab, ["tool"], {}, Path("/tmp/o"), Path("/tmp/e"))
+    assert "--cpus 2" in script
+    assert "OMP_NUM_THREADS" not in script
+
+
 def test_submit_returns_bare_job_id(monkeypatch):
     backend = SlurmBackend()
 

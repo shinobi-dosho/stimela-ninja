@@ -302,12 +302,15 @@ def register_step_backend(name: str, backend: Any) -> None:
     _STEP_BACKENDS[name] = backend
 
 
-def get_step_backend(name: str) -> Any:
+def get_step_backend(name: str, config: AppConfig | None = None) -> Any:
     """Resolve a backend instance by name, checking test overrides first.
 
     Args:
         name: Backend name, e.g. `"native"`, `"slurm"`, or a name registered
             via `register_step_backend`.
+        config: The run's configuration, handed to a backend that takes one
+            (see `shinobi.backends.get_backend`). Not applied to a
+            registered instance, which was configured when it was built.
 
     Returns:
         The backend instance registered under `name` in `_STEP_BACKENDS`,
@@ -317,7 +320,7 @@ def get_step_backend(name: str) -> Any:
         return _STEP_BACKENDS[name]
     from shinobi.backends import get_backend
 
-    return get_backend(name)
+    return get_backend(name, config=config)
 
 
 def _local_execution_identity(scope: Scope, ctx: "ExecContext", *, pinned: bool, func=None) -> ExecutionIdentity | None:
@@ -875,6 +878,7 @@ class ExecContext:
                 dataset_resources=self.workflow_dataset_resources(),
                 planned_inputs=self._planned_inputs,
                 product_captures=getattr(self, "_product_captures", None),
+                config=self._config,
             )
         elif isinstance(self.scope, Recipe):
             result = _run_recipe(
@@ -2296,6 +2300,7 @@ def _run_cab(
     dataset_resources: set[Path] | None = None,
     planned_inputs: BaseModel | dict[str, Any] | _ProductReservations | None = None,
     product_captures: dict[int, tuple[StepResult, list[str] | None]] | None = None,
+    config: AppConfig | None = None,
 ) -> StepResult:
     # `build_argv` would refuse this too, but only after the sandbox, stale
     # output clearing and parent creation below. `ctx.run()` from a bound
@@ -2341,7 +2346,7 @@ def _run_cab(
     run_cwd = sandbox_dir if sandbox_dir is not None else workspace
     from shinobi.backends.container import CONTAINER_RUNTIMES
 
-    backend = get_step_backend(backend_name)
+    backend = get_step_backend(backend_name, config=config)
     uses_mounts = backend_name in CONTAINER_RUNTIMES or (backend_name == "slurm" and cab.image and getattr(backend, "container_runtime", None))
     if dataset_resources or any(meta.family for meta in cab.field_meta.values()):
         from shinobi.ownership import validate_contained_execution

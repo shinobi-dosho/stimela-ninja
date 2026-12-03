@@ -2,7 +2,17 @@ import threading
 
 import pytest
 
-from shinobi.resources import Budget, ResourceBudget, Resources, delegated_controllers, detect_budget, format_size, parse_size
+from shinobi.resources import (
+    THREAD_POOL_VARS,
+    Budget,
+    ResourceBudget,
+    Resources,
+    delegated_controllers,
+    detect_budget,
+    format_size,
+    parse_size,
+    thread_pool_env,
+)
 
 # -- size parsing --
 
@@ -140,6 +150,25 @@ def test_resource_budget_config_modes(tmp_path):
     auto, source = ResourceBudget().resolve(tmp_path)
     assert auto.memory == 1000000000
     assert "cgroup v2" in source
+
+
+@pytest.mark.parametrize("cpus", [float("inf"), "inf", "Infinity"])
+def test_infinite_budget_cpus_is_unbounded(cpus):
+    """An infinite CPU budget meant "no CPU limit" before `Resources` refused
+    non-finite counts; it must still resolve to that, not to an error about a
+    step declaration.
+    """
+    budget = ResourceBudget(cpus=cpus, memory="unbounded")
+    assert budget.cpus == "unbounded"
+    totals, source = budget.resolve()
+    assert totals.cpus is None
+    assert "cpus=config" in source
+
+
+@pytest.mark.parametrize("cpus", [float("nan"), "nan", float("-inf")])
+def test_meaningless_budget_cpus_is_refused_naming_the_setting(cpus):
+    with pytest.raises(ValueError, match=r"execution\.resources\.cpus"):
+        ResourceBudget(cpus=cpus)
 
 
 # -- delegated controllers (what a rootless runtime can actually enforce) --
@@ -355,6 +384,32 @@ def test_all_cpus_is_not_a_backend_limit():
     assert Resources(cpus=4).enforceable_cpus == 4
     assert not Resources(cpus="all").is_empty()
     assert Resources(cpus="all").describe() == "cpus=all"
+
+
+def test_whole_cpus_rounds_up_with_floor_of_one():
+    """One rounding rule for Slurm's --cpus-per-task and the thread pools."""
+    assert Resources(cpus=4).whole_cpus == 4
+    assert Resources(cpus=1.5).whole_cpus == 2
+    assert Resources(cpus=0.25).whole_cpus == 1
+    assert Resources(cpus="all").whole_cpus is None
+    assert Resources(memory="1GiB").whole_cpus is None
+
+
+def test_thread_pool_env():
+    assert thread_pool_env(Resources(cpus=2.5)) == {"OMP_NUM_THREADS": "3", "OPENBLAS_NUM_THREADS": "3", "MKL_NUM_THREADS": "3"}
+    assert tuple(thread_pool_env(Resources(cpus=1))) == THREAD_POOL_VARS
+    assert thread_pool_env(Resources(cpus="all")) == {}
+    assert thread_pool_env(Resources(memory="1GiB")) == {}
+    assert thread_pool_env(None) == {}
+
+
+@pytest.mark.parametrize("cpus", [float("inf"), float("-inf"), float("nan"), "inf", "nan"])
+def test_non_finite_cpus_rejected(cpus):
+    """No core count to round, cap or admit against -- refuse it where it is
+    declared, not with an OverflowError in a backend.
+    """
+    with pytest.raises(ValueError, match="finite"):
+        Resources(cpus=cpus)
 
 
 def test_unconstrained_dimension_never_refuses():

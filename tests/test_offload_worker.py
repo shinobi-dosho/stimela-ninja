@@ -1069,6 +1069,52 @@ def test_changed_worker_pystep_code_restores_predecessor_state(backend, make_ven
     assert (ms / "table.dat").read_text() == "vis|v2"
 
 
+@pytest.mark.parametrize("limit_threads", [True, False])
+def test_worker_container_uses_the_frozen_execution_settings(limit_threads, tmp_path, monkeypatch, no_thread_env):
+    """A worker-run container takes `limit_threads` (and `enforce_resources`)
+    from the configuration frozen at submission, not the compute node's
+    default config file -- checked on the argv the real
+    `build_container_argv` builds for the worker's container.
+    """
+    from shinobi import pystep
+    from shinobi.backends import container
+    from shinobi.config import ExecutionConfig
+    from shinobi.resources import Resources
+    from tests import _venv_pystep_funcs as funcs
+
+    digest = "sha256:" + "e" * 64
+    real_container_argv = container.build_container_argv
+    built = []
+
+    def recording_container_argv(runtime, scope, argv, inputs, workdir, **kwargs):
+        built.append(real_container_argv(runtime, scope, argv, inputs, workdir, **kwargs)[0])
+        runner = "import os,runpy,sys;os.chdir(sys.argv[1]);runpy.run_path(sys.argv[2],run_name='__main__')"
+        return [sys.executable, "-c", runner, workdir, argv[-1]], digest
+
+    monkeypatch.setattr("shinobi.backends.container.build_container_argv", recording_container_argv)
+    monkeypatch.setattr("shinobi.backends.container.container_stopper", lambda *args: None)
+    # The default config says the opposite of the frozen one, so passing
+    # proves which of the two the worker read.
+    monkeypatch.setenv("SHINOBI_EXECUTION__LIMIT_THREADS", str(not limit_threads).lower())
+    ms = tmp_path / "frozen-config.ms"
+    ms.mkdir()
+    (ms / "table.dat").write_text("raw")
+    ref = pystep(name="mutate", backend="apptainer", image=f"repo/tool@{digest}")(funcs.mutation_v1)
+    ref = ref.model_copy(update={"step": ref.step.with_resources(Resources(cpus=2))})
+    config = AppConfig(execution=ExecutionConfig(limit_threads=limit_threads, enforce_resources="never"))
+    bundle = freeze_recipe(_mixed_pystep_recipe(tmp_path, ref), {"ms": ms}, config=config, workspace=tmp_path, code_roots=(Path.cwd(),))
+    workflow = prepare_worker_slurm(bundle, submission_root=tmp_path / "runs", worker_python=Path(sys.executable))
+    plan = ExecutionPlan.model_validate_json((workflow.submission_dir / "execution.json").read_text())
+    assert [record.state for record in _execute_all(workflow, plan)] == ["succeeded", "succeeded"]
+
+    [argv] = built
+    assert argv[:2] == ["apptainer", "exec"]
+    assert "--cpus" not in argv  # enforce_resources=never, also from the frozen config
+    thread_env = {argv[i + 1] for i, token in enumerate(argv) if token == "--env" and "_NUM_THREADS=" in argv[i + 1]}
+    expected = {"OMP_NUM_THREADS=2", "OPENBLAS_NUM_THREADS=2", "MKL_NUM_THREADS=2"} if limit_threads else set()
+    assert thread_env == expected
+
+
 def test_failed_worker_keeps_shared_sandbox_and_publishes_no_success(tmp_path):
     bad = _cab("bad", WriteIn)
     recipe = Recipe(

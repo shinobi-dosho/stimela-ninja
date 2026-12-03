@@ -877,6 +877,292 @@ def test_remote_build_never_probes_this_host(delegate):
     assert "--cpus" in argv
 
 
+# -- thread pools sized to the declaration --
+
+THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
+
+
+def _env_values(argv, flag):
+    """`{VAR: value}` for every `flag VAR=value` pair in argv."""
+    return dict(argv[i + 1].split("=", 1) for i, token in enumerate(argv) if token == flag)
+
+
+def _thread_env(argv, flag):
+    return {k: v for k, v in _env_values(argv, flag).items() if k in THREAD_VARS}
+
+
+def test_apptainer_exports_thread_env_matching_declared_cpus(no_thread_env):
+    """A `--cpus` quota is invisible to OpenMP/BLAS, which size their pools to
+    the host's cores; the container has to be told the number as well.
+    """
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = ApptainerBackend(workdir="/work")._wrap(cab, ["tool"], {})
+    assert argv[:4] == ["apptainer", "exec", "--cpus", "4"]
+    assert argv[4:10] == ["--env", "OMP_NUM_THREADS=4", "--env", "OPENBLAS_NUM_THREADS=4", "--env", "MKL_NUM_THREADS=4"]
+    assert argv.index("MKL_NUM_THREADS=4") < argv.index("docker://tool:latest")
+
+
+def test_docker_exports_thread_env_matching_declared_cpus(no_thread_env):
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = DockerBackend(workdir="/work", run_as_host_user=False)._wrap(cab, ["tool"], {})
+    assert argv == [
+        "docker",
+        "run",
+        "--rm",
+        "--cpus",
+        "4",
+        "-e",
+        "OMP_NUM_THREADS=4",
+        "-e",
+        "OPENBLAS_NUM_THREADS=4",
+        "-e",
+        "MKL_NUM_THREADS=4",
+        "-v",
+        "/work:/work",
+        "-w",
+        "/work",
+        "tool:latest",
+        "tool",
+    ]
+
+
+@pytest.mark.parametrize("cpus,expected", [(1.5, "2"), (0.25, "1"), (4, "4")])
+def test_thread_env_rounds_fractional_cpus_up(no_thread_env, cpus, expected):
+    """Same rounding as Slurm's --cpus-per-task, with a floor of one thread."""
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=cpus)})
+    argv, _ = ApptainerBackend(workdir="/work")._wrap(cab, ["tool"], {})
+    assert _thread_env(argv, "--env") == dict.fromkeys(THREAD_VARS, expected)
+
+
+@pytest.mark.parametrize("resources", [Resources(memory="1GiB"), Resources(cpus="all"), None])
+@pytest.mark.parametrize("runtime,flag", [("apptainer", "--env"), ("docker", "-e")])
+def test_no_thread_env_without_numeric_cpus(no_thread_env, resources, runtime, flag):
+    """`"all"` has no number to give, and nothing else declares one."""
+    cab = make_cab().model_copy(update={"resources": resources})
+    argv, _ = container.build_container_argv(runtime, cab, ["tool"], {}, "/work")
+    assert _thread_env(argv, flag) == {}
+
+
+@pytest.mark.parametrize("runtime", ["apptainer", "singularity"])
+def test_host_value_forwarded_under_apptainer(no_thread_env, monkeypatch, runtime):
+    """apptainer passes the host value through, but an image's %environment
+    overrides a passed-through value (verified on apptainer 1.5.5) -- so the
+    user's own setting is forwarded with `--env`, which beats the image.
+    """
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = container.build_container_argv(runtime, cab, ["tool"], {}, "/work")
+    assert _thread_env(argv, "--env") == {"OMP_NUM_THREADS": "8", "OPENBLAS_NUM_THREADS": "4", "MKL_NUM_THREADS": "4"}
+
+
+@pytest.mark.parametrize("runtime", ["apptainer", "singularity"])
+@pytest.mark.parametrize("prefix", ["APPTAINERENV_", "SINGULARITYENV_"])
+def test_runtime_prefixed_env_wins(no_thread_env, monkeypatch, runtime, prefix):
+    """A prefixed variable already beats both host and image, so nothing is
+    emitted for it -- not even a forwarded plain value, which it outranks.
+    """
+    monkeypatch.setenv(f"{prefix}MKL_NUM_THREADS", "2")
+    monkeypatch.setenv("MKL_NUM_THREADS", "8")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = container.build_container_argv(runtime, cab, ["tool"], {}, "/work")
+    assert _thread_env(argv, "--env") == {"OMP_NUM_THREADS": "4", "OPENBLAS_NUM_THREADS": "4"}
+
+
+@pytest.mark.parametrize("runtime", ["docker", "podman"])
+def test_host_value_forwarded_under_docker(no_thread_env, monkeypatch, runtime):
+    """docker passes no host environment, so leaving the flag out would lose
+    the user's value rather than respect it.
+    """
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    # a prefixed apptainer spelling means nothing to docker
+    monkeypatch.setenv("APPTAINERENV_MKL_NUM_THREADS", "2")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = container.build_container_argv(runtime, cab, ["tool"], {}, "/work")
+    assert _thread_env(argv, "-e") == {"OMP_NUM_THREADS": "8", "OPENBLAS_NUM_THREADS": "4", "MKL_NUM_THREADS": "4"}
+
+
+@pytest.mark.parametrize("runtime,flag", [("apptainer", "--env"), ("docker", "-e")])
+def test_empty_host_value_counts_as_unset(no_thread_env, monkeypatch, runtime, flag):
+    monkeypatch.setenv("OMP_NUM_THREADS", "")
+    monkeypatch.setenv("APPTAINERENV_OPENBLAS_NUM_THREADS", "")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = container.build_container_argv(runtime, cab, ["tool"], {}, "/work")
+    assert _thread_env(argv, flag) == dict.fromkeys(THREAD_VARS, "4")
+
+
+def test_thread_env_follows_declaration_when_cpus_dropped(no_thread_env, delegate):
+    """Without the cpu controller there is no quota to enforce, but the
+    declaration still says how many cores the step should use -- sizing is not
+    enforcement.
+    """
+    delegate("memory")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=2)})
+    argv, _ = ApptainerBackend(workdir="/work")._wrap(cab, ["tool"], {})
+    assert "--cpus" not in argv
+    assert _thread_env(argv, "--env") == dict.fromkeys(THREAD_VARS, "2")
+
+
+def test_thread_env_under_enforce_never(no_thread_env, monkeypatch):
+    monkeypatch.setenv("SHINOBI_EXECUTION__ENFORCE_RESOURCES", "never")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = DockerBackend(workdir="/work", run_as_host_user=False)._wrap(cab, ["tool"], {})
+    assert "--cpus" not in argv
+    assert _thread_env(argv, "-e") == dict.fromkeys(THREAD_VARS, "4")
+
+
+@pytest.mark.parametrize("runtime,flag", [("apptainer", "--env"), ("docker", "-e")])
+def test_limit_threads_opt_out(no_thread_env, monkeypatch, runtime, flag):
+    monkeypatch.setenv("SHINOBI_EXECUTION__LIMIT_THREADS", "false")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = container.build_container_argv(runtime, cab, ["tool"], {}, "/work")
+    assert _thread_env(argv, flag) == {}
+    assert "--cpus" in argv
+
+
+def test_remote_build_exports_thread_env(no_thread_env, delegate):
+    delegate("memory")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=3)})
+    argv, _ = container.build_container_argv("apptainer", cab, ["tool"], {}, "/work", runs_here=False)
+    assert _thread_env(argv, "--env") == dict.fromkeys(THREAD_VARS, "3")
+
+
+@pytest.mark.parametrize("runtime,flag", [("apptainer", "--env"), ("docker", "-e")])
+def test_private_tmp_and_thread_env_coexist(no_thread_env, runtime, flag, tmp_path):
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=2)})
+    argv, _ = container.build_container_argv(runtime, cab, ["tool"], {}, "/work", private_tmp_host=str(tmp_path / "tmp"))
+    assert _env_values(argv, flag) == {"TMPDIR": "/ninja-tmp", **dict.fromkeys(THREAD_VARS, "2")}
+
+
+def test_thread_env_decision_is_logged(no_thread_env, monkeypatch, caplog):
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    monkeypatch.setenv("SINGULARITYENV_MKL_NUM_THREADS", "2")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    with caplog.at_level("DEBUG", logger="shinobi.backends.container"):
+        container.build_container_argv("apptainer", cab, ["tool"], {}, "/work")
+    assert "exported OPENBLAS_NUM_THREADS" in caplog.text
+    assert "forwarded from the host OMP_NUM_THREADS" in caplog.text
+    assert "left to APPTAINERENV_/SINGULARITYENV_ MKL_NUM_THREADS" in caplog.text
+
+
+@pytest.mark.parametrize("cleanenv", ["APPTAINER_CLEANENV", "SINGULARITY_CLEANENV", "APPTAINER_CONTAINALL", "SINGULARITY_CONTAINALL"])
+@pytest.mark.parametrize("runtime", ["apptainer", "singularity"])
+def test_plain_host_value_does_not_count_under_cleanenv(no_thread_env, monkeypatch, cleanenv, runtime):
+    """A clean environment keeps a plain host VAR out of the container: it is
+    not the user's setting there, so it is neither forwarded nor allowed to
+    displace the declared count. The prefixed forms still get through.
+    """
+    monkeypatch.setenv(cleanenv, "1")
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    monkeypatch.setenv("APPTAINERENV_MKL_NUM_THREADS", "2")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = container.build_container_argv(runtime, cab, ["tool"], {}, "/work")
+    assert _thread_env(argv, "--env") == {"OMP_NUM_THREADS": "4", "OPENBLAS_NUM_THREADS": "4"}
+
+
+@pytest.mark.parametrize("value", ["0", "false", "No", ""])
+def test_cleanenv_explicitly_off_keeps_host_value(no_thread_env, monkeypatch, value):
+    monkeypatch.setenv("APPTAINER_CLEANENV", value)
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = container.build_container_argv("apptainer", cab, ["tool"], {}, "/work")
+    assert _thread_env(argv, "--env")["OMP_NUM_THREADS"] == "8"
+
+
+def test_cleanenv_does_not_affect_docker(no_thread_env, monkeypatch):
+    monkeypatch.setenv("APPTAINER_CLEANENV", "1")
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = container.build_container_argv("docker", cab, ["tool"], {}, "/work")
+    assert _thread_env(argv, "-e")["OMP_NUM_THREADS"] == "8"
+
+
+@pytest.fixture
+def broken_default_config(monkeypatch, tmp_path):
+    """A default config file that cannot be loaded."""
+    from shinobi.config import AppConfig
+
+    bad = tmp_path / "config.yml"
+    bad.write_text("execution: [not, a, mapping\n")
+    monkeypatch.setattr("shinobi.config.DEFAULT_CONFIG_FILE", bad)
+    monkeypatch.setattr(AppConfig, "_config_file", bad)
+    with pytest.raises(Exception):
+        AppConfig.load()
+    return bad
+
+
+@pytest.mark.parametrize("runtime", ["apptainer", "docker"])
+def test_undeclared_step_never_reads_default_config(broken_default_config, runtime):
+    """Only a declaration needs the execution settings; a step declaring
+    nothing must not start failing because the config file is unreadable.
+    """
+    argv, _ = container.build_container_argv(runtime, make_cab(), ["tool"], {}, "/work")
+    assert "tool:latest" in argv or "docker://tool:latest" in argv
+
+
+def test_explicit_execution_settings_skip_the_default_config(no_thread_env, broken_default_config):
+    from shinobi.config import ExecutionConfig
+
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = container.build_container_argv("apptainer", cab, ["tool"], {}, "/work", execution=ExecutionConfig(limit_threads=False))
+    assert _thread_env(argv, "--env") == {}
+    assert "--cpus" in argv
+
+
+@pytest.fixture
+def opt_out_config(no_thread_env, monkeypatch, tmp_path):
+    """The run's config, loaded from a `--config` file that turns the
+    variables off while the default config leaves them on.
+    """
+    from shinobi.config import AppConfig
+
+    monkeypatch.setattr(AppConfig, "_config_file", AppConfig._config_file)  # load() rebinds it; restore after
+    path = tmp_path / "run.yml"
+    path.write_text("execution:\n  limit_threads: false\n")
+    config = AppConfig.load(config_file=path)
+    monkeypatch.setattr(AppConfig, "_config_file", tmp_path / "missing.yml")
+    assert config.execution.limit_threads is False and AppConfig.load().execution.limit_threads is True
+    return config
+
+
+@pytest.mark.parametrize("name", ["apptainer", "docker"])
+def test_config_file_opt_out_reaches_container_backend(no_thread_env, opt_out_config, name):
+    from shinobi.steps.dispatch import get_step_backend
+
+    backend = get_step_backend(name, config=opt_out_config)
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = backend._wrap(cab, ["tool"], {})
+    assert _thread_env(argv, "--env" if name == "apptainer" else "-e") == {}
+    assert "--cpus" in argv
+
+
+def test_backends_without_config_ignore_it(opt_out_config):
+    from shinobi.backends import get_backend
+    from shinobi.backends.native import NativeBackend
+
+    assert isinstance(get_backend("native", config=opt_out_config), NativeBackend)
+
+
+def test_config_file_opt_out_reaches_a_dispatched_cab(no_thread_env, opt_out_config, monkeypatch):
+    """The real route: `_dispatch(_config=...)` -> step ctx -> `_run_cab` ->
+    backend, as the CLI's `--config` and a detached worker's bundle config
+    both travel.
+    """
+    from shinobi.results import BackendRun
+    from shinobi.steps.dispatch import _dispatch
+
+    seen = []
+
+    def fake_run(argv, **kwargs):
+        seen.append(argv)
+        return BackendRun(returncode=0)
+
+    monkeypatch.setattr(container, "run_streaming", fake_run)
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    _dispatch(cab, None, backend="apptainer", _config=opt_out_config)
+    assert "--cpus" in seen[0]
+    assert _thread_env(seen[0], "--env") == {}
+
+
 @pytest.mark.parametrize(
     "stderr",
     [

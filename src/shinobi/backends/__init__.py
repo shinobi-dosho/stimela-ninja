@@ -11,10 +11,13 @@ raw ``BackendRun`` (returncode/stdout/stderr), nothing schema-aware.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from shinobi.results import BackendRun
 from shinobi.steps.schema import Cab
+
+if TYPE_CHECKING:
+    from shinobi.config import AppConfig
 
 
 class Backend(ABC):
@@ -23,9 +26,13 @@ class Backend(ABC):
     Attributes:
         name: Registry key used to look up this backend (e.g. ``"native"``,
             ``"container"``, ``"slurm"``).
+        takes_config: Whether the constructor accepts the run's
+            ``config: AppConfig``, so settings from a ``--config`` file reach
+            the backend (see `get_backend`).
     """
 
     name: str
+    takes_config: ClassVar[bool] = False
 
     @abstractmethod
     def run(
@@ -86,11 +93,14 @@ def register(backend_cls: type[Backend]) -> type[Backend]:
     return backend_cls
 
 
-def get_backend(name: str, **opts) -> Backend:
+def get_backend(name: str, *, config: AppConfig | None = None, **opts) -> Backend:
     """Instantiate a registered backend by name.
 
     Args:
         name: Registry key of the backend (e.g. ``"native"``, ``"slurm"``).
+        config: The run's configuration, forwarded to a backend whose
+            ``takes_config`` is set and ignored by the rest. ``None`` leaves
+            such a backend to load the default config file and environment.
         **opts: Keyword arguments forwarded to the backend's constructor.
 
     Returns:
@@ -103,6 +113,8 @@ def get_backend(name: str, **opts) -> Backend:
         backend_cls = _REGISTRY[name]
     except KeyError:
         raise ValueError(f"unknown backend '{name}' (available: {', '.join(registered_backend_names())})") from None
+    if config is not None and backend_cls.takes_config:
+        opts["config"] = config
     return backend_cls(**opts)
 
 

@@ -639,6 +639,18 @@ def test_venv_changes_cache_key():
     assert with_venv != other_venv
 
 
+def test_resources_do_not_enter_cache_key():
+    """A declaration changes how a step is constrained (limits, thread-pool
+    variables), not what it computes -- re-tuning it must not invalidate.
+    """
+    from shinobi.resources import Resources
+
+    scope = Cab(name="c", command="c", image="repo/tool:latest", inputs_model=Inputs, outputs_model=Outputs)
+    base = compute_cache_key(scope, None, {"x": 1})
+    for resources in (Resources(cpus=1), Resources(cpus=8, memory="4GiB"), Resources(cpus="all")):
+        assert compute_cache_key(scope.with_resources(resources), None, {"x": 1}) == base
+
+
 def test_resolved_code_image_and_venv_identity_change_cache_key_independently():
     scope = Cab(name="c", command="c", image="repo/tool:latest", inputs_model=Inputs, outputs_model=Outputs)
     base = compute_cache_key(scope, None, {"x": 1}, execution=ExecutionIdentity(code_digest="code-a", image_digest="sha256:image-a"))

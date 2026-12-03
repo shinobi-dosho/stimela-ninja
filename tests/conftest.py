@@ -90,6 +90,22 @@ def _full_cgroup_delegation(monkeypatch):
 
 
 @pytest.fixture
+def no_thread_env(monkeypatch):
+    # Container argv carries the thread-pool variables unless the *developer's*
+    # environment already sets them (see container._thread_env_flags) -- clear
+    # every spelling the precedence reads, and the opt-out, so assertions on
+    # the emitted flags don't depend on the shell the suite runs in.
+    from shinobi.resources import THREAD_POOL_VARS
+
+    for var in THREAD_POOL_VARS:
+        for name in (var, f"APPTAINERENV_{var}", f"SINGULARITYENV_{var}"):
+            monkeypatch.delenv(name, raising=False)
+    for name in ("APPTAINER_CLEANENV", "SINGULARITY_CLEANENV", "APPTAINER_CONTAINALL", "SINGULARITY_CONTAINALL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("SHINOBI_EXECUTION__LIMIT_THREADS", raising=False)
+
+
+@pytest.fixture
 def native():
     return NativeBackend()
 

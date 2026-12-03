@@ -245,14 +245,16 @@ between a soft scheduling hint and a real limit:
    * - ``docker`` / ``podman``
      - Emits ``--cpus`` / ``--memory``. Enforced by the container runtime: a
        runaway is killed inside its own cgroup rather than eating memory its
-       siblings are using.
+       siblings are using. A numeric ``cpus`` also sets the thread-pool
+       variables with ``-e`` (see below).
    * - ``apptainer`` / ``singularity``
      - Emits ``--cpus`` / ``--memory``, same spelling and same effect
        (verified: ``--memory 256M`` really does produce a cgroup scope with
        ``memory.max=268435456``). Needs cgroup delegation -- cgroups v2 under
        systemd -- and delegation is **per controller**, so shinobi emits only
        the dimensions this session can enforce and warns about the rest (see
-       below).
+       below). A numeric ``cpus`` also sets the thread-pool variables with
+       ``--env``.
    * - ``slurm``
      - Emits ``#SBATCH --cpus-per-task`` / ``--mem``, rounded up. Any
        explicitly configured ``sbatch_opts`` win over the derived values.
@@ -260,11 +262,64 @@ between a soft scheduling hint and a real limit:
      - **Nothing.** There is no container and no cgroup, so the declaration is
        honoured only by shinobi's own admission control -- it decides whether
        to *start* the step and cannot constrain it afterwards. If a native
-       step's declaration is wrong, nothing catches it.
+       step's declaration is wrong, nothing catches it. No thread-pool
+       variables are set either: the step inherits your environment as is.
 
 The same values also feed the local scheduler's admission control, so a step's
 declaration is used consistently whether it gates a thread pool or a cluster
 allocation.
+
+Thread pools follow the declaration
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A CPU limit is a cgroup quota, and the tool inside cannot see it: OpenMP and
+BLAS runtimes size their thread pools from the cores they can see, which is
+the whole host. Under a small quota such a pool is throttled almost every
+scheduling period -- a CASA ``tclean`` capped at one core on a 96-core host ran
+about 440 threads and spent 57 minutes on a PSF that takes seconds uncapped.
+
+So a containerised step that declares a numeric ``cpus`` is also given
+``OMP_NUM_THREADS``, ``OPENBLAS_NUM_THREADS`` and ``MKL_NUM_THREADS``, set to
+the declaration rounded **up** to whole cores (at least one) -- the same
+number Slurm's ``--cpus-per-task`` gets. ``OMP_NUM_THREADS`` sets only the
+initial pool size, so a tool told a thread count explicitly (``wsclean -j``,
+DDFacet's ``NCPU``) still uses that. ``cpus="all"`` sets nothing: it has no
+number to give.
+
+A value you set yourself wins, variable by variable (an empty value counts as
+unset):
+
+- ``apptainer`` / ``singularity``: an ``APPTAINERENV_``/``SINGULARITYENV_``
+  form of the variable already reaches the container ahead of everything else,
+  so shinobi emits nothing for it. A plain variable in your shell is forwarded
+  with ``--env``, so that it beats a value the image sets (see below). Under
+  ``APPTAINER_CLEANENV`` or ``APPTAINER_CONTAINALL`` (or the ``SINGULARITY_``
+  spellings) a plain variable never reaches the container and is not
+  forwarded; only the prefixed forms count as yours there.
+- ``docker`` / ``podman`` pass no host environment, so a value you set is
+  forwarded with ``-e``.
+
+A Slurm job script is judged against the environment it is compiled in, which
+``sbatch`` hands on to the job by default.
+
+This is sizing, not enforcement, so it applies even where ``--cpus`` is not
+emitted -- a session without the ``cpu`` controller, or
+``execution.enforce_resources: never``.
+
+Images can set these variables too. Under apptainer a variable set in the
+image's ``%environment`` overrides one merely passed through from your shell,
+while ``--env`` and the ``APPTAINERENV_``/``SINGULARITYENV_`` forms override
+the image -- which is why shinobi forwards your shell's value rather than
+relying on pass-through. Under docker and podman ``-e`` likewise overrides an
+image's ``ENV``. So with ``limit_threads`` on, an image's own setting of these
+variables never survives: the container gets your value or the declared count.
+A container pystep that assigns ``os.environ`` before importing a threaded
+library replaces the value for itself.
+
+To leave a container's thread environment exactly as the runtime and image
+make it -- the only way to keep the image's own setting -- set
+``execution.limit_threads: false`` (see :doc:`config`). A ``--config`` file
+applies to every container the run launches.
 
 Partial cgroup delegation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

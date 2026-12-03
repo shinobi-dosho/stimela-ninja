@@ -31,6 +31,7 @@ Settings
         cpus: auto               #   auto | unbounded | a number
         memory: auto             #   auto | unbounded | e.g. "250GiB"
       enforce_resources: auto    # backend-side limits: auto | always | never
+      limit_threads: true        # size container thread pools to declared cpus
       clear_stale_outputs: true  # replace declared direct-write products before running
     log:
       dir: "."                   # log output directory
@@ -93,12 +94,24 @@ failing every step that declares both. Check what you have with::
 
 ``always`` emits everything declared and lets the runtime fail loudly if it
 cannot apply it (the behaviour before this was per-dimension). ``never`` emits
-nothing, leaving the scheduler's admission control as the only consumer of a
-declaration -- for a site that wants planning without backend enforcement.
+no limit flags, leaving the scheduler's admission control as the only consumer
+of a declaration -- for a site that wants planning without backend enforcement.
+The thread-pool variables below are not limits, and ``never`` does not remove
+them.
 Docker is unaffected by the probe either way: its limits are applied by a root
 daemon, whose reach your session's delegation says nothing about. So is a
 Slurm job script, which is compiled here but runs on a compute node this host
 cannot inspect. See :doc:`backends`.
+
+``execution.limit_threads`` (default ``true``) gives a containerised step that
+declares a numeric ``cpus`` the variables ``OMP_NUM_THREADS``,
+``OPENBLAS_NUM_THREADS`` and ``MKL_NUM_THREADS``, set to that count rounded up
+-- or to your own value where you set one. A CPU quota is invisible to the tool inside it,
+and an OpenMP or BLAS pool sized to the host's cores under a small quota runs
+orders of magnitude slower. It applies whatever ``enforce_resources`` says.
+Set it to ``false`` (or ``SHINOBI_EXECUTION__LIMIT_THREADS=false``) to leave a
+container's thread environment as the runtime and image make it. See
+:doc:`backends` for how your own values take precedence.
 
 ``backend.run_as_host_user`` (docker/podman only, default ``True``) adds
 ``--user uid:gid`` plus ``HOME=<workdir>`` so bind-mounted outputs come out
