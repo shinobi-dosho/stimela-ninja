@@ -180,6 +180,50 @@ jobs:
       - name: Run real state export, materialization and process-death recovery
         run: uv run --no-sync pytest -q --durations=25 -o pythonpath= tests/test_dataset_state.py tests/test_dataset_state_live.py tests/test_state_precision.py tests/test_state_metadata.py tests/test_state_qualification.py tests/test_state_replay_structure.py
 
+  noise-analysis:
+    if: github.event_name != 'schedule'
+    name: Noise example measurement (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      # The lock resolves scipy 1.17 below Python 3.12 and 1.18 from it; run both.
+      matrix:
+        python-version: ['3.11', '3.12']
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Checkout explicit Dosho candidate
+        uses: actions/checkout@v7
+        with:
+          repository: shinobi-dosho/dosho
+          ref: ${{ inputs.dosho-ref || 'main' }}
+          path: .work-cache/dosho-candidate
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Install locked measurement dependencies and candidate wheels
+        run: |
+          uv sync --python ${{ matrix.python-version }} --locked --group dev --group noise-analysis
+          bash .github/scripts/install-candidate-pair.sh .work-cache/dosho-candidate
+
+      # The numeric tests skip without numpy, scipy and astropy, as they must
+      # in the ordinary matrix. Import them here so a broken install fails
+      # this job instead of letting those tests skip.
+      - name: Verify measurement dependencies
+        run: uv run --no-sync python -c "import numpy, scipy, astropy.io.fits, astropy.wcs; print(numpy.__version__, scipy.__version__, astropy.__version__)"
+
+      # The ported campaign measurement, including its golden values.
+      - name: Run the noise example's measurement tests
+        run: uv run --no-sync pytest -q --durations=25 -o pythonpath= -rs tests/test_noise_measure_example.py
+
   audit:
     if: github.event_name != 'schedule'
     name: Dependency audit

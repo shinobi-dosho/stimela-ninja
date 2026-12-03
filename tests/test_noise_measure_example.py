@@ -156,3 +156,59 @@ def test_measure_labels_and_checks_pairs(example, tmp_path):
     (directories[1] / "image.psf.fits").unlink()
     with pytest.raises(ValueError, match="missing dirty image or PSF"):
         example.measure.func.__wrapped__(**inputs)
+
+
+# Produced by running analyze_noise_campaign.measure_pair (the published
+# campaign's script, which `measure` ports) on the pair _golden_pair writes,
+# with noise_pixels=32, under Python 3.11 / numpy 2.4.6 / scipy 1.17.1 /
+# astropy 8.0.3. Python 3.12 / numpy 2.5 / scipy 1.18.1 and base-astro's
+# numpy 1.26.4 / scipy 1.17.1 / astropy 7.2.2 agree within 2e-14 relative.
+GOLDEN = {
+    "noise_std": 9.848130468953635e-06,
+    "noise_rms": 9.84535140681659e-06,
+    "noise_mad": 9.956634474063956e-06,
+    "direct": {"major_arcsec": 7.063575598233413, "minor_arcsec": 4.710289001699653, "pa_deg": 120.0},
+    "fits": [
+        {"cutoff": 0.2, "major_arcsec": 7.064460135000057, "minor_arcsec": 4.709640090000037},
+        {"cutoff": 0.35, "major_arcsec": 7.064460135552484, "minor_arcsec": 4.7096400906235125},
+        {"cutoff": 0.5, "major_arcsec": 7.064460134999969, "minor_arcsec": 4.7096400900034645},
+    ],
+}
+
+
+def _golden_pair(np, fits, wcs, folder):
+    # Fixed-seed noise and a 30-degree elliptical Gaussian PSF on a SIN grid
+    # of 1-arcsec pixels.
+    folder.mkdir(parents=True)
+    world = wcs.WCS(naxis=2)
+    world.wcs.ctype = ["RA---SIN", "DEC--SIN"]
+    world.wcs.crval = [6.084, -15.0]
+    world.wcs.crpix = [33, 33]
+    world.wcs.cdelt = [-1 / 3600, 1 / 3600]
+    world.wcs.cunit = ["deg", "deg"]
+    header = world.to_header()
+    header["BUNIT"] = "Jy/beam"
+    header["WSCWEIGH"] = "Briggs'(0)"
+    yy, xx = np.indices((64, 64)) - 32
+    angle = np.deg2rad(30.0)
+    u = xx * np.cos(angle) + yy * np.sin(angle)
+    v = -xx * np.sin(angle) + yy * np.cos(angle)
+    fits.writeto(folder / "image-dirty.fits", np.random.default_rng(20261203).normal(scale=1e-5, size=(64, 64)), header)
+    fits.writeto(folder / "image-psf.fits", np.exp(-0.5 * ((u / 3.0) ** 2 + (v / 2.0) ** 2)), header)
+    return folder
+
+
+def test_measure_matches_published_analysis(example, tmp_path):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+    fits = pytest.importorskip("astropy.io.fits")
+    wcs = pytest.importorskip("astropy.wcs")
+    folder = _golden_pair(np, fits, wcs, tmp_path / "continuum" / "robust-3" / "wsclean")
+    inputs = {"instrument": "meerkat", "declination": -15, "directories": [folder], "modes": ["continuum"], "robust": [0.0], "variants": ["default"], "noise_pixels": 32}
+    output = example.measure.func.__wrapped__(**inputs, metrics=str(tmp_path / "metrics.json"))
+    (row,) = json.loads(output.metrics.read_text())["rows"]
+    exact = pytest.approx
+    assert {key: row[key] for key in ("noise_std", "noise_rms", "noise_mad")} == exact({key: GOLDEN[key] for key in ("noise_std", "noise_rms", "noise_mad")}, rel=1e-12)
+    assert {key: row["direct"][key] for key in GOLDEN["direct"]} == exact(GOLDEN["direct"], rel=1e-12)
+    for fit, golden in zip(row["fits"], GOLDEN["fits"], strict=True):
+        assert {key: fit[key] for key in golden} == exact(golden, rel=1e-12)
