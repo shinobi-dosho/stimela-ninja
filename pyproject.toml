@@ -80,6 +80,17 @@ examples = ["dosho"]
 # backend. That one needs simms on PATH:
 #   uv pip install --no-deps simms
 
+# Numeric coverage of the noise example's measurement step, which runs in
+# dosho's base-astro image (numpy<2, astropy 7.2.2, scipy 1.17.1). The floors
+# are that image's versions; astropy and numpy resolve together with the `fits`
+# extra (uv locks groups and extras as one), so CI runs the current releases.
+# The CI job installs this group and runs tests/test_noise_measure_example.py.
+noise-analysis = [
+    "numpy>=1.26.4",
+    "scipy>=1.17.1",
+    "astropy>=7.2.2",
+]
+
 # Documentation build (Sphinx + Furo + autodoc). `uv sync --group docs`.
 docs = [
     "sphinx>=7.2",
