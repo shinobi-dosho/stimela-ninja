@@ -840,6 +840,20 @@ def _resource_flags(scope: Scope, runtime: str, *, execution: ExecutionConfig, r
     return flags
 
 
+# Environment spellings of `--cleanenv`/`--containall`, either of which stops
+# apptainer/singularity passing the host environment into the container.
+_CLEANENV_VARS = ("APPTAINER_CLEANENV", "SINGULARITY_CLEANENV", "APPTAINER_CONTAINALL", "SINGULARITY_CONTAINALL")
+
+
+def _env_flag_set(value: str | None) -> bool:
+    """Whether a runtime's boolean environment option is on. Anything set
+    and not an explicit false counts, erring towards "the host environment
+    does not get through" -- the side on which the tool is still told its
+    core count.
+    """
+    return bool(value) and value.strip().lower() not in {"0", "f", "false", "no", "off"}
+
+
 def _thread_env_flags(scope: Scope, runtime: str, *, enabled: bool, environ: Mapping[str, str] | None = None) -> list[str]:
     """Environment flags sizing the container's thread pools to its declared
     `cpus`, for every variable the user has not already set.
@@ -857,7 +871,11 @@ def _thread_env_flags(scope: Scope, runtime: str, *, enabled: bool, environ: Map
     - apptainer/singularity pass the host environment through by default and
       honour `APPTAINERENV_`/`SINGULARITYENV_` prefixes, so when `VAR` or
       either prefixed form is set nothing is emitted -- `--env` would
-      override what the runtime already delivers.
+      override what the runtime already delivers. Under
+      `APPTAINER_CLEANENV`/`APPTAINER_CONTAINALL` (or their `SINGULARITY_`
+      spellings) a plain `VAR` never reaches the container, so only the
+      prefixed forms count as the user's setting there; letting a plain one
+      suppress the flag would hand the tool the host's core count again.
     - docker/podman pass no host environment, so a set `VAR` is forwarded
       as `-e VAR=<value>`; otherwise `-e VAR=<n>`.
 
@@ -880,6 +898,7 @@ def _thread_env_flags(scope: Scope, runtime: str, *, enabled: bool, environ: Map
         return []
     env = os.environ if environ is None else environ
     docker_like = runtime in _DOCKER_LIKE
+    passes_host_env = not any(_env_flag_set(env.get(name)) for name in _CLEANENV_VARS)
     flags: list[str] = []
     exported: list[str] = []
     forwarded: list[str] = []
@@ -893,7 +912,7 @@ def _thread_env_flags(scope: Scope, runtime: str, *, enabled: bool, environ: Map
             else:
                 flags += ["-e", f"{var}={n}"]
                 exported.append(var)
-        elif any(env.get(name) for name in (var, f"APPTAINERENV_{var}", f"SINGULARITYENV_{var}")):
+        elif any(env.get(name) for name in (*((var,) if passes_host_env else ()), f"APPTAINERENV_{var}", f"SINGULARITYENV_{var}")):
             skipped.append(var)
         else:
             flags += ["--env", f"{var}={n}"]
@@ -1066,6 +1085,7 @@ def build_container_argv(
     runs_here: bool = True,
     container_name: str | None = None,
     private_tmp_host: str | None = None,
+    execution: ExecutionConfig | None = None,
 ) -> tuple[list[str], str | None]:
     """Wrap argv in a container-runtime invocation. Shared with the Slurm
     backend, which runs cabs under apptainer the same way a plain
@@ -1117,6 +1137,12 @@ def build_container_argv(
     apptainer/singularity (which pass it through), forwarded under
     docker/podman (which don't). See `_thread_env_flags`.
 
+    `execution` is the run's execution settings (`enforce_resources`,
+    `limit_threads`), so a `--config` file reaches the argv. When None they
+    are loaded from the default config file and environment -- and only for
+    a step that declares resources, so a step that declares nothing never
+    depends on that file being readable.
+
     `container_name` names the container (`--name`) under docker/podman, so
     that it can be stopped by name later -- see `container_stopper` for why
     those two runtimes need a handle at all. Ignored for apptainer-likes,
@@ -1129,9 +1155,13 @@ def build_container_argv(
         name = getattr(scope, "name", "<scope>")
         raise BackendError(f"'{name}' has no image, cannot run under {runtime}")
 
-    execution = AppConfig.load().execution
-    limit_flags = _resource_flags(scope, runtime, execution=execution, runs_here=runs_here)
-    thread_env = _thread_env_flags(scope, runtime, enabled=execution.limit_threads)
+    limit_flags: list[str] = []
+    thread_env: list[str] = []
+    if scope.resources is not None:
+        if execution is None:
+            execution = AppConfig.load().execution
+        limit_flags = _resource_flags(scope, runtime, execution=execution, runs_here=runs_here)
+        thread_env = _thread_env_flags(scope, runtime, enabled=execution.limit_threads)
 
     # With provenance on, resolve (and digest-pin) the image before building
     # the argv, so the reference that runs is the one recorded. Otherwise run
@@ -1199,11 +1229,14 @@ def build_container_argv(
 class ContainerBackend(Backend):
     """Backend that runs cabs via a container runtime (docker/podman/apptainer)."""
 
+    takes_config = True
+
     def __init__(
         self,
         runtime: str,
         workdir: str | None = None,
         run_as_host_user: bool | None = None,
+        config: AppConfig | None = None,
     ):
         """Initialize the backend for a given container runtime.
 
@@ -1214,6 +1247,10 @@ class ContainerBackend(Backend):
             run_as_host_user: Whether to run docker/podman containers as the
                 invoking host user (see `build_container_argv`). Defaults to
                 `AppConfig.backend.run_as_host_user` when not given.
+            config: The run's configuration (dispatch passes the step's, so
+                a `--config` file applies). Supplies the `run_as_host_user`
+                default and the execution settings for every argv; when None,
+                both come from the default config file and environment.
 
         Raises:
             ValueError: If `runtime` is not a supported container runtime.
@@ -1222,7 +1259,10 @@ class ContainerBackend(Backend):
             raise ValueError(f"unsupported container runtime '{runtime}'")
         self.runtime = runtime
         self.workdir = workdir or os.getcwd()
-        self.run_as_host_user = AppConfig.load().backend.run_as_host_user if run_as_host_user is None else run_as_host_user
+        self.execution = config.execution if config is not None else None
+        if run_as_host_user is None:
+            run_as_host_user = (config or AppConfig.load()).backend.run_as_host_user
+        self.run_as_host_user = run_as_host_user
 
     def _wrap(
         self,
@@ -1245,6 +1285,7 @@ class ContainerBackend(Backend):
             pin=pin,
             container_name=container_name,
             dataset_mounts=[(str(mount.source), mount.writable) for mount in dataset_plan.mounts] if dataset_plan is not None else None,
+            execution=self.execution,
         )
 
     def run(
@@ -1300,14 +1341,15 @@ class DockerBackend(ContainerBackend):
 
     name = "docker"
 
-    def __init__(self, workdir: str | None = None, run_as_host_user: bool | None = None):
+    def __init__(self, workdir: str | None = None, run_as_host_user: bool | None = None, config: AppConfig | None = None):
         """Initialize a Docker-backed container backend.
 
         Args:
             workdir: Working directory to bind-mount and run inside.
             run_as_host_user: Whether to run as the invoking host user.
+            config: The run's configuration; see `ContainerBackend`.
         """
-        super().__init__("docker", workdir, run_as_host_user)
+        super().__init__("docker", workdir, run_as_host_user, config)
 
 
 @register
@@ -1316,14 +1358,15 @@ class PodmanBackend(ContainerBackend):
 
     name = "podman"
 
-    def __init__(self, workdir: str | None = None, run_as_host_user: bool | None = None):
+    def __init__(self, workdir: str | None = None, run_as_host_user: bool | None = None, config: AppConfig | None = None):
         """Initialize a Podman-backed container backend.
 
         Args:
             workdir: Working directory to bind-mount and run inside.
             run_as_host_user: Whether to run as the invoking host user.
+            config: The run's configuration; see `ContainerBackend`.
         """
-        super().__init__("podman", workdir, run_as_host_user)
+        super().__init__("podman", workdir, run_as_host_user, config)
 
 
 @register
@@ -1332,14 +1375,15 @@ class ApptainerBackend(ContainerBackend):
 
     name = "apptainer"
 
-    def __init__(self, workdir: str | None = None, run_as_host_user: bool | None = None):
+    def __init__(self, workdir: str | None = None, run_as_host_user: bool | None = None, config: AppConfig | None = None):
         """Initialize an Apptainer-backed container backend.
 
         Args:
             workdir: Working directory to bind-mount and run inside.
             run_as_host_user: Ignored for apptainer (always runs as host user).
+            config: The run's configuration; see `ContainerBackend`.
         """
-        super().__init__("apptainer", workdir, run_as_host_user)
+        super().__init__("apptainer", workdir, run_as_host_user, config)
 
 
 @register
@@ -1355,11 +1399,12 @@ class SingularityBackend(ContainerBackend):
 
     name = "singularity"
 
-    def __init__(self, workdir: str | None = None, run_as_host_user: bool | None = None):
+    def __init__(self, workdir: str | None = None, run_as_host_user: bool | None = None, config: AppConfig | None = None):
         """Initialize a Singularity-backed container backend.
 
         Args:
             workdir: Working directory to bind-mount and run inside.
             run_as_host_user: Ignored for singularity (always runs as host user).
+            config: The run's configuration; see `ContainerBackend`.
         """
-        super().__init__("singularity", workdir, run_as_host_user)
+        super().__init__("singularity", workdir, run_as_host_user, config)

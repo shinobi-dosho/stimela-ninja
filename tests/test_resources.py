@@ -384,6 +384,15 @@ def test_thread_pool_env():
     assert thread_pool_env(None) == {}
 
 
+@pytest.mark.parametrize("cpus", [float("inf"), float("-inf"), float("nan"), "inf", "nan"])
+def test_non_finite_cpus_rejected(cpus):
+    """No core count to round, cap or admit against -- refuse it where it is
+    declared, not with an OverflowError in a backend.
+    """
+    with pytest.raises(ValueError, match="finite"):
+        Resources(cpus=cpus)
+
+
 def test_unconstrained_dimension_never_refuses():
     budget = Budget(Resources(cpus=4, memory=None))
     for _ in range(5):

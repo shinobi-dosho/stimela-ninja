@@ -66,6 +66,17 @@ def test_script_exports_thread_env_for_containerised_step(no_thread_env):
         assert f"--env {var}=3" in script
 
 
+def test_slurm_backend_takes_the_runs_config(no_thread_env, tmp_path):
+    from shinobi.backends import get_backend
+    from shinobi.config import AppConfig, ExecutionConfig
+
+    backend = get_backend("slurm", config=AppConfig(execution=ExecutionConfig(limit_threads=False)), workdir="/work")
+    cab = make_cab(image="tool:latest", resources=Resources(cpus=2))
+    script = backend._script(cab, ["tool"], {}, Path("/tmp/o"), Path("/tmp/e"))
+    assert "--cpus 2" in script
+    assert "OMP_NUM_THREADS" not in script
+
+
 def test_submit_returns_bare_job_id(monkeypatch):
     backend = SlurmBackend()
 

@@ -446,6 +446,16 @@ def test_compiled_container_job_exports_thread_env(no_thread_env):
     assert "OMP_NUM_THREADS" not in scripts["use"]
 
 
+def test_compile_slurm_takes_the_callers_execution_settings(no_thread_env):
+    from shinobi.config import ExecutionConfig
+
+    make = Cab(name="make", command="mk", inputs_model=MakeIn, outputs_model=MSOut, image="repo/img:1", resources=Resources(cpus=4))
+    wf = compile_slurm(_linear_recipe(make=make), {"ms": "/scratch/x.ms"}, workdir="/work", container_runtime="apptainer", execution=ExecutionConfig(limit_threads=False))
+    script = next(job.script for job in wf.jobs if job.name == "make")
+    assert "--cpus 4" in script
+    assert "OMP_NUM_THREADS" not in script
+
+
 def test_workflow_sbatch_opts_win_over_a_step_declaration():
     make = Cab(name="make", command="mk", inputs_model=MakeIn, outputs_model=MSOut, resources=Resources(memory="32GiB"))
     wf = compile_slurm(

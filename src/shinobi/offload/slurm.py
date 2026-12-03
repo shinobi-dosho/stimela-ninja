@@ -58,7 +58,7 @@ from shinobi.backends.slurm_script import (
     safe_slurm_name,
     sbatch_resource_opts,
 )
-from shinobi.config import AppConfig
+from shinobi.config import AppConfig, ExecutionConfig
 from shinobi.dataset_access import ResolvedAccessPlanner, scope_tree_has_dataset_contract
 from shinobi.exceptions import BackendError, DatasetLifecycleUnavailableError
 from shinobi.graph import check_offloadable
@@ -309,8 +309,14 @@ def compile_slurm(
     workdir: str | None = None,
     container_runtime: str | None = "apptainer",
     sbatch_opts: dict[str, str] | None = None,
+    execution: ExecutionConfig | None = None,
 ) -> SlurmWorkflow:
     """Compile `recipe` (with top-level `inputs`) into a `SlurmWorkflow`.
+
+    `execution` shapes each containerised job's argv (`enforce_resources`,
+    `limit_threads`); the CLI passes its `--config` file's. When None it is
+    loaded from the default config file and environment, for a step that
+    declares resources (see `build_container_argv`).
 
     Raises `RecipeNotOffloadableError` if the recipe isn't purely
     declarative, `ValidationError` if `inputs` (or any statically-resolved
@@ -352,7 +358,7 @@ def compile_slurm(
             # Digest is discarded here -- offloaded-Slurm provenance is a follow-up.
             # runs_here=False: compiled here, executed on a compute node whose
             # cgroup delegation this host cannot see (see `_resource_flags`).
-            argv, _ = build_container_argv(container_runtime, cab, argv, resolved, workdir, runs_here=False)
+            argv, _ = build_container_argv(container_runtime, cab, argv, resolved, workdir, runs_here=False, execution=execution)
 
         own_outputs = static_output_values(cab, resolved)
 

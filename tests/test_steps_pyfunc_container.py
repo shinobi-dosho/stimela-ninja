@@ -214,6 +214,28 @@ def test_pystep_container_exports_thread_env(no_thread_env):
     assert argv.index("--cpus") < argv.index("--env") < argv.index("docker://casa:latest")
 
 
+def test_pystep_container_honours_run_config(no_thread_env, tmp_path, monkeypatch):
+    """The step ctx's `_config` (a `--config` file) decides, not the default
+    config file.
+    """
+    from shinobi.resources import Resources
+
+    monkeypatch.setattr(AppConfig, "_config_file", AppConfig._config_file)  # load() rebinds it; restore after
+    path = tmp_path / "run.yml"
+    path.write_text("execution:\n  limit_threads: false\n")
+    config = AppConfig.load(config_file=path)
+
+    ref = pystep(image="casa:latest", backend="apptainer")(container_func)
+    step = ref.step.with_resources(Resources(cpus=2))
+    fake = _fake_container_run({"result": "test.ms:100"})
+    with patch("shinobi.steps.pyfunc.run_streaming", side_effect=fake) as mock_run:
+        _dispatch(step, ref.func, _config=config, ms="test.ms")
+
+    argv = mock_run.call_args[0][0]
+    assert "--cpus" in argv
+    assert not any(a.startswith("OMP_NUM_THREADS=") for a in argv)
+
+
 @pytest.mark.parametrize("backend,flag", [("docker", "-v"), ("apptainer", "--bind")])
 def test_private_container_tmp_lifecycle(tmp_path, monkeypatch, backend, flag):
     monkeypatch.chdir(tmp_path)

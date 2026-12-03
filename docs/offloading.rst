@@ -51,7 +51,9 @@ This bounded route supports native and Apptainer tools on identically mounted
 shared storage. Submission requires existing absolute local container files;
 their digests and staged source are checked before execution and publication.
 A worker-run container gets the same thread-pool variables as a local one (see
-:doc:`concepts/backends`).
+:doc:`concepts/backends`), under the execution settings frozen into the bundle
+at submission (``--config`` file included) rather than the compute node's
+default config file.
 Native module-level pysteps are trusted Python, just as in a local recipe.
 Arbitrary orchestration, nested allocation boundaries, dynamically sized
 scatters, unresolved writes and authoritative FITS lifecycle scopes are refused.

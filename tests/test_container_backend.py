@@ -1036,6 +1036,124 @@ def test_thread_env_decision_is_logged(no_thread_env, monkeypatch, caplog):
     assert "left to the user's setting OMP_NUM_THREADS" in caplog.text
 
 
+@pytest.mark.parametrize("cleanenv", ["APPTAINER_CLEANENV", "SINGULARITY_CLEANENV", "APPTAINER_CONTAINALL", "SINGULARITY_CONTAINALL"])
+@pytest.mark.parametrize("runtime", ["apptainer", "singularity"])
+def test_plain_host_value_does_not_count_under_cleanenv(no_thread_env, monkeypatch, cleanenv, runtime):
+    """A clean environment keeps a plain host VAR out of the container, so it
+    must not suppress the flag -- only the prefixed forms still get through.
+    """
+    monkeypatch.setenv(cleanenv, "1")
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    monkeypatch.setenv("APPTAINERENV_MKL_NUM_THREADS", "2")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = container.build_container_argv(runtime, cab, ["tool"], {}, "/work")
+    assert _thread_env(argv, "--env") == {"OMP_NUM_THREADS": "4", "OPENBLAS_NUM_THREADS": "4"}
+
+
+@pytest.mark.parametrize("value", ["0", "false", "No", ""])
+def test_cleanenv_explicitly_off_keeps_host_value(no_thread_env, monkeypatch, value):
+    monkeypatch.setenv("APPTAINER_CLEANENV", value)
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = container.build_container_argv("apptainer", cab, ["tool"], {}, "/work")
+    assert "OMP_NUM_THREADS" not in _thread_env(argv, "--env")
+
+
+def test_cleanenv_does_not_affect_docker(no_thread_env, monkeypatch):
+    monkeypatch.setenv("APPTAINER_CLEANENV", "1")
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = container.build_container_argv("docker", cab, ["tool"], {}, "/work")
+    assert _thread_env(argv, "-e")["OMP_NUM_THREADS"] == "8"
+
+
+@pytest.fixture
+def broken_default_config(monkeypatch, tmp_path):
+    """A default config file that cannot be loaded."""
+    from shinobi.config import AppConfig
+
+    bad = tmp_path / "config.yml"
+    bad.write_text("execution: [not, a, mapping\n")
+    monkeypatch.setattr("shinobi.config.DEFAULT_CONFIG_FILE", bad)
+    monkeypatch.setattr(AppConfig, "_config_file", bad)
+    with pytest.raises(Exception):
+        AppConfig.load()
+    return bad
+
+
+@pytest.mark.parametrize("runtime", ["apptainer", "docker"])
+def test_undeclared_step_never_reads_default_config(broken_default_config, runtime):
+    """Only a declaration needs the execution settings; a step declaring
+    nothing must not start failing because the config file is unreadable.
+    """
+    argv, _ = container.build_container_argv(runtime, make_cab(), ["tool"], {}, "/work")
+    assert "tool:latest" in argv or "docker://tool:latest" in argv
+
+
+def test_explicit_execution_settings_skip_the_default_config(no_thread_env, broken_default_config):
+    from shinobi.config import ExecutionConfig
+
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = container.build_container_argv("apptainer", cab, ["tool"], {}, "/work", execution=ExecutionConfig(limit_threads=False))
+    assert _thread_env(argv, "--env") == {}
+    assert "--cpus" in argv
+
+
+@pytest.fixture
+def opt_out_config(no_thread_env, monkeypatch, tmp_path):
+    """The run's config, loaded from a `--config` file that turns the
+    variables off while the default config leaves them on.
+    """
+    from shinobi.config import AppConfig
+
+    monkeypatch.setattr(AppConfig, "_config_file", AppConfig._config_file)  # load() rebinds it; restore after
+    path = tmp_path / "run.yml"
+    path.write_text("execution:\n  limit_threads: false\n")
+    config = AppConfig.load(config_file=path)
+    monkeypatch.setattr(AppConfig, "_config_file", tmp_path / "missing.yml")
+    assert config.execution.limit_threads is False and AppConfig.load().execution.limit_threads is True
+    return config
+
+
+@pytest.mark.parametrize("name", ["apptainer", "docker"])
+def test_config_file_opt_out_reaches_container_backend(no_thread_env, opt_out_config, name):
+    from shinobi.steps.dispatch import get_step_backend
+
+    backend = get_step_backend(name, config=opt_out_config)
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    argv, _ = backend._wrap(cab, ["tool"], {})
+    assert _thread_env(argv, "--env" if name == "apptainer" else "-e") == {}
+    assert "--cpus" in argv
+
+
+def test_backends_without_config_ignore_it(opt_out_config):
+    from shinobi.backends import get_backend
+    from shinobi.backends.native import NativeBackend
+
+    assert isinstance(get_backend("native", config=opt_out_config), NativeBackend)
+
+
+def test_config_file_opt_out_reaches_a_dispatched_cab(no_thread_env, opt_out_config, monkeypatch):
+    """The real route: `_dispatch(_config=...)` -> step ctx -> `_run_cab` ->
+    backend, as the CLI's `--config` and a detached worker's bundle config
+    both travel.
+    """
+    from shinobi.results import BackendRun
+    from shinobi.steps.dispatch import _dispatch
+
+    seen = []
+
+    def fake_run(argv, **kwargs):
+        seen.append(argv)
+        return BackendRun(returncode=0)
+
+    monkeypatch.setattr(container, "run_streaming", fake_run)
+    cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
+    _dispatch(cab, None, backend="apptainer", _config=opt_out_config)
+    assert "--cpus" in seen[0]
+    assert _thread_env(seen[0], "--env") == {}
+
+
 @pytest.mark.parametrize(
     "stderr",
     [

@@ -100,6 +100,8 @@ def no_thread_env(monkeypatch):
     for var in THREAD_POOL_VARS:
         for name in (var, f"APPTAINERENV_{var}", f"SINGULARITYENV_{var}"):
             monkeypatch.delenv(name, raising=False)
+    for name in ("APPTAINER_CLEANENV", "SINGULARITY_CLEANENV", "APPTAINER_CONTAINALL", "SINGULARITY_CONTAINALL"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("SHINOBI_EXECUTION__LIMIT_THREADS", raising=False)
 
 

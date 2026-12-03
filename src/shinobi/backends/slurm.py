@@ -32,6 +32,7 @@ from typing import Any
 from shinobi.backends import Backend, register
 from shinobi.backends.container import build_container_argv
 from shinobi.backends.slurm_script import build_sbatch_script, parse_sbatch_job_id, sacct_job_fields, sbatch_resource_opts
+from shinobi.config import AppConfig
 from shinobi.exceptions import BackendError
 from shinobi.results import BackendRun
 from shinobi.steps.schema import Cab
@@ -55,6 +56,7 @@ class SlurmBackend(Backend):
     """Backend that runs cabs as blocking Slurm batch jobs via `sbatch`."""
 
     name = "slurm"
+    takes_config = True
 
     def __init__(
         self,
@@ -63,6 +65,7 @@ class SlurmBackend(Backend):
         workdir: str | None = None,
         sbatch_opts: dict[str, str] | None = None,
         poll_interval: float = 5.0,
+        config: AppConfig | None = None,
     ):
         """Initialize the backend.
 
@@ -74,11 +77,15 @@ class SlurmBackend(Backend):
                 current working directory.
             sbatch_opts: Extra `#SBATCH` options to include in the job script.
             poll_interval: Seconds to wait between `sacct` status polls.
+            config: The run's configuration, whose execution settings shape
+                a containerised job's argv (`build_container_argv`). When
+                None they come from the default config file and environment.
         """
         self.container_runtime = container_runtime
         self.workdir = workdir or os.getcwd()
         self.sbatch_opts = sbatch_opts or {}
         self.poll_interval = poll_interval
+        self.execution = config.execution if config is not None else None
 
     def _inner_argv(self, cab: Cab, argv: list[str], inputs: dict[str, Any], *, pin: bool = False) -> tuple[list[str], str | None]:
         """The argv the job runs, and the pinned image digest (or `None` for
@@ -88,7 +95,7 @@ class SlurmBackend(Backend):
         if cab.image and self.container_runtime:
             # runs_here=False: the job runs on a compute node, so this host's
             # cgroup delegation says nothing about what it can enforce.
-            return build_container_argv(self.container_runtime, cab, argv, inputs, self.workdir, pin=pin, runs_here=False)
+            return build_container_argv(self.container_runtime, cab, argv, inputs, self.workdir, pin=pin, runs_here=False, execution=self.execution)
         return argv, None
 
     def _script(

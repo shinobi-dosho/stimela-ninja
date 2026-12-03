@@ -183,6 +183,17 @@ class Resources(BaseModel):
     cpus: Literal["all"] | float | None = None
     memory: int | None = None
 
+    @field_validator("cpus")
+    @classmethod
+    def _finite_cpus(cls, value: object) -> object:
+        """Refuse an infinite or NaN core count: neither is a footprint, and
+        every consumer that rounds it to whole cores (`whole_cpus`) would
+        fail far from the declaration that caused it.
+        """
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"cpus must be a finite number of cores or 'all', not {value}")
+        return value
+
     @field_validator("memory", mode="before")
     @classmethod
     def _parse_memory(cls, value: object) -> int | None:

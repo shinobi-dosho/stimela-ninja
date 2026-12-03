@@ -291,7 +291,9 @@ unset):
 
 - ``apptainer`` / ``singularity`` pass your environment through, so when the
   variable, or its ``APPTAINERENV_``/``SINGULARITYENV_`` form, is set, shinobi
-  emits nothing for it.
+  emits nothing for it. Under ``APPTAINER_CLEANENV`` or
+  ``APPTAINER_CONTAINALL`` (or the ``SINGULARITY_`` spellings) a plain variable
+  never reaches the container, so there only the prefixed forms count as yours.
 - ``docker`` / ``podman`` pass no host environment, so a value you set is
   forwarded with ``-e``.
 
@@ -300,13 +302,21 @@ A Slurm job script is judged against the environment it is compiled in, which
 
 This is sizing, not enforcement, so it applies even where ``--cpus`` is not
 emitted -- a session without the ``cpu`` controller, or
-``execution.enforce_resources: never``. Two things can still override it. An
-image that sets one of these variables in its own environment may beat a value
-passed through from your shell under apptainer; set the ``APPTAINERENV_`` form
-to force yours. And a container pystep that assigns ``os.environ`` before
-importing a threaded library replaces the exported value for itself. To leave a
-container's thread environment exactly as the runtime and image make it, set
-``execution.limit_threads: false`` (see :doc:`config`).
+``execution.enforce_resources: never``.
+
+Images can set these variables too. Under apptainer a variable set in the
+image's ``%environment`` overrides one passed through from your shell, while
+``--env`` and the ``APPTAINERENV_``/``SINGULARITYENV_`` forms override the
+image. So by default the value shinobi exports beats the image's own setting,
+and a value of yours meant to beat the image should use the ``APPTAINERENV_``
+form. Under docker and podman ``-e`` likewise overrides an image's ``ENV``. A
+container pystep that assigns ``os.environ`` before importing a threaded
+library replaces the exported value for itself.
+
+To leave a container's thread environment exactly as the runtime and image
+make it -- the image's own setting included -- set
+``execution.limit_threads: false`` (see :doc:`config`). A ``--config`` file
+applies to every container the run launches.
 
 Partial cgroup delegation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

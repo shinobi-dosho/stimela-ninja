@@ -1365,7 +1365,7 @@ def compile_recipe(
                 click.echo(f"  finalize: {launched.finalizer_job}")
             return
         try:
-            workflow = compile_slurm(recipe, inputs, workdir=workdir, container_runtime=runtime)
+            workflow = compile_slurm(recipe, inputs, workdir=workdir, container_runtime=runtime, execution=ctx.obj.execution if ctx.obj is not None else None)
         except (ShinobiError, RecipeNotOffloadableError, OffloadCompileError, RecipeGraphError) as exc:
             raise click.ClickException(str(exc)) from None
 

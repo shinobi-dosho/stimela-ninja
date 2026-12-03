@@ -1069,6 +1069,37 @@ def test_changed_worker_pystep_code_restores_predecessor_state(backend, make_ven
     assert (ms / "table.dat").read_text() == "vis|v2"
 
 
+def test_worker_container_uses_the_frozen_execution_settings(tmp_path, monkeypatch):
+    """A worker-run container takes `limit_threads` (and `enforce_resources`)
+    from the configuration frozen at submission, not the compute node's
+    default config file.
+    """
+    from shinobi import pystep
+    from shinobi.config import ExecutionConfig
+    from tests import _venv_pystep_funcs as funcs
+
+    digest = "sha256:" + "e" * 64
+    seen = []
+
+    def fake_container_argv(runtime, scope, argv, inputs, workdir, **kwargs):
+        seen.append(kwargs.get("execution"))
+        runner = "import os,runpy,sys;os.chdir(sys.argv[1]);runpy.run_path(sys.argv[2],run_name='__main__')"
+        return [sys.executable, "-c", runner, workdir, argv[-1]], digest
+
+    monkeypatch.setattr("shinobi.backends.container.build_container_argv", fake_container_argv)
+    monkeypatch.setattr("shinobi.backends.container.container_stopper", lambda *args: None)
+    ms = tmp_path / "frozen-config.ms"
+    ms.mkdir()
+    (ms / "table.dat").write_text("raw")
+    ref = pystep(name="mutate", backend="apptainer", image=f"repo/tool@{digest}")(funcs.mutation_v1)
+    config = AppConfig(execution=ExecutionConfig(limit_threads=False, enforce_resources="never"))
+    bundle = freeze_recipe(_mixed_pystep_recipe(tmp_path, ref), {"ms": ms}, config=config, workspace=tmp_path, code_roots=(Path.cwd(),))
+    workflow = prepare_worker_slurm(bundle, submission_root=tmp_path / "runs", worker_python=Path(sys.executable))
+    plan = ExecutionPlan.model_validate_json((workflow.submission_dir / "execution.json").read_text())
+    assert [record.state for record in _execute_all(workflow, plan)] == ["succeeded", "succeeded"]
+    assert [(e.limit_threads, e.enforce_resources) for e in seen] == [(False, "never")]
+
+
 def test_failed_worker_keeps_shared_sandbox_and_publishes_no_success(tmp_path):
     bad = _cab("bad", WriteIn)
     recipe = Recipe(
