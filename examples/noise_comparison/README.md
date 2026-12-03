@@ -78,9 +78,10 @@ step names, and wired product names appear below each block. Add `--dryrun-detai
 previews and filesystem access reasons, including paths.
 
 `threads` controls tool parallelism. Each simulation, WSClean and DDFacet
-job declares `threads` CPUs and each CASA job one CPU, so the host's CPU count
-decides how many jobs run at once; `max_workers` (16 by default) is only an
-upper bound on concurrent tasks. Outputs go under
+job declares `threads` CPUs, and each CASA imaging, CASA FITS export and
+measurement job one CPU, so the host's CPU count decides how many jobs run at
+once; `max_workers` (16 by default) is only an upper bound on concurrent
+tasks. Outputs go under
 `noise-products/<array>/dec<declination>/<single|continuum>/robust-<index>/`,
 where the index follows the order in `settings.yaml`. Controls go under
 `noise-products/<array>/dec<declination>/continuum-rank-filter-off/robust-<index>/wsclean/`.
@@ -101,11 +102,12 @@ CASA job's robust value against the label.
 
 `noise_slurm.py` declares the same cases as one branch recipe and scatters it
 over the array/declination grid with explicit Slurm placement. Compiling it
-submits one Slurm array: each task runs one case (its simulation, then the
-three imagers, the CASA FITS export and any controls as local scatters, then
-the measurement and the inventory) inside its own allocation. A final job,
-with the same `sbatch_opts`, gathers the table after every case. At most `max_parallel` cases run at once, and
-`max_workers` limits concurrent tasks within each case. Set `sbatch_opts` in
+plans one Slurm array, and `--submit` submits it: each task runs one case (its
+simulation, then the three imagers, the CASA FITS export and any controls as
+local scatters, then the measurement and the inventory) inside its own
+allocation. A final job, with the same `sbatch_opts`, gathers the table after
+every case. At most `max_parallel` cases run at once, and `max_workers` limits
+concurrent tasks within each case. Set `sbatch_opts` in
 `settings.yaml` to your site's partition and resources; one task on one node
 is required, so leave out `nodes` and `ntasks`.
 

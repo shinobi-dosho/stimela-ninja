@@ -4,7 +4,8 @@
 case declaration (`add_case`) forms one branch recipe whose inputs are the
 values that differ between cases. A placed outer scatter gives each case its
 own Slurm array task; inside that allocation the branch's imaging scatters run
-locally.
+locally. A top-level `gather` step, placed in one more allocation with the
+same `sbatch_opts`, then tabulates every case's metrics.
 
 This file imports `noise_pipeline`, so put this directory on PYTHONPATH and
 pass it to `ninja compile --code-root` (see README.md).

@@ -4,6 +4,7 @@ import csv
 import importlib
 import inspect
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -156,6 +157,21 @@ def test_measure_labels_and_checks_pairs(example, tmp_path):
     (directories[1] / "image.psf.fits").unlink()
     with pytest.raises(ValueError, match="missing dirty image or PSF"):
         example.measure.func.__wrapped__(**inputs)
+
+
+def test_measure_refuses_wsclean_weighting_that_disagrees(example, tmp_path):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+    fits = pytest.importorskip("astropy.io.fits")
+    third = -4 / 3
+    job = tmp_path / "continuum" / "robust-1"
+    # The settings and CASA's recorded tclean robust agree; only WSCWEIGH does not.
+    casa = _pair(np, fits, job / "casa", ("dirty.fits", "psf.fits"), third)
+    wsclean = _pair(np, fits, job / "wsclean", ("image-dirty.fits", "image-psf.fits"), third, weighting="Briggs'(0.5)", seed=1)
+    inputs = {"instrument": "meerkat", "declination": -15, "directories": [casa, wsclean], "modes": ["continuum"] * 2, "robust": [third] * 2, "variants": ["default"] * 2}
+    message = f'{wsclean / "image-dirty.fits"}: WSCWEIGH "Briggs\'(0.5)" does not match robust {third}'
+    with pytest.raises(ValueError, match=re.escape(message)):
+        example.measure.func.__wrapped__(**inputs, noise_pixels=32, metrics=str(tmp_path / "metrics.json"))
 
 
 # Produced by running analyze_noise_campaign.measure_pair (the published

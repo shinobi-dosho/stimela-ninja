@@ -87,12 +87,13 @@ class Settings(BaseModel):
     ddfacet: dict[str, Any]
     casa: dict[str, Any]
 
-    @field_validator("declinations", "control_declinations")
+    @field_validator("declinations", "control_declinations", "robust")
     @classmethod
-    def _unique(cls, declinations: list[int], info: ValidationInfo) -> list[int]:
-        if len(set(declinations)) != len(declinations):
+    def _unique(cls, values: list[float], info: ValidationInfo) -> list[float]:
+        # Duplicate robust values would only fail in the final gather.
+        if len(set(values)) != len(values):
             raise ValueError(f"{info.field_name} must be unique")
-        return declinations
+        return values
 
     @model_validator(mode="after")
     def _consistent(self) -> Settings:

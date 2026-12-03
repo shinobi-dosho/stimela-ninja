@@ -160,6 +160,7 @@ def test_external_settings_layout_is_relative_to_invocation(example, tmp_path, m
         ({"declinations": [5, 5]}, "declinations must be unique"),
         ({"declinations": [95]}, "less than or equal to 90"),
         ({"robust": [3]}, "less than or equal to 2"),
+        ({"robust": [0, 0.5, 0]}, "robust must be unique"),
         ({"integration_seconds": 7}, "exact number of integrations"),
         ({"single_channel": 4}, "single_channel must be smaller than nchan"),
         ({"casa": {"robust": 0}}, "casa: robust are set per job"),
