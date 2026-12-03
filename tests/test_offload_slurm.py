@@ -436,6 +436,16 @@ def test_compiled_jobs_carry_per_step_resource_directives():
     assert "--mem=" not in scripts["use"]
 
 
+def test_compiled_container_job_exports_thread_env(no_thread_env):
+    make = Cab(name="make", command="mk", inputs_model=MakeIn, outputs_model=MSOut, image="repo/img:1", resources=Resources(cpus=4))
+    wf = compile_slurm(_linear_recipe(make=make), {"ms": "/scratch/x.ms"}, workdir="/work", container_runtime="apptainer")
+    scripts = {job.name: job.script for job in wf.jobs}
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        assert f"--env {var}=4" in scripts["make"]
+    # nothing declared, nothing exported
+    assert "OMP_NUM_THREADS" not in scripts["use"]
+
+
 def test_workflow_sbatch_opts_win_over_a_step_declaration():
     make = Cab(name="make", command="mk", inputs_model=MakeIn, outputs_model=MSOut, resources=Resources(memory="32GiB"))
     wf = compile_slurm(

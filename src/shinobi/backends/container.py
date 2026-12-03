@@ -56,15 +56,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Mapping
 from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
 from shinobi.backends import Backend, register
 from shinobi.backends._stream import RuntimeStop, run_streaming
-from shinobi.config import AppConfig
+from shinobi.config import AppConfig, ExecutionConfig
 from shinobi.exceptions import BackendError
-from shinobi.resources import delegated_controllers
+from shinobi.resources import delegated_controllers, thread_pool_env
 from shinobi.results import BackendRun
 from shinobi.steps.schema import Cab, Scope, declared_output_dirs, path_input_modes, validate_declared_writes
 
@@ -768,7 +769,7 @@ def _rootless(runtime: str) -> bool:
     return False
 
 
-def _resource_flags(scope: Scope, runtime: str, *, runs_here: bool = True) -> list[str]:
+def _resource_flags(scope: Scope, runtime: str, *, execution: ExecutionConfig, runs_here: bool = True) -> list[str]:
     """`--cpus`/`--memory` for a step's declared footprint, minus whatever
     this host cannot actually enforce.
 
@@ -795,12 +796,14 @@ def _resource_flags(scope: Scope, runtime: str, *, runs_here: bool = True) -> li
 
     `execution.enforce_resources` overrides the probe: `"always"` emits
     everything declared (fail loudly, the old behaviour), `"never"` emits
-    nothing and leaves admission control as the only consumer of a
-    declaration.
+    no limit flags and leaves admission control as the only consumer of a
+    declaration. The thread-pool variables are not limits and are not
+    decided here: see `_thread_env_flags` and `execution.limit_threads`.
 
     Args:
         scope: The Cab or Scope being run.
         runtime: Container runtime the flags are for.
+        execution: The execution settings, loaded once by the caller.
         runs_here: Whether this argv will execute on the host building it.
             False for a Slurm job script, whose apptainer runs on a compute
             node whose delegation this host cannot see -- probing ours and
@@ -813,7 +816,7 @@ def _resource_flags(scope: Scope, runtime: str, *, runs_here: bool = True) -> li
     resources = scope.resources
     if resources is None:
         return []
-    mode = AppConfig.load().execution.enforce_resources
+    mode = execution.enforce_resources
     if mode == "never":
         return []
 
@@ -834,6 +837,76 @@ def _resource_flags(scope: Scope, runtime: str, *, runs_here: bool = True) -> li
         flags += [f"--{flag}", value]
     if dropped:
         _warn_dropped_limits(runtime, dropped, available or frozenset(), kept=bool(flags))
+    return flags
+
+
+def _thread_env_flags(scope: Scope, runtime: str, *, enabled: bool, environ: Mapping[str, str] | None = None) -> list[str]:
+    """Environment flags sizing the container's thread pools to its declared
+    `cpus`, for every variable the user has not already set.
+
+    A `--cpus` quota is a cgroup `cpu.max`, which OpenMP and BLAS runtimes
+    never read: they size their pools from the visible core count and, under
+    a small quota, are throttled almost every scheduling period. This is the
+    other half of the cap -- telling the tool -- and it is sizing rather than
+    enforcement, so it follows the declaration even where `_resource_flags`
+    dropped `--cpus` (or emits nothing, under `enforce_resources=never`).
+
+    A user's own value always wins, decided per variable against `environ`
+    (an empty value counts as unset):
+
+    - apptainer/singularity pass the host environment through by default and
+      honour `APPTAINERENV_`/`SINGULARITYENV_` prefixes, so when `VAR` or
+      either prefixed form is set nothing is emitted -- `--env` would
+      override what the runtime already delivers.
+    - docker/podman pass no host environment, so a set `VAR` is forwarded
+      as `-e VAR=<value>`; otherwise `-e VAR=<n>`.
+
+    For a Slurm job script (`runs_here=False` upstream) the building host's
+    environment stands in for the job's, which sbatch's default
+    `--export=ALL` hands on.
+
+    Args:
+        scope: The Cab or Scope being run.
+        runtime: Container runtime the flags are for.
+        enabled: `execution.limit_threads`; False emits nothing.
+        environ: The environment to check for user settings. A test seam;
+            `os.environ` when None.
+
+    Returns:
+        The runtime flags, in `THREAD_POOL_VARS` order.
+    """
+    defaults = thread_pool_env(scope.resources) if enabled else {}
+    if not defaults:
+        return []
+    env = os.environ if environ is None else environ
+    docker_like = runtime in _DOCKER_LIKE
+    flags: list[str] = []
+    exported: list[str] = []
+    forwarded: list[str] = []
+    skipped: list[str] = []
+    for var, n in defaults.items():
+        if docker_like:
+            host = env.get(var)
+            if host:
+                flags += ["-e", f"{var}={host}"]
+                forwarded.append(var)
+            else:
+                flags += ["-e", f"{var}={n}"]
+                exported.append(var)
+        elif any(env.get(name) for name in (var, f"APPTAINERENV_{var}", f"SINGULARITYENV_{var}")):
+            skipped.append(var)
+        else:
+            flags += ["--env", f"{var}={n}"]
+            exported.append(var)
+    logger.debug(
+        "%s: thread pools for '%s' (cpus=%s): exported %s; forwarded %s; left to the user's setting %s",
+        runtime,
+        getattr(scope, "name", "<scope>"),
+        next(iter(defaults.values())),
+        ", ".join(exported) or "none",
+        ", ".join(forwarded) or "none",
+        ", ".join(skipped) or "none",
+    )
     return flags
 
 
@@ -1036,6 +1109,14 @@ def build_container_argv(
     (a Slurm job script), which is what stops this host's cgroup delegation
     deciding what a compute node can enforce -- see `_resource_flags`.
 
+    A step declaring a numeric `cpus` also gets `OMP_NUM_THREADS`,
+    `OPENBLAS_NUM_THREADS` and `MKL_NUM_THREADS` (`THREAD_POOL_VARS`) set to
+    that count rounded up, so the tool's thread pools match its quota --
+    whether or not `--cpus` is emitted, unless `execution.limit_threads` is
+    off. A value the user already set wins: left alone under
+    apptainer/singularity (which pass it through), forwarded under
+    docker/podman (which don't). See `_thread_env_flags`.
+
     `container_name` names the container (`--name`) under docker/podman, so
     that it can be stopped by name later -- see `container_stopper` for why
     those two runtimes need a handle at all. Ignored for apptainer-likes,
@@ -1048,7 +1129,9 @@ def build_container_argv(
         name = getattr(scope, "name", "<scope>")
         raise BackendError(f"'{name}' has no image, cannot run under {runtime}")
 
-    limit_flags = _resource_flags(scope, runtime, runs_here=runs_here)
+    execution = AppConfig.load().execution
+    limit_flags = _resource_flags(scope, runtime, execution=execution, runs_here=runs_here)
+    thread_env = _thread_env_flags(scope, runtime, enabled=execution.limit_threads)
 
     # With provenance on, resolve (and digest-pin) the image before building
     # the argv, so the reference that runs is the one recorded. Otherwise run
@@ -1103,14 +1186,14 @@ def build_container_argv(
             user_flags += ["-e", f"HOME={workdir}"]
         name_flags = ["--name", container_name] if container_name else []
         tmp_env = ["-e", "TMPDIR=/ninja-tmp"] if private_tmp_host is not None else []
-        return [runtime, "run", "--rm", *name_flags, *user_flags, *tmp_env, *limit_flags, *mounts, "-w", workdir, run_ref, *argv], digest
+        return [runtime, "run", "--rm", *name_flags, *user_flags, *tmp_env, *limit_flags, *thread_env, *mounts, "-w", workdir, run_ref, *argv], digest
 
     # apptainer
     binds = [flag for d, w in dir_modes for flag in ("--bind", f"{d}:{d}" if w else f"{d}:{d}:ro")]
     if private_tmp_host is not None:
         binds += ["--bind", f"{private_tmp_host}:/ninja-tmp:rw"]
     tmp_env = ["--env", "TMPDIR=/ninja-tmp"] if private_tmp_host is not None else []
-    return [runtime, "exec", *tmp_env, *limit_flags, *binds, "--pwd", workdir, run_ref, *argv], digest
+    return [runtime, "exec", *tmp_env, *limit_flags, *thread_env, *binds, "--pwd", workdir, run_ref, *argv], digest
 
 
 class ContainerBackend(Backend):

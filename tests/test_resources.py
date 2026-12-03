@@ -2,7 +2,17 @@ import threading
 
 import pytest
 
-from shinobi.resources import Budget, ResourceBudget, Resources, delegated_controllers, detect_budget, format_size, parse_size
+from shinobi.resources import (
+    THREAD_POOL_VARS,
+    Budget,
+    ResourceBudget,
+    Resources,
+    delegated_controllers,
+    detect_budget,
+    format_size,
+    parse_size,
+    thread_pool_env,
+)
 
 # -- size parsing --
 
@@ -355,6 +365,23 @@ def test_all_cpus_is_not_a_backend_limit():
     assert Resources(cpus=4).enforceable_cpus == 4
     assert not Resources(cpus="all").is_empty()
     assert Resources(cpus="all").describe() == "cpus=all"
+
+
+def test_whole_cpus_rounds_up_with_floor_of_one():
+    """One rounding rule for Slurm's --cpus-per-task and the thread pools."""
+    assert Resources(cpus=4).whole_cpus == 4
+    assert Resources(cpus=1.5).whole_cpus == 2
+    assert Resources(cpus=0.25).whole_cpus == 1
+    assert Resources(cpus="all").whole_cpus is None
+    assert Resources(memory="1GiB").whole_cpus is None
+
+
+def test_thread_pool_env():
+    assert thread_pool_env(Resources(cpus=2.5)) == {"OMP_NUM_THREADS": "3", "OPENBLAS_NUM_THREADS": "3", "MKL_NUM_THREADS": "3"}
+    assert tuple(thread_pool_env(Resources(cpus=1))) == THREAD_POOL_VARS
+    assert thread_pool_env(Resources(cpus="all")) == {}
+    assert thread_pool_env(Resources(memory="1GiB")) == {}
+    assert thread_pool_env(None) == {}
 
 
 def test_unconstrained_dimension_never_refuses():

@@ -76,9 +76,20 @@ class ExecutionConfig(BaseModel):
     # rootless runtime on a session with only `memory` delegated gets
     # `--memory` and not `--cpus`, instead of failing outright and losing
     # both. `"always"` emits everything declared and lets the runtime fail
-    # loudly if it cannot apply it; `"never"` emits nothing, for a site that
-    # wants scheduler-side admission only. See `shinobi.resources`.
+    # loudly if it cannot apply it; `"never"` emits no limit flags, for a site
+    # that wants scheduler-side admission only (the thread-pool variables are
+    # governed by `limit_threads`, not by this). See `shinobi.resources`.
     enforce_resources: Literal["auto", "always", "never"] = "auto"
+    # Whether a containerised step declaring a numeric `cpus` is told that
+    # count through OMP_NUM_THREADS, OPENBLAS_NUM_THREADS and MKL_NUM_THREADS
+    # (`shinobi.resources.THREAD_POOL_VARS`), unless the user already sets
+    # them. On by default: a CPU quota is invisible to the tool inside it, and
+    # an OpenMP/BLAS pool sized to the host's cores under a one-core quota is
+    # throttled almost every scheduling period -- orders of magnitude slower,
+    # not merely a little. This is sizing, not enforcement, so it applies
+    # whatever `enforce_resources` says. Set false to leave a container's
+    # thread environment exactly as the runtime and image make it.
+    limit_threads: bool = True
     # Whether a step about to run deletes the previous run's product from
     # each declared output path it writes directly to
     # (`sandbox.clear_stale_outputs`). On by default: re-running a step is

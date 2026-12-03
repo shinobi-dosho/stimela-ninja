@@ -37,12 +37,16 @@ step has no such backstop at all. Enforcement is also *per dimension*: a
 rootless runtime can only apply the controllers systemd delegated to the
 session, so see `delegated_controllers` for what is actually enforceable
 here, and note that it is a strictly weaker question than what the budget
-above says you may use.
+above says you may use. A cap is also invisible to the tool it caps: a
+container's runtime is additionally told the declared core count through
+the thread-pool variables in `THREAD_POOL_VARS` (see `thread_pool_env`), so
+an OpenMP/BLAS pool is sized to the quota rather than the host's cores.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import threading
@@ -204,6 +208,20 @@ class Resources(BaseModel):
         """
         return None if isinstance(self.cpus, str) else self.cpus
 
+    @property
+    def whole_cpus(self) -> int | None:
+        """`enforceable_cpus` rounded up to whole cores, at least one; or None.
+
+        The one rounding rule for every consumer that needs an integer core
+        count: Slurm's `--cpus-per-task` and the thread-pool variables a
+        container is given (`thread_pool_env`) agree by construction, so a
+        step declaring `cpus=1.5` asks the cluster for two cores and runs two
+        threads. Rounding up, not down, because asking for less than was
+        declared would undercut the budget the scheduler admitted against.
+        """
+        cpus = self.enforceable_cpus
+        return None if cpus is None else max(1, math.ceil(cpus))
+
     def resolved_against(self, total: Resources) -> Resources:
         """This footprint with `cpus="all"` replaced by `total`'s own count.
 
@@ -233,6 +251,46 @@ class Resources(BaseModel):
         if self.memory is not None:
             parts.append(f"memory={format_size(self.memory)}")
         return ", ".join(parts) if parts else "unbounded"
+
+
+# The thread-pool variables a containerised step is given, set to its
+# declared core count (`thread_pool_env`). A cgroup CPU quota is invisible to
+# the runtimes that size a pool from the visible core count, so without these
+# an OpenMP or BLAS pool spawns one thread per *host* core and is throttled
+# almost every CFS period: a CASA tclean pystep capped at one core ran ~440
+# threads and took 57 minutes over a PSF that takes ~5 s uncapped.
+#
+# The same trio dask's nanny sets before spawning a worker. OMP_NUM_THREADS
+# sets only the *initial* pool size, so a tool that asks for a number itself
+# (`omp_set_num_threads`, a `num_threads` clause -- WSClean `-j`, DDFacet
+# `NCPU`) still gets it. Deliberately left out:
+#
+# - VECLIB_MAXIMUM_THREADS: Accelerate is macOS-only, and no image runs it.
+# - BLIS_NUM_THREADS, NUMEXPR_NUM_THREADS: both fall back to OMP_NUM_THREADS.
+# - NUMEXPR_MAX_THREADS, OMP_THREAD_LIMIT: ceilings, not defaults -- they
+#   would override a tool's explicit request instead of informing it.
+# - NUMBA_NUM_THREADS: a hard ceiling too; `numba.set_num_threads(n)` raises
+#   for any n above it.
+THREAD_POOL_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
+
+
+def thread_pool_env(resources: Resources | None) -> dict[str, str]:
+    """The thread-pool variables matching a declared footprint.
+
+    Backend-neutral defaults only: how a user's own setting of one of these
+    takes precedence depends on how a runtime delivers environment, and is
+    the container backend's business (`shinobi.backends.container`).
+
+    Args:
+        resources: The step's declared footprint, or None.
+
+    Returns:
+        Every name in `THREAD_POOL_VARS` mapped to the declared
+        `whole_cpus`, as a string; empty when no numeric `cpus` is declared
+        (including `"all"`, which has no number to give).
+    """
+    n = None if resources is None else resources.whole_cpus
+    return {} if n is None else dict.fromkeys(THREAD_POOL_VARS, str(n))
 
 
 class ResourceBudget(BaseModel):

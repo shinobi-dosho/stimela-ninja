@@ -194,6 +194,26 @@ def test_pystep_container_generates_correct_argv():
     assert any(runner_path.startswith(m.split(":")[0]) for m in mounts)
 
 
+def test_pystep_container_exports_thread_env(no_thread_env):
+    """The CASA tclean case: a container pystep capped at a core count must
+    be told it, or its OpenMP pool is sized to the host and throttled.
+    """
+    from shinobi.resources import Resources
+
+    ref = pystep(image="casa:latest", backend="apptainer")(container_func)
+    ref.step = ref.step.with_resources(Resources(cpus=2))
+
+    fake = _fake_container_run({"result": "test.ms:100"})
+    with patch("shinobi.steps.pyfunc.run_streaming", side_effect=fake) as mock_run:
+        ref(ms="test.ms")
+
+    argv = mock_run.call_args[0][0]
+    env = [argv[i + 1] for i, a in enumerate(argv) if a == "--env"]
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        assert f"{var}=2" in env
+    assert argv.index("--cpus") < argv.index("--env") < argv.index("docker://casa:latest")
+
+
 @pytest.mark.parametrize("backend,flag", [("docker", "-v"), ("apptainer", "--bind")])
 def test_private_container_tmp_lifecycle(tmp_path, monkeypatch, backend, flag):
     monkeypatch.chdir(tmp_path)

@@ -56,6 +56,16 @@ def test_script_wraps_command_in_apptainer_when_cab_has_image():
     assert "tool:latest" in script
 
 
+def test_script_exports_thread_env_for_containerised_step(no_thread_env):
+    """The job's container is told its core count just as a local one is."""
+    backend = SlurmBackend(workdir="/work")
+    cab = make_cab(image="tool:latest", resources=Resources(cpus=2.5))
+    script = backend._script(cab, ["tool"], {}, Path("/tmp/o"), Path("/tmp/e"))
+    assert "#SBATCH --cpus-per-task=3" in script
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        assert f"--env {var}=3" in script
+
+
 def test_submit_returns_bare_job_id(monkeypatch):
     backend = SlurmBackend()
 
