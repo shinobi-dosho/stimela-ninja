@@ -105,8 +105,8 @@ cannot inspect. See :doc:`backends`.
 
 ``execution.limit_threads`` (default ``true``) gives a containerised step that
 declares a numeric ``cpus`` the variables ``OMP_NUM_THREADS``,
-``OPENBLAS_NUM_THREADS`` and ``MKL_NUM_THREADS``, set to that count rounded up,
-unless you already set them. A CPU quota is invisible to the tool inside it,
+``OPENBLAS_NUM_THREADS`` and ``MKL_NUM_THREADS``, set to that count rounded up
+-- or to your own value where you set one. A CPU quota is invisible to the tool inside it,
 and an OpenMP or BLAS pool sized to the host's cores under a small quota runs
 orders of magnitude slower. It applies whatever ``enforce_resources`` says.
 Set it to ``false`` (or ``SHINOBI_EXECUTION__LIMIT_THREADS=false``) to leave a

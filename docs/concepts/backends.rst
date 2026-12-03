@@ -289,11 +289,13 @@ number to give.
 A value you set yourself wins, variable by variable (an empty value counts as
 unset):
 
-- ``apptainer`` / ``singularity`` pass your environment through, so when the
-  variable, or its ``APPTAINERENV_``/``SINGULARITYENV_`` form, is set, shinobi
-  emits nothing for it. Under ``APPTAINER_CLEANENV`` or
-  ``APPTAINER_CONTAINALL`` (or the ``SINGULARITY_`` spellings) a plain variable
-  never reaches the container, so there only the prefixed forms count as yours.
+- ``apptainer`` / ``singularity``: an ``APPTAINERENV_``/``SINGULARITYENV_``
+  form of the variable already reaches the container ahead of everything else,
+  so shinobi emits nothing for it. A plain variable in your shell is forwarded
+  with ``--env``, so that it beats a value the image sets (see below). Under
+  ``APPTAINER_CLEANENV`` or ``APPTAINER_CONTAINALL`` (or the ``SINGULARITY_``
+  spellings) a plain variable never reaches the container and is not
+  forwarded; only the prefixed forms count as yours there.
 - ``docker`` / ``podman`` pass no host environment, so a value you set is
   forwarded with ``-e``.
 
@@ -305,16 +307,17 @@ emitted -- a session without the ``cpu`` controller, or
 ``execution.enforce_resources: never``.
 
 Images can set these variables too. Under apptainer a variable set in the
-image's ``%environment`` overrides one passed through from your shell, while
-``--env`` and the ``APPTAINERENV_``/``SINGULARITYENV_`` forms override the
-image. So by default the value shinobi exports beats the image's own setting,
-and a value of yours meant to beat the image should use the ``APPTAINERENV_``
-form. Under docker and podman ``-e`` likewise overrides an image's ``ENV``. A
-container pystep that assigns ``os.environ`` before importing a threaded
-library replaces the exported value for itself.
+image's ``%environment`` overrides one merely passed through from your shell,
+while ``--env`` and the ``APPTAINERENV_``/``SINGULARITYENV_`` forms override
+the image -- which is why shinobi forwards your shell's value rather than
+relying on pass-through. Under docker and podman ``-e`` likewise overrides an
+image's ``ENV``. So with ``limit_threads`` on, an image's own setting of these
+variables never survives: the container gets your value or the declared count.
+A container pystep that assigns ``os.environ`` before importing a threaded
+library replaces the value for itself.
 
 To leave a container's thread environment exactly as the runtime and image
-make it -- the image's own setting included -- set
+make it -- the only way to keep the image's own setting -- set
 ``execution.limit_threads: false`` (see :doc:`config`). A ``--config`` file
 applies to every container the run launches.
 

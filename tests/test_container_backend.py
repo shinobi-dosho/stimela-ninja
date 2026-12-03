@@ -943,20 +943,26 @@ def test_no_thread_env_without_numeric_cpus(no_thread_env, resources, runtime, f
     assert _thread_env(argv, flag) == {}
 
 
-def test_host_value_wins_under_apptainer(no_thread_env, monkeypatch):
-    """apptainer already passes the host environment through, and `--env`
-    would override it -- so the user's own setting means emit nothing.
+@pytest.mark.parametrize("runtime", ["apptainer", "singularity"])
+def test_host_value_forwarded_under_apptainer(no_thread_env, monkeypatch, runtime):
+    """apptainer passes the host value through, but an image's %environment
+    overrides a passed-through value (verified on apptainer 1.5.5) -- so the
+    user's own setting is forwarded with `--env`, which beats the image.
     """
     monkeypatch.setenv("OMP_NUM_THREADS", "8")
     cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
-    argv, _ = ApptainerBackend(workdir="/work")._wrap(cab, ["tool"], {})
-    assert _thread_env(argv, "--env") == {"OPENBLAS_NUM_THREADS": "4", "MKL_NUM_THREADS": "4"}
+    argv, _ = container.build_container_argv(runtime, cab, ["tool"], {}, "/work")
+    assert _thread_env(argv, "--env") == {"OMP_NUM_THREADS": "8", "OPENBLAS_NUM_THREADS": "4", "MKL_NUM_THREADS": "4"}
 
 
 @pytest.mark.parametrize("runtime", ["apptainer", "singularity"])
 @pytest.mark.parametrize("prefix", ["APPTAINERENV_", "SINGULARITYENV_"])
 def test_runtime_prefixed_env_wins(no_thread_env, monkeypatch, runtime, prefix):
+    """A prefixed variable already beats both host and image, so nothing is
+    emitted for it -- not even a forwarded plain value, which it outranks.
+    """
     monkeypatch.setenv(f"{prefix}MKL_NUM_THREADS", "2")
+    monkeypatch.setenv("MKL_NUM_THREADS", "8")
     cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
     argv, _ = container.build_container_argv(runtime, cab, ["tool"], {}, "/work")
     assert _thread_env(argv, "--env") == {"OMP_NUM_THREADS": "4", "OPENBLAS_NUM_THREADS": "4"}
@@ -1029,18 +1035,21 @@ def test_private_tmp_and_thread_env_coexist(no_thread_env, runtime, flag, tmp_pa
 
 def test_thread_env_decision_is_logged(no_thread_env, monkeypatch, caplog):
     monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    monkeypatch.setenv("SINGULARITYENV_MKL_NUM_THREADS", "2")
     cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
     with caplog.at_level("DEBUG", logger="shinobi.backends.container"):
         container.build_container_argv("apptainer", cab, ["tool"], {}, "/work")
-    assert "exported OPENBLAS_NUM_THREADS, MKL_NUM_THREADS" in caplog.text
-    assert "left to the user's setting OMP_NUM_THREADS" in caplog.text
+    assert "exported OPENBLAS_NUM_THREADS" in caplog.text
+    assert "forwarded from the host OMP_NUM_THREADS" in caplog.text
+    assert "left to APPTAINERENV_/SINGULARITYENV_ MKL_NUM_THREADS" in caplog.text
 
 
 @pytest.mark.parametrize("cleanenv", ["APPTAINER_CLEANENV", "SINGULARITY_CLEANENV", "APPTAINER_CONTAINALL", "SINGULARITY_CONTAINALL"])
 @pytest.mark.parametrize("runtime", ["apptainer", "singularity"])
 def test_plain_host_value_does_not_count_under_cleanenv(no_thread_env, monkeypatch, cleanenv, runtime):
-    """A clean environment keeps a plain host VAR out of the container, so it
-    must not suppress the flag -- only the prefixed forms still get through.
+    """A clean environment keeps a plain host VAR out of the container: it is
+    not the user's setting there, so it is neither forwarded nor allowed to
+    displace the declared count. The prefixed forms still get through.
     """
     monkeypatch.setenv(cleanenv, "1")
     monkeypatch.setenv("OMP_NUM_THREADS", "8")
@@ -1056,7 +1065,7 @@ def test_cleanenv_explicitly_off_keeps_host_value(no_thread_env, monkeypatch, va
     monkeypatch.setenv("OMP_NUM_THREADS", "8")
     cab = make_cab().model_copy(update={"resources": Resources(cpus=4)})
     argv, _ = container.build_container_argv("apptainer", cab, ["tool"], {}, "/work")
-    assert "OMP_NUM_THREADS" not in _thread_env(argv, "--env")
+    assert _thread_env(argv, "--env")["OMP_NUM_THREADS"] == "8"
 
 
 def test_cleanenv_does_not_affect_docker(no_thread_env, monkeypatch):

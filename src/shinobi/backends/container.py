@@ -856,7 +856,7 @@ def _env_flag_set(value: str | None) -> bool:
 
 def _thread_env_flags(scope: Scope, runtime: str, *, enabled: bool, environ: Mapping[str, str] | None = None) -> list[str]:
     """Environment flags sizing the container's thread pools to its declared
-    `cpus`, for every variable the user has not already set.
+    `cpus`, honouring any value the user already set.
 
     A `--cpus` quota is a cgroup `cpu.max`, which OpenMP and BLAS runtimes
     never read: they size their pools from the visible core count and, under
@@ -868,14 +868,15 @@ def _thread_env_flags(scope: Scope, runtime: str, *, enabled: bool, environ: Map
     A user's own value always wins, decided per variable against `environ`
     (an empty value counts as unset):
 
-    - apptainer/singularity pass the host environment through by default and
-      honour `APPTAINERENV_`/`SINGULARITYENV_` prefixes, so when `VAR` or
-      either prefixed form is set nothing is emitted -- `--env` would
-      override what the runtime already delivers. Under
+    - apptainer/singularity: an `APPTAINERENV_VAR`/`SINGULARITYENV_VAR`
+      already overrides both the host and the image, so nothing is emitted.
+      A plain host `VAR` does reach the container, but an image's
+      `%environment` overrides it there, so it is forwarded as
+      `--env VAR=<value>` to make it win; otherwise `--env VAR=<n>`. Under
       `APPTAINER_CLEANENV`/`APPTAINER_CONTAINALL` (or their `SINGULARITY_`
-      spellings) a plain `VAR` never reaches the container, so only the
-      prefixed forms count as the user's setting there; letting a plain one
-      suppress the flag would hand the tool the host's core count again.
+      spellings) a plain `VAR` never reaches the container and is not the
+      user's setting for it, so `--env VAR=<n>` is emitted -- forwarding it
+      would hand the tool a value the user had excluded.
     - docker/podman pass no host environment, so a set `VAR` is forwarded
       as `-e VAR=<value>`; otherwise `-e VAR=<n>`.
 
@@ -898,27 +899,27 @@ def _thread_env_flags(scope: Scope, runtime: str, *, enabled: bool, environ: Map
         return []
     env = os.environ if environ is None else environ
     docker_like = runtime in _DOCKER_LIKE
-    passes_host_env = not any(_env_flag_set(env.get(name)) for name in _CLEANENV_VARS)
+    flag = "-e" if docker_like else "--env"
+    # docker/podman see a host value only if forwarded; apptainer-likes
+    # unless a clean environment keeps it out.
+    reads_host = docker_like or not any(_env_flag_set(env.get(name)) for name in _CLEANENV_VARS)
     flags: list[str] = []
     exported: list[str] = []
     forwarded: list[str] = []
     skipped: list[str] = []
     for var, n in defaults.items():
-        if docker_like:
-            host = env.get(var)
-            if host:
-                flags += ["-e", f"{var}={host}"]
-                forwarded.append(var)
-            else:
-                flags += ["-e", f"{var}={n}"]
-                exported.append(var)
-        elif any(env.get(name) for name in (*((var,) if passes_host_env else ()), f"APPTAINERENV_{var}", f"SINGULARITYENV_{var}")):
+        if not docker_like and any(env.get(f"{prefix}{var}") for prefix in ("APPTAINERENV_", "SINGULARITYENV_")):
             skipped.append(var)
+            continue
+        host = env.get(var) if reads_host else None
+        if host:
+            flags += [flag, f"{var}={host}"]
+            forwarded.append(var)
         else:
-            flags += ["--env", f"{var}={n}"]
+            flags += [flag, f"{var}={n}"]
             exported.append(var)
     logger.debug(
-        "%s: thread pools for '%s' (cpus=%s): exported %s; forwarded %s; left to the user's setting %s",
+        "%s: thread pools for '%s' (cpus=%s): exported %s; forwarded from the host %s; left to APPTAINERENV_/SINGULARITYENV_ %s",
         runtime,
         getattr(scope, "name", "<scope>"),
         next(iter(defaults.values())),
@@ -1133,9 +1134,10 @@ def build_container_argv(
     `OPENBLAS_NUM_THREADS` and `MKL_NUM_THREADS` (`THREAD_POOL_VARS`) set to
     that count rounded up, so the tool's thread pools match its quota --
     whether or not `--cpus` is emitted, unless `execution.limit_threads` is
-    off. A value the user already set wins: left alone under
-    apptainer/singularity (which pass it through), forwarded under
-    docker/podman (which don't). See `_thread_env_flags`.
+    off. A value the user already set wins: forwarded with `--env`/`-e`
+    (so it beats an image's own setting), or, for an apptainer-style
+    `APPTAINERENV_` variable that already does, left alone. See
+    `_thread_env_flags`.
 
     `execution` is the run's execution settings (`enforce_resources`,
     `limit_threads`), so a `--config` file reaches the argv. When None they

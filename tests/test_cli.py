@@ -49,6 +49,42 @@ def test_compile_recipe_prints_dependency_chained_scripts():
     assert "use --ms /scratch/obs.ms" in result.output
 
 
+def test_compile_honours_config_file_limit_threads(tmp_path, monkeypatch, no_thread_env):
+    """`ninja --config` reaches the compiled job scripts: the file's
+    `execution.limit_threads: false` drops the thread-pool variables, which
+    the same compile without it emits.
+    """
+    from shinobi.config import AppConfig
+
+    monkeypatch.setattr(AppConfig, "_config_file", tmp_path / "missing.yml")  # --config rebinds it; restore after
+    target = tmp_path / "threads.py"
+    target.write_text(
+        """from pydantic import BaseModel
+from shinobi import Cab, Recipe
+from shinobi.resources import Resources
+from shinobi.steps.schema import InputRef
+class Inputs(BaseModel):
+    label: str
+class Empty(BaseModel):
+    pass
+cab = Cab(name="echo", command="echo", image="repo/tool:1", inputs_model=Inputs, outputs_model=Empty)
+recipe = Recipe(name="threads", inputs_model=Inputs, outputs_model=Empty)
+recipe.add_step("echo", cab, resources=Resources(cpus=2), label=InputRef(field="label"))
+"""
+    )
+    args = ["compile", f"{target}:recipe", "--label", "x", "--container-runtime", "apptainer", "--workdir", str(tmp_path)]
+    default = CliRunner().invoke(main, args)
+    assert default.exit_code == 0, default.output
+    assert "OMP_NUM_THREADS=2" in default.output
+
+    config = tmp_path / "config.yml"
+    config.write_text("execution:\n  limit_threads: false\n")
+    opted_out = CliRunner().invoke(main, ["--config", str(config), *args])
+    assert opted_out.exit_code == 0, opted_out.output
+    assert "--cpus 2" in opted_out.output
+    assert "NUM_THREADS" not in opted_out.output
+
+
 def test_compile_rejects_non_offloadable_recipe_cleanly():
     # `chained` wires a str (non-path) output between steps -> not offloadable
     result = CliRunner().invoke(main, ["compile", f"{FIXTURES}:chained", "--name", "obs"])

@@ -82,8 +82,8 @@ class ExecutionConfig(BaseModel):
     enforce_resources: Literal["auto", "always", "never"] = "auto"
     # Whether a containerised step declaring a numeric `cpus` is told that
     # count through OMP_NUM_THREADS, OPENBLAS_NUM_THREADS and MKL_NUM_THREADS
-    # (`shinobi.resources.THREAD_POOL_VARS`), unless the user already sets
-    # them. On by default: a CPU quota is invisible to the tool inside it, and
+    # (`shinobi.resources.THREAD_POOL_VARS`), or the user's own value where
+    # they set one. On by default: a CPU quota is invisible to the tool inside it, and
     # an OpenMP/BLAS pool sized to the host's cores under a one-core quota is
     # throttled almost every scheduling period -- orders of magnitude slower,
     # not merely a little. This is sizing, not enforcement, so it applies

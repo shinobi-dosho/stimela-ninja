@@ -66,6 +66,23 @@ def test_script_exports_thread_env_for_containerised_step(no_thread_env):
         assert f"--env {var}=3" in script
 
 
+def test_forwarded_host_value_is_quoted_in_the_script(no_thread_env, monkeypatch):
+    """A forwarded value is the user's text, not ours: it must reach the job
+    script as one shell word, never as script syntax.
+    """
+    import shlex
+
+    odd = "4; touch /tmp/pwned $(id) 'q'"
+    monkeypatch.setenv("OMP_NUM_THREADS", odd)
+    backend = SlurmBackend(workdir="/work")
+    cab = make_cab(image="tool:latest", resources=Resources(cpus=2))
+    script = backend._script(cab, ["tool"], {}, Path("/tmp/o"), Path("/tmp/e"))
+    assert shlex.quote(f"OMP_NUM_THREADS={odd}") in script
+    command = next(line for line in script.splitlines() if line.startswith("apptainer "))
+    words = shlex.split(command)
+    assert words[words.index(f"OMP_NUM_THREADS={odd}") - 1] == "--env"
+
+
 def test_slurm_backend_takes_the_runs_config(no_thread_env, tmp_path):
     from shinobi.backends import get_backend
     from shinobi.config import AppConfig, ExecutionConfig
