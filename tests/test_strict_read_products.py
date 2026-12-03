@@ -231,7 +231,7 @@ def test_nullable_cab_report_is_fixed_before_launch(work, monkeypatch, override)
         dataset_accesses=[DatasetAccess(field="ms", mode="read")],
     )
     backend = RecordingBackend()
-    monkeypatch.setattr("shinobi.steps.dispatch.get_step_backend", lambda *_: backend)
+    monkeypatch.setattr("shinobi.steps.dispatch.get_step_backend", lambda *_, **__: backend)
     if override:
         # Cab orchestration is excluded from dataset admission, so exercise the
         # launcher boundary directly with an independent claim-time snapshot.
@@ -431,7 +431,7 @@ def test_ctx_run_cannot_borrow_another_leafs_report_reservation(work, monkeypatc
 
     ms = make_ms(work / "source.ms")
     backend = RecordingBackend()
-    monkeypatch.setattr("shinobi.steps.dispatch.get_step_backend", lambda *_: backend)
+    monkeypatch.setattr("shinobi.steps.dispatch.get_step_backend", lambda *_, **__: backend)
 
     @pystep(dataset_accesses=[DatasetAccess(field="ms", mode="read")])
     def read(ms: MeasurementSetV2) -> None:
