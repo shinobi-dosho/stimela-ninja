@@ -507,11 +507,21 @@ def measure(instrument: str, declination: int, directories: list[Path], modes: l
     """Measure noise and PSF widths for one case's dirty image/PSF pairs.
 
     `directories` holds one imager product directory per pair, aligned with
-    `modes`, `robust` and `variants`. The helpers below are copied unchanged
-    from the published campaign's analyze_noise_campaign.py; only the robust
-    labels (from the settings) and the `variant` column are new. They and
-    their imports stay inside this function because a local step's cache
-    identity is the function's own source.
+    `modes`, `robust` and `variants`. FILES, half_power_widths, fit_psf,
+    measure_pair and wsclean_robust are copied unchanged from the published
+    campaign's analyze_noise_campaign.py, and the blank-CASA-BUNIT unit
+    contract follows its collect(). They and their imports stay inside this
+    function because a local step's cache identity is the function's own
+    source. Differences from collect():
+
+    - robust labels come from the settings (collect() read WSClean's from
+      WSCWEIGH and took the others from linspace(-2, 2, 7));
+    - each row gains a `variant` column, "default" or "rank-filter-off";
+    - each WSClean label is checked against WSCWEIGH and each CASA label
+      against the tclean robust in metadata.json, which is read once per
+      CASA folder and must exist;
+    - a missing product raises instead of being listed as missing;
+    - the four per-pair lists must have equal lengths.
     """
     import json
     import re
@@ -655,16 +665,22 @@ def measure(instrument: str, declination: int, directories: list[Path], modes: l
         dirty, psf = folder / dirty_name, folder / psf_name
         if not dirty.is_file() or not psf.is_file():
             raise ValueError(f"missing dirty image or PSF in {folder}")
-        row = measure_pair(dirty, psf, noise_pixels=noise_pixels)
         # Labels come from the settings; check them against what the imagers
-        # record. WSClean's WSCWEIGH card may print the robust value to six
+        # record. One metadata.json read serves the CASA check here and the
+        # blank-BUNIT contract below.
+        if imager == "casa":
+            metadata_path = folder / "metadata.json"
+            if not metadata_path.is_file():
+                raise ValueError(f"missing CASA metadata.json in {folder}")
+            metadata = json.loads(metadata_path.read_text())
+            if metadata["settings"]["robust"] != nominal:
+                raise ValueError(f"{metadata_path}: tclean robust {metadata['settings']['robust']} does not match robust {nominal}")
+        row = measure_pair(dirty, psf, noise_pixels=noise_pixels)
+        # WSClean's WSCWEIGH card may print the robust value to six
         # significant digits, e.g. Briggs'(-1.33333), hence the tolerance.
         if imager == "wsclean" and not np.isclose(wsclean_robust(row["weighting_header"]), nominal, rtol=0, atol=1e-5):
             raise ValueError(f"{dirty}: WSCWEIGH {row['weighting_header']!r} does not match robust {nominal}")
-        if imager == "casa" and json.loads((folder / "metadata.json").read_text())["settings"]["robust"] != nominal:
-            raise ValueError(f"{folder / 'metadata.json'}: tclean robust does not match robust {nominal}")
         if imager == "casa" and not row["unit"]:
-            metadata = json.loads((folder / "metadata.json").read_text())
             settings = metadata["settings"]
             expected = {
                 "niter": 0,

@@ -144,6 +144,15 @@ def test_measure_labels_and_checks_pairs(example, tmp_path):
         example.measure.func.__wrapped__(**{**inputs, "robust": [0.5] * 4})
     with pytest.raises(ValueError, match="equal lengths"):
         example.measure.func.__wrapped__(**{**inputs, "variants": ["default"]})
+    casa_metadata = directories[2] / "metadata.json"
+    recorded = json.loads(casa_metadata.read_text())
+    casa_metadata.write_text(json.dumps({"settings": {**recorded["settings"], "robust": 0.5}}))
+    with pytest.raises(ValueError, match="tclean robust 0.5 does not match robust"):
+        example.measure.func.__wrapped__(**inputs)
+    casa_metadata.unlink()
+    with pytest.raises(ValueError, match=f"missing CASA metadata.json in {directories[2]}"):
+        example.measure.func.__wrapped__(**inputs)
+    casa_metadata.write_text(json.dumps(recorded))
     (directories[1] / "image.psf.fits").unlink()
     with pytest.raises(ValueError, match="missing dirty image or PSF"):
         example.measure.func.__wrapped__(**inputs)
