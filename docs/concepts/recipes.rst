@@ -230,7 +230,8 @@ knowing (see :doc:`backends`): container backends and cluster backends really
 do constrain the process, so a runaway dies in its own cgroup instead of taking
 its siblings' memory with it. A container is also told its declared core count
 through the OpenMP/BLAS thread variables, so its pools fit the cap instead of
-being throttled by it. A ``native`` or ``venv`` step has **no backstop at
+being throttled by it (``execution.limit_threads: false`` turns this off; see
+:doc:`config`). A ``native`` or ``venv`` step has **no backstop at
 all** -- if its declaration is wrong, nothing catches it.
 
 One residual gap: the "a reservation is never held by something waiting on the

@@ -83,3 +83,21 @@ def test_negative_capture_limit_is_rejected_at_load(tmp_path):
     config_file.write_text("log:\n  capture_head_lines: -1\n")
     with pytest.raises(ValidationError):
         AppConfig.load(config_file=config_file)
+
+
+def test_infinite_cpu_budget_loads_as_unbounded(tmp_path, monkeypatch):
+    monkeypatch.setattr(AppConfig, "_config_file", AppConfig._config_file)  # load() rebinds it; restore after
+    monkeypatch.delenv("SHINOBI_EXECUTION__RESOURCES__CPUS", raising=False)
+    config_file = tmp_path / "config.yml"
+    config_file.write_text("execution:\n  resources:\n    cpus: .inf\n")
+    cfg = AppConfig.load(config_file=config_file)
+    assert cfg.execution.resources.cpus == "unbounded"
+
+
+def test_nan_cpu_budget_is_rejected_at_load(tmp_path, monkeypatch):
+    monkeypatch.setattr(AppConfig, "_config_file", AppConfig._config_file)  # load() rebinds it; restore after
+    monkeypatch.delenv("SHINOBI_EXECUTION__RESOURCES__CPUS", raising=False)
+    config_file = tmp_path / "config.yml"
+    config_file.write_text("execution:\n  resources:\n    cpus: .nan\n")
+    with pytest.raises(ValidationError, match=r"execution\.resources\.cpus"):
+        AppConfig.load(config_file=config_file)

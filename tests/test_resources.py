@@ -152,6 +152,25 @@ def test_resource_budget_config_modes(tmp_path):
     assert "cgroup v2" in source
 
 
+@pytest.mark.parametrize("cpus", [float("inf"), "inf", "Infinity"])
+def test_infinite_budget_cpus_is_unbounded(cpus):
+    """An infinite CPU budget meant "no CPU limit" before `Resources` refused
+    non-finite counts; it must still resolve to that, not to an error about a
+    step declaration.
+    """
+    budget = ResourceBudget(cpus=cpus, memory="unbounded")
+    assert budget.cpus == "unbounded"
+    totals, source = budget.resolve()
+    assert totals.cpus is None
+    assert "cpus=config" in source
+
+
+@pytest.mark.parametrize("cpus", [float("nan"), "nan", float("-inf")])
+def test_meaningless_budget_cpus_is_refused_naming_the_setting(cpus):
+    with pytest.raises(ValueError, match=r"execution\.resources\.cpus"):
+        ResourceBudget(cpus=cpus)
+
+
 # -- delegated controllers (what a rootless runtime can actually enforce) --
 
 

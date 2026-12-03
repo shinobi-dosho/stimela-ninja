@@ -317,6 +317,22 @@ class ResourceBudget(BaseModel):
     cpus: Literal["auto", "unbounded"] | float | int = "auto"
     memory: Literal["auto", "unbounded"] | int | str = "auto"
 
+    @field_validator("cpus")
+    @classmethod
+    def _cpus_number(cls, value: object) -> object:
+        """An infinite core count is a spelling of `"unbounded"`, and is
+        stored as that -- it meant no CPU limit before `Resources` refused
+        non-finite counts, and the resolved budget must stay a valid
+        `Resources`. NaN and negative infinity mean nothing, so they are
+        refused here, naming the setting, rather than surfacing later as a
+        `Resources` error about a declaration nobody wrote.
+        """
+        if isinstance(value, float) and not math.isfinite(value):
+            if value == math.inf:
+                return "unbounded"
+            raise ValueError(f"execution.resources.cpus must be a number of cores, 'auto' or 'unbounded', not {value}")
+        return value
+
     def resolve(self, root: str | Path = "/") -> tuple[Resources, str]:
         """Resolve to concrete totals, detecting only if something asks for it.
 
