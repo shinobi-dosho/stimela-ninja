@@ -81,7 +81,11 @@ previews and filesystem access reasons, including paths.
 job declares `threads` CPUs, and each CASA imaging, CASA FITS export and
 measurement job one CPU, so the host's CPU count decides how many jobs run at
 once; `max_workers` (16 by default) is only an upper bound on concurrent
-tasks. Outputs go under
+tasks. `memory` declares each step's memory per job, about twice the peaks
+measured on `skamid-aastar`, the largest visibilities, with `threads: 2`. The
+scheduler admits jobs against it, and a container runtime holds each job to
+it, so a job that outgrows its declaration (a larger image, say) is killed:
+raise that step's value, or remove it to declare none. Outputs go under
 `noise-products/<array>/dec<declination>/<single|continuum>/robust-<index>/`,
 where the index follows the order in `settings.yaml`. Controls go under
 `noise-products/<array>/dec<declination>/continuum-rank-filter-off/robust-<index>/wsclean/`.

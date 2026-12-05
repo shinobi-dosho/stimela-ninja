@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import dosho
 from dosho import images
@@ -25,6 +25,9 @@ from shinobi.steps.schema import OutputRef
 # tclean keywords that casa_dirty sets for each job. A string, because a
 # compiled (Slurm) pystep can capture only scalar literal globals.
 CASA_JOB_KEYWORDS = "vis imagename datacolumn spw imsize cell weighting robust"
+
+# Steps of one case that declare resources, named without the case prefix.
+StepKind = Literal["simulate", "wsclean", "ddfacet", "casa", "casa_fits", "wsclean_controls", "measure"]
 
 
 class ArraySettings(BaseModel):
@@ -63,6 +66,10 @@ class Settings(BaseModel):
     threads: int = Field(default=2, ge=1)
     # Declared CPU resources are the binding limit on concurrent tasks.
     max_workers: int = Field(default=16, ge=1)
+    # Memory each job of a step declares, e.g. "4GiB". A container runtime
+    # enforces it as a hard limit and the scheduler admits against it; a step
+    # left out declares none.
+    memory: dict[StepKind, str] = Field(default_factory=dict)
     # Used only by noise_slurm.py: site routing and resources for each case's
     # allocation, and the number of cases running at once.
     sbatch_opts: dict[str, str] = Field(default_factory=dict)
@@ -227,6 +234,9 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
     ddfacet = adapt_definition(dosho.get("ddfacet-readonly"))
     first = len(pipeline.steps)
 
+    def resources(step: str, cpus: int) -> Resources:
+        return Resources(cpus=cpus, memory=settings.memory.get(step))
+
     # Centre the observation on local transit unless an HA is supplied.
     simulate = f"{prefix}simulate"
     pipeline.add_step(
@@ -244,7 +254,7 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
         column=settings.column,
         sefd=case["sefd"],
         nworkers=settings.threads,
-        resources=Resources(cpus=settings.threads),
+        resources=resources("simulate", settings.threads),
         **settings.simms,
     )
     shared_ms = OutputRef(step=simulate, field="ms")
@@ -268,7 +278,7 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
         size=case["size"],
         scale=case["scale"],
         threads=settings.threads,
-        resources=Resources(cpus=settings.threads),
+        resources=resources("wsclean", settings.threads),
         **settings.wsclean,
     )
     pipeline.add_step(
@@ -287,7 +297,7 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
         image_n_pix=case["npix"],
         image_cell=case["dpix"],
         parallel_ncpu=settings.threads,
-        resources=Resources(cpus=settings.threads),
+        resources=resources("ddfacet", settings.threads),
         **settings.ddfacet,
     )
     casa = f"{prefix}casa"
@@ -303,7 +313,7 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
         cell_arcsec=case["dpix"],
         column=settings.column,
         tclean=settings.casa,
-        resources=Resources(cpus=1),
+        resources=resources("casa", 1),
     )
     # Fixed path outputs in a separate step preserve strict MS access.
     pipeline.add_step(
@@ -314,7 +324,7 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
         dirty=case["casa_dirty"],
         psf=case["casa_psf"],
         metadata=case["casa_metadata"],
-        resources=Resources(cpus=1),
+        resources=resources("casa_fits", 1),
     )
     # Continuum WSClean controls with the weighting rank filter off. Every
     # case declares the step, so a Slurm branch serves all cases; a case
@@ -333,7 +343,7 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
         scale=case["scale"],
         threads=settings.threads,
         weighting_rank_filter=0,
-        resources=Resources(cpus=settings.threads),
+        resources=resources("wsclean_controls", settings.threads),
         **settings.wsclean,
     )
     producers = [f"{prefix}{tool}" for tool in ("wsclean", "ddfacet", "casa_fits", "wsclean_controls")]
@@ -348,7 +358,7 @@ def add_case(pipeline: Recipe, settings: Settings, case: dict[str, Any], prefix:
         variants=case["pair_variant"],
         noise_pixels=settings.noise_pixels,
         metrics=case["metrics"],
-        resources=Resources(cpus=1),
+        resources=resources("measure", 1),
     )
     pipeline.steps[-1].after = producers
     pipeline.add_step(f"{prefix}inventory", inventory, manifest=case["manifest"], directories=case["directories"])
