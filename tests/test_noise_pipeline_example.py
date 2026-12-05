@@ -56,9 +56,12 @@ def test_default_experiment_keeps_full_grid(example, monkeypatch):
     assert recipe.max_workers == 16
     cpus = {"simulate": 2, "wsclean": 2, "ddfacet": 2, "casa": 1, "casa_fits": 1, "wsclean_controls": 2, "measure": 1}
     assert gather.step.resources is None
+    # Memory declarations come from settings.yaml, per step.
+    memory = {"simulate": 4 * 2**30, "wsclean": 1.5 * 2**30, "ddfacet": 2 * 2**30, "casa": 1.5 * 2**30, "casa_fits": 2**30, "wsclean_controls": 1.5 * 2**30, "measure": 2**30}
     for ref in cases:
         tool = ref.name.split("_", 2)[2]
         assert (ref.step.resources.cpus if ref.step.resources else None) == cpus.get(tool), ref.name
+        assert (ref.step.resources.memory if ref.step.resources else None) == memory.get(tool), ref.name
 
 
 @pytest.mark.parametrize("control_declinations", [None, [10]])
@@ -110,6 +113,18 @@ def test_settings_select_grid_without_rewriting_recipe(example, tmp_path, contro
         assert measure["robust"] == [-1] * 3 + [0.5] * 3 + [-1] * 3 + [0.5] * 3 + [-1, 0.5][:count]
         assert measure["variants"] == ["default"] * 12 + ["rank-filter-off"] * count
         assert [path.name for path in directories] == ["wsclean", "ddfacet", "casa"] * 4 + ["wsclean"] * count
+
+
+def test_memory_is_optional_and_names_known_steps(example):
+    source = Path(example.__file__).with_name("settings.yaml")
+    data = yaml.safe_load(source.read_text())
+    data.update(arrays={"meerkat": data["arrays"]["meerkat"]}, declinations=[-25], robust=[0])
+    data["arrays"]["meerkat"]["layout"] = str(Path(data["arrays"]["meerkat"]["layout"]).resolve())
+    del data["memory"]
+    recipe = example.recipe(**data)
+    assert all(ref.step.resources.memory is None for ref in recipe.steps if ref.step.resources)
+    with pytest.raises(ValueError, match="memory"):
+        example.recipe(**{**data, "memory": {"imaging": "1GiB"}})
 
 
 def test_dryrun_keeps_product_wiring_without_expanding_paths(example):

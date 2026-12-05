@@ -22,6 +22,17 @@ threads: 2
 # Declared CPU resources (threads per tool, one per CASA job) bind first;
 # max_workers only caps the number of concurrent tasks.
 max_workers: 16
+# Memory each job of a step declares, and containers are held to: about
+# twice the largest peak measured on skamid-aastar (the largest MS) with
+# threads: 2, counting page cache as container and Slurm limits do.
+memory:
+  simulate: 4GiB
+  wsclean: 1.5GiB
+  ddfacet: 2GiB
+  casa: 1.5GiB
+  casa_fits: 1GiB
+  wsclean_controls: 1.5GiB
+  measure: 1GiB
 # Used only by noise_slurm.py. sbatch_opts names site routing and resources
 # for each case's allocation; max_parallel limits cases running at once.
 sbatch_opts:
