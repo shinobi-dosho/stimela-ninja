@@ -39,8 +39,8 @@ def recipe(image: Path, tool_venv: Path, *, fail: bool = False) -> Recipe:
         outputs_model=m1_funcs.Product,
         field_meta={"script": ParamMeta(positional=True), "out": ParamMeta(positional=True), "product": ParamMeta(implicit="{out}")},
     )
-    image_ref = pystep(name="image", image=str(image), backend="apptainer")(m1_funcs.image_step)
-    venv_ref = pystep(name="venv", venv=str(tool_venv), backend="venv")(m1_funcs.venv_step)
+    image_ref = pystep(name="image", image=str(image), backend="apptainer", write_paths=["product"])(m1_funcs.image_step)
+    venv_ref = pystep(name="venv", venv=str(tool_venv), backend="venv", write_paths=["product"])(m1_funcs.venv_step)
     return Recipe(
         name="physical-m1",
         inputs_model=Empty,
@@ -54,8 +54,8 @@ def recipe(image: Path, tool_venv: Path, *, fail: bool = False) -> Recipe:
                     "out": "binary-product.txt",
                 },
             ),
-            image_ref.model_copy(update={"wiring": {"source": OutputRef(step="binary", field="product")}}),
-            venv_ref.model_copy(update={"wiring": {"source": OutputRef(step="image", field="product")}}),
+            image_ref.model_copy(update={"params": {"product": "image-product.txt"}, "wiring": {"source": OutputRef(step="binary", field="product")}}),
+            venv_ref.model_copy(update={"params": {"product": "venv-product.txt"}, "wiring": {"source": OutputRef(step="image", field="product")}}),
         ],
         output_wiring={"product": OutputRef(step="venv", field="product")},
     )

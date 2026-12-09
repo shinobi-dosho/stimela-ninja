@@ -7,13 +7,31 @@ ordinary pytest suite: it submits real detached jobs and requires shared
 
 Inside the controller, prepare `/data/images/python-3.12-alpine.sif` and a
 shared `/data/m1-tool-venv` containing a `venvonlypkg` module with
-`MAGIC = 4242`. Then run `run_m1.py submit`, let that process exit, wait for
-the reported finalizer job, and invoke `run_m1.py check` from a fresh process.
+`MAGIC = 4242`. Then submit, let that process exit, wait for the reported
+finalizer job, and check from a fresh process:
+
+    export SOURCE=/data/src/stimela-ninja
+    PYTHONPATH=$SOURCE python -m tests.slurm_physical.run_m1 submit \
+      --root /data/physical-m1-001 --source-root $SOURCE
+    PYTHONPATH=$SOURCE python -m tests.slurm_physical.run_m1 check \
+      --root /data/physical-m1-001
+
+M1, M2-cache and M3 import their step functions from `tests.slurm_physical`,
+so they run as modules with the source root on `PYTHONPATH`. Invoked by file
+path they fail with `ModuleNotFoundError: No module named 'tests'`. Pass
+`--worker-python` when the worker interpreter is not `/opt/stimela/bin/python`.
 
 The workflow covers a binary cab, image-backed pystep and venv-backed pystep;
 runtime output wiring; shared sandboxes and harvesting; immutable attempt/job
 records; image, code, tool-environment and worker provenance; declaration-order
 finalization; and submitter disconnect.
+
+The two pysteps receive their product paths as `write_paths` inputs, because
+worker offload refuses a step whose write targets are not known at compile
+time. `tests/test_slurm_physical_compile.py` prepares M1, M2-cache and M3 for
+submission in the ordinary suite, so a compiler change that refuses them fails
+there rather than on the cluster. It cannot show that they pass on Slurm: M1
+and M2-cache have not been rerun on the cluster since that change.
 
 ## Physical M2 shared-metadata probe
 
@@ -79,9 +97,9 @@ the unrelated hit; deleting one declared product reruns only its producer. The
 fresh-process checker validates immutable attempt/finalization states, all
 shared manifest entries, and final products::
 
-    python /data/src/stimela-ninja/tests/slurm_physical/run_m2_cache.py run \
-      --root /data/physical-m2-cache-001
-    python /data/src/stimela-ninja/tests/slurm_physical/run_m2_cache.py check \
+    PYTHONPATH=$SOURCE python -m tests.slurm_physical.run_m2_cache run \
+      --root /data/physical-m2-cache-001 --source-root $SOURCE
+    PYTHONPATH=$SOURCE python -m tests.slurm_physical.run_m2_cache check \
       --root /data/physical-m2-cache-001
 
 This complements ``run_m2.py``: the earlier probe proves the mount's lock and
@@ -119,9 +137,9 @@ missing tool venv is rejected before submission. The fresh-process checker
 rereads every immutable finalization/manifest, restart record and the actual
 final MS/report contents::
 
-    python /data/src/stimela-ninja-m3-145/tests/slurm_physical/run_m3.py run \
-      --root /data/physical-m3-001
-    python /data/src/stimela-ninja-m3-145/tests/slurm_physical/run_m3.py check \
+    PYTHONPATH=$SOURCE python -m tests.slurm_physical.run_m3 run \
+      --root /data/physical-m3-001 --source-root $SOURCE
+    PYTHONPATH=$SOURCE python -m tests.slurm_physical.run_m3 check \
       --root /data/physical-m3-001
 
 The defaults target Kudu/Nyala and require the M1 tool venv plus the Python

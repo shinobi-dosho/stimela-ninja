@@ -11,15 +11,18 @@ class Product(BaseModel):
     product: Path
 
 
-def image_step(source: Path) -> Product:
-    product = Path("image-product.txt")
+# The destination is a declared input (a pystep ``write_paths`` field) rather
+# than a name chosen inside the function: the worker compiler must know every
+# path a step writes before it submits anything.
+
+
+def image_step(source: Path, product: Path) -> Product:
     product.write_text(source.read_text() + " image")
     return Product(product=product)
 
 
-def venv_step(source: Path) -> Product:
+def venv_step(source: Path, product: Path) -> Product:
     import venvonlypkg
 
-    product = Path("venv-product.txt")
     product.write_text(source.read_text() + f" venv={venvonlypkg.MAGIC}")
     return Product(product=product)
