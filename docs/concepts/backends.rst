@@ -168,6 +168,11 @@ the same teardown reaches *every* in-flight step -- an interrupt is delivered
 only to the main thread, while the workers sit blocked on children that would
 otherwise never hear about it.
 
+An interrupted ``ninja run`` exits with status 130, whichever of the three
+signals stopped it, so a script or batch job never mistakes it for a finished
+run. If something could not be stopped, it exits 1 and says what is still
+running.
+
 The blocking ``slurm`` backend is **not** covered: it hands work to a
 scheduler and polls it, so what would need stopping is a job on a cluster
 rather than a child of this process. Interrupting a run that has

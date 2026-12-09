@@ -822,7 +822,11 @@ def run(
         callback=_callback,
         help=scope.info,
     )
-    inner.main(args=target_args, prog_name=f"{ctx.info_name} {target}", standalone_mode=False)
+    # Outside standalone mode click does not exit on `ctx.exit(code)`: it
+    # returns the code. Dropping it reported an interrupted run as a success.
+    status = inner.main(args=target_args, prog_name=f"{ctx.info_name} {target}", standalone_mode=False)
+    if status:
+        ctx.exit(status)
 
 
 @main.command("replay")

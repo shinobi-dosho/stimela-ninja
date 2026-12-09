@@ -62,8 +62,8 @@ def recipe(variant: str, image: Path, tool_venv: Path) -> Recipe:
     write_script = f"from pathlib import Path;import sys;Path(sys.argv[1]).write_text({variant!r})"
     copy_script = "from pathlib import Path;import sys;Path(sys.argv[2]).write_text(Path(sys.argv[1]).read_text()+' copied')"
     unrelated_script = "from pathlib import Path;import sys;Path(sys.argv[1]).write_text('unrelated')"
-    image_ref = pystep(name="image", image=str(image), backend="apptainer")(m1_funcs.image_step)
-    venv_ref = pystep(name="venv", venv=str(tool_venv), backend="venv")(m1_funcs.venv_step)
+    image_ref = pystep(name="image", image=str(image), backend="apptainer", write_paths=["product"])(m1_funcs.image_step)
+    venv_ref = pystep(name="venv", venv=str(tool_venv), backend="venv", write_paths=["product"])(m1_funcs.venv_step)
     return Recipe(
         name="physical-m2-cache",
         inputs_model=Empty,
@@ -83,8 +83,8 @@ def recipe(variant: str, image: Path, tool_venv: Path) -> Recipe:
                 wiring={"src": OutputRef(step="write", field="product")},
             ),
             StepRef(name="unrelated", step=writer, params={"script": unrelated_script, "out": "unrelated.txt"}),
-            image_ref.model_copy(update={"wiring": {"source": OutputRef(step="write", field="product")}}),
-            venv_ref.model_copy(update={"wiring": {"source": OutputRef(step="image", field="product")}}),
+            image_ref.model_copy(update={"params": {"product": "image-product.txt"}, "wiring": {"source": OutputRef(step="write", field="product")}}),
+            venv_ref.model_copy(update={"params": {"product": "venv-product.txt"}, "wiring": {"source": OutputRef(step="image", field="product")}}),
         ],
         output_wiring={"product": OutputRef(step="left", field="product")},
     )
