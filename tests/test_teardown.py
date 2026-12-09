@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -281,6 +282,72 @@ def test_terminate_all_reaches_a_child_of_another_thread():
 
 def test_terminate_all_with_nothing_running_is_a_no_op():
     assert terminate_all(reason="test") == 0
+
+
+# ---- what the caller of `ninja run` is told ---------------------------------
+
+INTERRUPT_TARGETS = """
+from pathlib import Path
+
+from pydantic import BaseModel
+
+from shinobi.steps import Cab, Recipe, StepRef
+
+
+class Nothing(BaseModel):
+    pass
+
+
+tool = Cab(name="tool", command=str(Path(__file__).with_name("tool.sh")), inputs_model=Nothing, outputs_model=Nothing)
+pipe = Recipe(name="pipe", inputs_model=Nothing, outputs_model=Nothing, steps=[StepRef(name="tool", step=tool)])
+"""
+
+# SIGINT is reset because a shell starts background jobs with it ignored, and
+# the child would inherit that from however pytest itself was launched.
+NINJA = "import signal; signal.signal(signal.SIGINT, signal.default_int_handler); from shinobi.cli import main; main()"
+
+
+@pytest.mark.parametrize("target", ["tool", "pipe"])
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_interrupted_ninja_run_exits_130(tmp_path, target, signum):
+    """A caller that sees only the exit status -- a shell `&&`, a batch
+    script, the exit file `--remote` leaves behind -- must not read an
+    interrupted run as a finished one. Needs a real process: the status was
+    lost between the two nested click commands, after teardown had worked."""
+    (tmp_path / "targets.py").write_text(INTERRUPT_TARGETS)
+    tool = tmp_path / "tool.sh"
+    tool.write_text('#!/bin/sh\necho "tool-pid=$$"\nexec sleep 600\n')
+    tool.chmod(0o755)
+
+    ninja = subprocess.Popen(
+        [sys.executable, "-c", NINJA, "run", f"{tmp_path / 'targets.py'}:{target}"],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    tool_pid = None
+    try:
+        seen = []
+        for line in ninja.stdout:
+            seen.append(line)
+            if "tool-pid=" in line:
+                tool_pid = int(line.rpartition("=")[2])
+                break
+        assert tool_pid is not None, f"the tool never started: {''.join(seen)}"
+
+        ninja.send_signal(signum)
+        output, _ = ninja.communicate(timeout=60)
+
+        assert ninja.returncode == 130, output
+        assert f"'{target}' interrupted" in output
+        assert not _alive(tool_pid), "ninja exited with its tool still running"
+    finally:
+        if ninja.poll() is None:
+            ninja.kill()
+            ninja.wait()
+        if tool_pid is not None and _alive(tool_pid):
+            os.kill(tool_pid, signal.SIGKILL)
 
 
 # ---- live: does the container actually stop? --------------------------------
