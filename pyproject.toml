@@ -15,12 +15,12 @@ authors = [
 ]
 dependencies = [
     "dosho[validation]>=0.2.0b2,<0.3",
-    "pydantic>=2.14.3",
+    "pydantic>=2.14.4",
     "pydantic-settings>=2.16.3",
-    "pyyaml>=6.0",
+    "pyyaml>=6.0.4",
     "click>=8.5.1",
     "rich>=13.7",
-    "packaging>=23",
+    "packaging>=26.4",
 ]
 
 [project.optional-dependencies]
