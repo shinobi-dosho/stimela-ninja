@@ -281,6 +281,55 @@ def test_launch_remote_defaults_to_ninja_run(monkeypatch):
     assert handle.log_file.startswith("ninja-run-")
 
 
+def test_launch_remote_mints_an_id_and_names_its_files_after_it(monkeypatch):
+    """Two launches in the same second used to share `ninja-run-<ts>.log`;
+    the launch id's first eight characters keep them apart.
+    """
+    commands = []
+
+    def fake_run(args, **kwargs):
+        commands.append(args[-1])
+        return _FakeProc(returncode=0, stdout="1\n")
+
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", fake_run)
+    monkeypatch.setattr("shinobi.offload.ssh.time.time", lambda: 1_765_360_000.5)
+    first = launch_remote(RemoteSpec("host", "/p"), "recipe.py:tool", [], venv="off")
+    second = launch_remote(RemoteSpec("host", "/p"), "recipe.py:tool", [], venv="off")
+
+    for handle, remote_cmd in zip((first, second), commands):
+        assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}", handle.launch_id)
+        assert handle.log_file == f"ninja-run-1765360000-{handle.launch_id[:8]}.log"
+        assert handle.exit_file == f"ninja-run-1765360000-{handle.launch_id[:8]}.exit"
+        assert f"/p/{handle.log_file}" in remote_cmd
+        assert f"/p/{handle.exit_file}" in remote_cmd
+    assert first.launch_id != second.launch_id
+    assert first.log_file != second.log_file
+    assert first.exit_file != second.exit_file
+
+
+def test_launch_remote_uses_a_supplied_launch_id(monkeypatch):
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", lambda *a, **k: _FakeProc(returncode=0, stdout="1\n"))
+    launch_id = "0123abcd-0000-4000-8000-000000000000"
+    handle = launch_remote(RemoteSpec("host", "/p"), "recipe.py:tool", [], venv="off", launch_id=launch_id)
+    assert handle.launch_id == launch_id
+    assert handle.log_file.endswith("-0123abcd.log")
+
+
+@pytest.mark.parametrize("launch_id", ["", "../x", "not-a-uuid", "0123ABCD-0000-4000-8000-000000000000", "0123abcd-0000-4000-8000-000000000000; rm -rf /"])
+def test_launch_remote_refuses_a_malformed_launch_id(monkeypatch, launch_id):
+    called = False
+
+    def fake_run(*args, **kwargs):
+        nonlocal called
+        called = True
+        return _FakeProc(returncode=0, stdout="1\n")
+
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", fake_run)
+    with pytest.raises(ValueError, match="launch_id"):
+        launch_remote(RemoteSpec("host", "/p"), "recipe.py:tool", [], venv="off", launch_id=launch_id)
+    assert not called
+
+
 def test_launch_remote_exports_env_after_the_venv_activation(monkeypatch):
     """Order matters: the venv's own `activate` sets PATH and can set more,
     so a caller-supplied override has to come after it to win.

@@ -13,9 +13,7 @@ from shinobi.products import Coordinate
 
 import hashlib
 import json
-import os
 import shutil
-import tempfile
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -30,7 +28,7 @@ from shinobi.fits_access import scope_tree_has_fits_contract
 from shinobi.graph import check_offloadable
 from shinobi.offload._codec import BundleError, ModelSpec, WireModel, pack, unpack
 from shinobi.offload.code import CodeBundle, capture_code
-from shinobi.storage import sync_directory_chain as _sync_directory_chain
+from shinobi.storage import publish_new_file
 from shinobi.steps.dispatch import _prepare_inputs
 from shinobi.steps.pyfunc import PystepCallable
 from shinobi.steps.schema import Cab, InputRef, LoopIteration, OutputRef, Recipe, ScatterSpec, SlurmPlacement, Scope, StepRef
@@ -55,19 +53,13 @@ def write_new(path: Path, model: WireModel) -> Path:
 
 
 def write_new_stream(path: Path, writer) -> Path:
-    """Publish writer-produced bytes with the same no-replace durability contract."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".record-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            writer(stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.link(temporary, path)  # atomic no-clobber publication
-        _sync_directory_chain(path.parent)
-    finally:
-        os.unlink(temporary)
-    return path
+    """Publish writer-produced bytes with the same no-replace durability contract.
+
+    The shared primitive `shinobi.storage.publish_new_file` with its
+    ``"ancestry"`` policy: the whole parent chain is synced after the link,
+    and there is no fallback when hard links are unavailable.
+    """
+    return publish_new_file(path, writer, durability="ancestry")
 
 
 class ScopeSpec(WireModel):
@@ -292,6 +284,14 @@ class RecipeBundle(WireModel):
             shutil.rmtree(directory)
             raise
         return directory
+
+
+# Entries whose presence marks a directory as a staged submission: `stage`
+# always writes the first two; worker and mixed preparation and submission
+# add the rest. Cleanup that removes launch directories must leave any
+# directory holding one of these alone -- it is the frozen record of a
+# submission, not a disposable launch handle.
+SUBMISSION_RECORDS = frozenset({"bundle.json", "submission.json", "execution.json", "mixed.json", "submission-claim.json", "launch.json", "jobs"})
 
 
 class Submission(WireModel):

@@ -1,9 +1,12 @@
 import threading
 
+import pytest
+
 from click.testing import CliRunner
 
 from shinobi.cache import CacheManifest
 from shinobi.cli import _clear_step_cache, main
+from shinobi.offload.tracking import new_launch_id, publish_handle
 from shinobi.snapshots import get_journal
 from shinobi.storage import SharedFileLock
 
@@ -198,6 +201,63 @@ def test_clean_launches_multiple_recipes(tmp_path, monkeypatch):
     result = CliRunner().invoke(main, ["clean", "--no-runs", "--no-cache", "--launches", "--workdir", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert not a.exists() and not b.exists()
+
+
+def test_clean_launches_removes_unique_launch_dirs(tmp_path, monkeypatch):
+    first = publish_handle(tmp_path, {"engine": "slurm", "name": "pipe", "launch_id": new_launch_id(), "jobs": {}}).parent
+    second = publish_handle(tmp_path, {"engine": "slurm", "name": "pipe", "launch_id": new_launch_id(), "jobs": {}}).parent
+    (second / "make.out").write_text("")
+    other = tmp_path / ".shinobi" / "submissions"
+    other.mkdir()
+    monkeypatch.setenv("SHINOBI_PROVENANCE__DIR", str(tmp_path / "nope"))
+    monkeypatch.setenv("SHINOBI_CACHE__DIR", str(tmp_path / "gone"))
+    result = CliRunner().invoke(main, ["clean", "--no-runs", "--no-cache", "--launches", "--workdir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert not first.exists() and not second.exists()
+    # Only directories holding a handle are launch dirs.
+    assert other.exists()
+
+
+def test_clean_launches_keeps_a_submission_staged_under_the_launch_directory(tmp_path, monkeypatch):
+    """With `--submission-root <workdir>/.shinobi` a mixed submission's
+    directory is also its pointer's launch directory. It holds the frozen
+    record of the submission and must survive `clean --launches`.
+    """
+    workflow_id = new_launch_id()
+    submission = tmp_path / ".shinobi" / workflow_id
+    (submission / "jobs").mkdir(parents=True)
+    for name in ("bundle.json", "submission.json", "mixed.json", "submission-claim.json", "launch.json", "handle.json"):
+        (submission / name).write_text("{}")
+    (submission / "jobs" / "make.json").write_text("{}")
+    plain = publish_handle(tmp_path, {"engine": "slurm", "name": "pipe", "launch_id": new_launch_id(), "jobs": {}}).parent
+    monkeypatch.setenv("SHINOBI_PROVENANCE__DIR", str(tmp_path / "nope"))
+    monkeypatch.setenv("SHINOBI_CACHE__DIR", str(tmp_path / "gone"))
+
+    result = CliRunner().invoke(main, ["clean", "--no-runs", "--no-cache", "--launches", "--workdir", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert f"skipping {submission}" in result.output
+    assert sorted(entry.name for entry in submission.iterdir()) == sorted(
+        ["bundle.json", "submission.json", "mixed.json", "submission-claim.json", "launch.json", "handle.json", "jobs"]
+    )
+    assert (submission / "jobs" / "make.json").exists()
+    assert not plain.exists()
+
+
+@pytest.mark.parametrize("record", ["bundle.json", "submission.json", "execution.json", "jobs", "nested/submission.json"])
+def test_clean_launches_skips_any_directory_holding_a_submission_record(tmp_path, monkeypatch, record):
+    launch = tmp_path / ".shinobi" / "legacy"
+    (launch / record).parent.mkdir(parents=True, exist_ok=True)
+    (launch / "handle.json").write_text("{}")
+    if record == "jobs":
+        (launch / record).mkdir()
+    else:
+        (launch / record).write_text("{}")
+    monkeypatch.setenv("SHINOBI_PROVENANCE__DIR", str(tmp_path / "nope"))
+    monkeypatch.setenv("SHINOBI_CACHE__DIR", str(tmp_path / "gone"))
+    result = CliRunner().invoke(main, ["clean", "--no-runs", "--no-cache", "--launches", "--workdir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert (launch / record).exists() and (launch / "handle.json").exists()
 
 
 def test_clean_launches_no_matches_is_graceful(tmp_path, monkeypatch):

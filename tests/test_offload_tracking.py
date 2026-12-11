@@ -9,7 +9,9 @@ substituting the subprocess layer rather than by needing a cluster.
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -19,7 +21,21 @@ import pytest
 
 from shinobi.exceptions import BackendError
 from shinobi.offload import tracking
-from shinobi.offload.tracking import FINISHED, RUNNING, UNKNOWN, Launch, RunState, discover, find, probe_all, probe_slurm, probe_ssh
+from shinobi.offload.tracking import (
+    FINISHED,
+    RUNNING,
+    UNKNOWN,
+    AmbiguousLaunchError,
+    Launch,
+    RunState,
+    discover,
+    find,
+    new_launch_id,
+    probe_all,
+    probe_slurm,
+    probe_ssh,
+    publish_handle,
+)
 
 _SSH_HANDLE = {"engine": "ssh", "host": "host", "path": "/remote/path", "pid": "1", "log_file": "l.log", "exit_file": "e.exit"}
 
@@ -83,12 +99,14 @@ def test_launched_at_prefers_the_recorded_field(tmp_path):
     assert discover(tmp_path)[0].launched_at == 12345
 
 
-def test_launched_at_falls_back_to_the_log_filename_stamp(tmp_path):
+@pytest.mark.parametrize("log_file", ["ninja-run-1700000000.log", "ninja-run-1700000000-0123abcd.log"])
+def test_launched_at_falls_back_to_the_log_filename_stamp(tmp_path, log_file):
     """Handles written before `launched_at` existed still carry the launch
-    time -- `launch_remote` has always embedded it in the log filename.
+    time -- `launch_remote` has always embedded it in the log filename,
+    now followed by the launch id's first eight characters.
     """
     handle = dict(_SSH_HANDLE)
-    handle["log_file"] = "ninja-run-1700000000.log"
+    handle["log_file"] = log_file
     _write_handle(tmp_path, "old", handle)
     assert discover(tmp_path)[0].launched_at == 1700000000
 
@@ -120,6 +138,289 @@ def test_find_raises_lookuperror_for_an_unknown_name(tmp_path):
     _write_handle(tmp_path, "my.recipe", _SSH_HANDLE)
     with pytest.raises(LookupError):
         find("nope", tmp_path)
+
+
+# --- versioned, unique handles ----------------------------------------
+
+
+def _publish(base, name="my.recipe", launched_at=100.0, launch_id=None, **extra):
+    return publish_handle(base, {**_SSH_HANDLE, "name": name, "launch_id": launch_id or new_launch_id(), "launched_at": launched_at, **extra})
+
+
+def test_publish_handle_writes_a_unique_versioned_handle(tmp_path):
+    launch_id = new_launch_id()
+    path = _publish(tmp_path, launch_id=launch_id)
+    assert path == tmp_path / ".shinobi" / launch_id / "handle.json"
+    data = json.loads(path.read_text())
+    assert data["schema_version"] == tracking.HANDLE_SCHEMA_VERSION == 2
+    assert data["launch_id"] == launch_id
+    assert data["name"] == "my.recipe"
+    assert data["engine"] == "ssh"
+    assert data["host"] == "host"
+    assert data["launched_at"] == 100.0
+
+
+def test_publish_handle_defaults_the_launch_time(tmp_path):
+    before = time.time()
+    path = publish_handle(tmp_path, {"engine": "slurm", "name": "pipe", "launch_id": new_launch_id(), "jobs": {}})
+    assert json.loads(path.read_text())["launched_at"] >= before
+
+
+def test_publish_handle_never_replaces_an_existing_handle(tmp_path):
+    launch_id = new_launch_id()
+    path = _publish(tmp_path, launch_id=launch_id, pid="1")
+    with pytest.raises(FileExistsError):
+        _publish(tmp_path, launch_id=launch_id, pid="2")
+    assert json.loads(path.read_text())["pid"] == "1"
+
+
+@pytest.mark.parametrize("launch_id", ["../x", "../../escape", "my.recipe", "", None, new_launch_id().upper(), f"{new_launch_id()}/.."])
+def test_publish_handle_refuses_a_non_uuid_launch_id(tmp_path, launch_id):
+    base = tmp_path / "work"
+    base.mkdir()
+    with pytest.raises(ValueError, match="launch_id"):
+        publish_handle(base, {**_SSH_HANDLE, "name": "r", "launch_id": launch_id})
+    # Refused before any path was built from it: nothing created anywhere.
+    assert list(tmp_path.rglob("*")) == [base]
+
+
+@pytest.mark.parametrize("missing", ["engine", "name"])
+def test_publish_handle_requires_an_engine_and_a_name(tmp_path, missing):
+    handle = {**_SSH_HANDLE, "name": "r", "launch_id": new_launch_id()}
+    handle[missing] = ""
+    with pytest.raises(ValueError, match=missing):
+        publish_handle(tmp_path, handle)
+    assert not (tmp_path / ".shinobi").exists()
+
+
+def test_relaunching_the_same_name_keeps_both_handles(tmp_path):
+    first = _publish(tmp_path, launched_at=100.0)
+    second = _publish(tmp_path, launched_at=200.0)
+    assert first != second and first.exists() and second.exists()
+    launches = discover(tmp_path)
+    assert [launch.name for launch in launches] == ["my.recipe", "my.recipe"]
+    assert [launch.handle_path for launch in launches] == [first, second]
+    assert [launch.launch_id for launch in launches] == [first.parent.name, second.parent.name]
+
+
+def test_find_by_name_returns_the_latest_launch(tmp_path):
+    _publish(tmp_path, launched_at=300.0, pid="new")
+    _publish(tmp_path, launched_at=100.0, pid="old")
+    assert find("my.recipe", tmp_path).handle["pid"] == "new"
+
+
+def test_find_unique_refuses_a_shared_name(tmp_path):
+    _publish(tmp_path, launched_at=100.0)
+    _publish(tmp_path, launched_at=200.0)
+    with pytest.raises(AmbiguousLaunchError) as caught:
+        find("my.recipe", tmp_path, unique=True)
+    assert caught.value.ref == "my.recipe"
+    assert len(caught.value.candidates) == 2
+    assert isinstance(caught.value, LookupError)
+
+
+def test_find_unique_accepts_a_name_launched_once(tmp_path):
+    path = _publish(tmp_path)
+    assert find("my.recipe", tmp_path, unique=True).handle_path == path
+
+
+def test_find_resolves_an_exact_launch_id(tmp_path):
+    launch_id = new_launch_id()
+    _publish(tmp_path, launch_id=launch_id, launched_at=100.0)
+    _publish(tmp_path, launched_at=200.0)
+    launch = find(launch_id, tmp_path)
+    assert launch.launch_id == launch_id
+    assert launch.short_id == launch_id[:8]
+
+
+def test_find_resolves_a_unique_id_prefix(tmp_path):
+    first = "aaaa1111-0000-4000-8000-000000000000"
+    _publish(tmp_path, launch_id=first)
+    _publish(tmp_path, launch_id="bbbb2222-0000-4000-8000-000000000000")
+    assert find("aaaa", tmp_path).launch_id == first
+    assert find("aaaa1111", tmp_path).launch_id == first
+
+
+def test_find_refuses_a_prefix_shorter_than_the_minimum(tmp_path):
+    _publish(tmp_path, launch_id="aaaa1111-0000-4000-8000-000000000000")
+    with pytest.raises(LookupError) as caught:
+        find("aaa", tmp_path)
+    assert not isinstance(caught.value, AmbiguousLaunchError)
+
+
+def test_find_refuses_an_ambiguous_id_prefix(tmp_path):
+    _publish(tmp_path, launch_id="abcd1111-0000-4000-8000-000000000000")
+    _publish(tmp_path, launch_id="abcd2222-0000-4000-8000-000000000000")
+    with pytest.raises(AmbiguousLaunchError) as caught:
+        find("abcd", tmp_path)
+    assert caught.value.ref == "abcd"
+    assert sorted(launch.launch_id for launch in caught.value.candidates) == ["abcd1111-0000-4000-8000-000000000000", "abcd2222-0000-4000-8000-000000000000"]
+
+
+def test_an_exact_name_wins_over_an_id_prefix(tmp_path):
+    _publish(tmp_path, name="other", launch_id="beef0000-0000-4000-8000-000000000000")
+    named = _publish(tmp_path, name="beef")
+    assert find("beef", tmp_path).handle_path == named
+
+
+def test_find_accepts_a_launch_directory(tmp_path):
+    path = _publish(tmp_path)
+    assert find(str(path.parent)).handle_path == path
+    assert find(str(path)).launch_id == path.parent.name
+
+
+def test_a_legacy_named_handle_is_still_discovered_and_competes_by_launch_time(tmp_path):
+    legacy = _write_handle(tmp_path, "my.recipe", {**_SSH_HANDLE, "launched_at": 500, "pid": "legacy"})
+    before = legacy.read_bytes()
+    _publish(tmp_path, launched_at=100.0, pid="v2")
+
+    launches = discover(tmp_path)
+    assert [launch.handle["pid"] for launch in launches] == ["v2", "legacy"]
+    old = launches[-1]
+    assert old.name == "my.recipe" and old.launch_id is None and old.short_id == "-"
+    # The newer of the two wins a lookup by name, whichever layout it is in.
+    assert find("my.recipe", tmp_path).handle["pid"] == "legacy"
+    _publish(tmp_path, launched_at=900.0, pid="newest")
+    assert find("my.recipe", tmp_path).handle["pid"] == "newest"
+    # Read, never rewritten or moved.
+    assert legacy.read_bytes() == before
+
+
+def test_discover_skips_a_handle_whose_launch_id_disagrees_with_its_directory(tmp_path):
+    directory = new_launch_id()
+    _write_handle(tmp_path, directory, {**_SSH_HANDLE, "name": "moved", "launch_id": new_launch_id(), "launched_at": 1})
+    good = _publish(tmp_path)
+    assert [launch.handle_path for launch in discover(tmp_path)] == [good]
+    with pytest.raises(LookupError):
+        find("moved", tmp_path)
+
+
+_MIXED = {"engine": "slurm", "mixed": True, "recipe": "noise", "submission": "/s", "jobs": {}, "launched_at": 5.0}
+
+
+def test_a_mixed_pointer_has_a_workflow_id_and_no_launch_id(tmp_path):
+    """The workflow id names the mixed submission; exposing it as a launch
+    id would collapse two identities AGENTS.md keeps distinct.
+    """
+    workflow_id = new_launch_id()
+    path = _write_handle(tmp_path, workflow_id, _MIXED)
+    launch = find("noise", tmp_path)
+    assert launch.handle_path == path
+    assert launch.name == "noise"
+    assert launch.launch_id is None
+    assert launch.workflow_id == workflow_id
+    assert launch.short_id == "-"
+    assert launch.display_id == f"wf:{workflow_id[:8]}"
+    # Resolved by its exact workflow id and by a unique prefix of it.
+    assert find(workflow_id, tmp_path).handle_path == path
+    assert find(workflow_id[:8], tmp_path).handle_path == path
+
+
+def test_a_uuid_directory_without_a_recorded_launch_id_is_not_a_launch_id(tmp_path):
+    directory = new_launch_id()
+    _write_handle(tmp_path, directory, {**_SSH_HANDLE, "launched_at": 1})
+    (launch,) = discover(tmp_path)
+    assert launch.launch_id is None and launch.workflow_id is None
+    assert launch.name == directory
+    with pytest.raises(LookupError):
+        find(directory[:8], tmp_path)
+
+
+def test_an_exact_workflow_id_and_a_prefix_report_which_identity_matched(tmp_path):
+    _publish(tmp_path, launch_id="cafe1111-0000-4000-8000-000000000000")
+    _write_handle(tmp_path, "cafe2222-0000-4000-8000-000000000000", _MIXED)
+    with pytest.raises(AmbiguousLaunchError) as caught:
+        find("cafe", tmp_path)
+    assert {(launch.launch_id, launch.workflow_id) for launch in caught.value.candidates} == {
+        (None, "cafe2222-0000-4000-8000-000000000000"),
+        ("cafe1111-0000-4000-8000-000000000000", None),
+    }
+    assert "cafe1111" in str(caught.value) and "wf:cafe2222" in str(caught.value)
+    assert find("cafe2222-0000-4000-8000-000000000000", tmp_path).workflow_id == "cafe2222-0000-4000-8000-000000000000"
+
+
+def test_the_wf_form_matches_workflow_ids_only(tmp_path):
+    workflow_id = "beef2222-0000-4000-8000-000000000000"
+    pointer = _write_handle(tmp_path, workflow_id, _MIXED)
+    _publish(tmp_path, launch_id="beef1111-0000-4000-8000-000000000000")
+    # `beef` alone is ambiguous across the two kinds; `wf:` picks the workflow.
+    with pytest.raises(AmbiguousLaunchError):
+        find("beef", tmp_path)
+    for ref in (f"wf:{workflow_id}", "wf:beef2222", "wf:beef"):
+        assert find(ref, tmp_path).handle_path == pointer
+    # A launch id is never reached through `wf:`, and short prefixes are refused.
+    for ref in ("wf:beef1111", "wf:bee", "wf:"):
+        with pytest.raises(LookupError):
+            find(ref, tmp_path)
+
+
+def test_an_ambiguous_wf_prefix_is_refused(tmp_path):
+    _write_handle(tmp_path, "abcd1111-0000-4000-8000-000000000000", _MIXED)
+    _write_handle(tmp_path, "abcd2222-0000-4000-8000-000000000000", {**_MIXED, "recipe": "other"})
+    with pytest.raises(AmbiguousLaunchError) as caught:
+        find("wf:abcd", tmp_path)
+    assert "wf:abcd1111" in str(caught.value) and "wf:abcd2222" in str(caught.value)
+
+
+def test_an_undecodable_handle_is_skipped_by_discover_and_refused_by_path(tmp_path):
+    bad = tmp_path / ".shinobi" / "binary" / "handle.json"
+    bad.parent.mkdir(parents=True)
+    bad.write_bytes(b"\xff\xfe{")
+    good = _publish(tmp_path)
+    assert [launch.handle_path for launch in discover(tmp_path)] == [good]
+    with pytest.raises(LookupError, match="not a readable launch handle"):
+        find(str(bad))
+
+
+def test_a_truncated_handle_path_raises_lookuperror(tmp_path):
+    """`find` promises `LookupError` for an unusable handle path, not a
+    `JSONDecodeError` leaking out of the parser.
+    """
+    path = tmp_path / ".shinobi" / "cut" / "handle.json"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"engine": "ssh", "host":')
+    with pytest.raises(LookupError, match="not a readable launch handle"):
+        find(str(path))
+
+
+def test_find_by_path_reads_a_moved_handle_under_its_recorded_name_without_an_id(tmp_path):
+    path = _write_handle(tmp_path, new_launch_id(), {**_SSH_HANDLE, "name": "moved", "launch_id": new_launch_id(), "launched_at": 1})
+    launch = find(str(path))
+    assert launch.name == "moved"
+    assert launch.launch_id is None and launch.workflow_id is None
+
+
+def test_a_same_second_relaunch_is_the_one_found_by_name(monkeypatch, tmp_path):
+    """`launch_remote` used to record whole seconds, so two launches in one
+    second tied and the random launch id decided which was "newest".
+    """
+    from shinobi.offload.ssh import RemoteSpec, launch_remote
+
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", lambda *a, **k: _FakeProc(returncode=0, stdout="1\n"))
+    clock = iter([1_765_360_000.1, 1_765_360_000.9])
+    # Ids chosen so a tie broken by id would pick the *earlier* launch.
+    ids = iter(["ffff0000-0000-4000-8000-000000000000", "0000ffff-0000-4000-8000-000000000000"])
+    monkeypatch.setattr("shinobi.offload.ssh.time.time", lambda: next(clock))
+    earlier, later = (launch_remote(RemoteSpec("host", "/p"), "r.py:t", [], venv="off", launch_id=next(ids)) for _ in range(2))
+    paths = [publish_handle(tmp_path, {"engine": "ssh", "name": "r.t", **dataclasses.asdict(handle)}) for handle in (earlier, later)]
+    # Same second in the file names, sub-second in the record.
+    assert earlier.log_file.split("-")[2] == later.log_file.split("-")[2]
+    assert (earlier.launched_at, later.launched_at) == (1_765_360_000.1, 1_765_360_000.9)
+    # Equal publication stamps, so only the recorded launch time can decide.
+    for path in paths:
+        os.utime(path, ns=(1_000, 1_000))
+    assert find("r.t", tmp_path).launch_id == later.launch_id
+
+
+def test_equal_launch_times_are_ordered_by_publication(tmp_path):
+    first = _publish(tmp_path, launch_id="ffff0000-0000-4000-8000-000000000000", launched_at=1_765_360_000.0)
+    second = _publish(tmp_path, launch_id="0000ffff-0000-4000-8000-000000000000", launched_at=1_765_360_000.0)
+    # Pin the publication order the filesystem would normally record, so the
+    # test does not depend on the clock granularity of file timestamps.
+    os.utime(first, ns=(1_000, 1_000))
+    os.utime(second, ns=(2_000, 2_000))
+    assert [launch.handle_path for launch in discover(tmp_path)] == [first, second]
+    assert find("my.recipe", tmp_path).handle_path == second
 
 
 # --- probing ssh ------------------------------------------------------

@@ -439,9 +439,10 @@ noise-comparison example and current monitoring limits.
 Removes shinobi's runtime artifacts: run manifests
 (``AppConfig.provenance.dir``), the step cache (``AppConfig.cache.dir``),
 leftover failed-step sandboxes (``AppConfig.sandbox.dir``), and detached-run
-launch dirs (``.shinobi/<recipe>/``, holding the handle and logs written by
-``ninja compile --submit`` / ``ninja run --remote``). ``--dry-run`` previews
-without deleting.
+launch dirs (every ``.shinobi/*/`` holding a ``handle.json``: the handle and
+job logs written by ``ninja compile --submit`` / ``ninja run --remote`` under
+``.shinobi/<launch-id>/``, and older ``.shinobi/<recipe>/`` dirs).
+``--dry-run`` previews without deleting.
 
 Run manifests, cache, and sandboxes are selected by default; narrow them with
 ``--no-runs``, ``--no-cache``, or ``--no-sandboxes``. Launch dirs are **off by
@@ -449,7 +450,10 @@ default** and require ``--launches``: deleting one does not stop a detached
 job, but destroys ``ninja status``'s local record. ``--workdir DIR`` affects
 only launch discovery; configured run/cache/sandbox paths are unchanged.
 Cleanup refuses any selected target that overlaps ``AppConfig.state.dir``;
-reusable dataset states are never a ``ninja clean`` target.
+reusable dataset states are never a ``ninja clean`` target. ``--launches`` also
+skips, with a message, any launch dir that holds a staged submission record
+(``bundle.json``, ``submission.json``, ``execution.json``, ``mixed.json``,
+``submission-claim.json``, ``launch.json`` or ``jobs/``) rather than delete it.
 
 Cache cleanup resets the manifest and mutation journal while holding their
 exclusive transaction locks, removes snapshot payloads, and deliberately keeps
@@ -471,33 +475,47 @@ scientific-data mutation is active; M2 serializes metadata, not workspace data.
 ``ninja status`` -- check a detached run
 ----------------------------------------
 
-Reports a detached offloaded run's progress from the handle file written by
+Reports a detached offloaded run's progress from the handle written by
 ``ninja compile --submit`` or ``ninja run --remote``, querying the engine
-fresh (no persistent process):
+fresh (no persistent process). RUN is a handle file or launch directory, or
+a name or launch id as ``ninja runs`` lists it (see :ref:`run-handles` for
+how a reference resolves); ``--workdir`` looks for launches somewhere other
+than the current directory:
 
 .. code-block:: console
 
-    $ ninja status /scratch/.shinobi/pipe/handle.json
+    $ ninja status /scratch/.shinobi/0b7c2f1e-5d8a-4c1b-9e3f-2a6d4b8c1e07/handle.json
+    $ ninja status pipe          # the newest launch named pipe
+    $ ninja status 0b7c2f1e      # one launch, by id prefix
 
 .. _cli-runs:
 
 ``ninja runs`` -- list every detached run
 ------------------------------------------
 
-The plural form of ``ninja status``. Every launch writes its handle to
-``.shinobi/<name>/handle.json``; this reads all of them and asks each engine
-what became of its run:
+The plural form of ``ninja status``. Every launch writes its own handle to
+``.shinobi/<launch-id>/handle.json``; this reads all of them, including
+handles written by older releases under ``.shinobi/<name>/``, and asks each
+engine what became of its run:
 
 .. code-block:: console
 
     $ ninja runs
 
-    NAME              HOST      STATE           ELAPSED
-    myrecipe.selfcal  cluster   RUNNING        00:14:32
-    myrecipe.flag     cluster   FINISHED (0)   00:02:11
-    large.image       bignode   FINISHED (137) 01:44:05
+    ID        NAME              HOST      STATE           ELAPSED
+    3f9a1c2e  myrecipe.selfcal  cluster   FINISHED (1)   00:03:02
+    b41d07a9  myrecipe.selfcal  cluster   RUNNING        00:14:32
+    6e2c8d5f  myrecipe.flag     cluster   FINISHED (0)   00:02:11
+    -         large.image       bignode   FINISHED (137) 01:44:05
 
-    3 launches, 1 running
+    4 launches, 1 running
+
+Every relaunch keeps its own row. ``ID`` is the first eight characters of the
+launch id, which ``ninja status`` and ``ninja logs`` accept; ``-`` marks a
+handle from before launch ids existed. A mixed submission has no launch id and
+shows ``wf:`` and the start of its workflow id instead, which both commands
+accept as shown (``wf:`` matches workflow ids only) or without the ``wf:``. A
+name typed to either command means its newest launch.
 
 ``ELAPSED`` measures a running job to now and a finished one to when it
 finished, so the number for a completed run stops growing.
@@ -510,8 +528,10 @@ becomes an ``UNKNOWN`` row carrying the reason rather than emptying the table.
 
 ``--no-probe`` lists the handles without contacting anything, for when there
 is no route to the cluster. ``--json`` emits the same listing as structured
-records, including the ``detail`` behind an ``UNKNOWN`` and the per-job Slurm
-states behind an aggregated row. ``--workdir`` looks somewhere other than the
+records, including the full launch ``id`` (``null`` for an older handle or a
+mixed submission), a mixed submission's ``workflow_id`` (otherwise ``null``), the
+``detail`` behind an ``UNKNOWN`` and the per-job Slurm states behind an
+aggregated row. ``--workdir`` looks somewhere other than the
 current directory.
 
 .. _cli-logs:
@@ -519,15 +539,17 @@ current directory.
 ``ninja logs`` -- read a detached run's output
 -----------------------------------------------
 
-``ninja logs`` takes a name from ``ninja runs`` or a handle path and reads
-the recorded log file from the run's host:
+``ninja logs`` takes a name or launch id from ``ninja runs``, or a handle
+path, and reads the recorded log file from the run's host. A name follows its
+newest launch; an id prefix that matches several launches is refused with the
+candidates listed:
 
 .. code-block:: console
 
     $ ninja logs myrecipe.selfcal --follow
 
     myrecipe.selfcal · cluster   RUNNING   elapsed 00:14:32
-    /scratch/run1/ninja-run-1754500000.log
+    /scratch/run1/ninja-run-1754500000-b41d07a9.log
     ────────────────────────────────────────────────────────
     [wsclean]  Iteration 4200, peak 0.031 Jy
     [cubical]  WARNING: 3 solutions flagged

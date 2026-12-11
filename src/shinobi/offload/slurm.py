@@ -310,6 +310,7 @@ def compile_slurm(
     container_runtime: str | None = "apptainer",
     sbatch_opts: dict[str, str] | None = None,
     execution: ExecutionConfig | None = None,
+    log_dir: Path | None = None,
 ) -> SlurmWorkflow:
     """Compile `recipe` (with top-level `inputs`) into a `SlurmWorkflow`.
 
@@ -317,6 +318,12 @@ def compile_slurm(
     `limit_threads`); the CLI passes its `--config` file's. When None it is
     loaded from the default config file and environment, for a step that
     declares resources (see `build_container_argv`).
+
+    `log_dir` is where each job's `--output`/`--error` land. It defaults to
+    `<workdir>/.shinobi/<recipe>`; `ninja compile --submit` passes its
+    launch's own `<workdir>/.shinobi/<launch_id>` so a relaunch does not
+    overwrite the logs of a run that may still be going. The recipe name is
+    validated either way.
 
     Raises `RecipeNotOffloadableError` if the recipe isn't purely
     declarative, `ValidationError` if `inputs` (or any statically-resolved
@@ -326,7 +333,8 @@ def compile_slurm(
     planning_only = scope_tree_has_dataset_contract(recipe)
     graph = check_offloadable(recipe, allow_dataset_planning=True)  # raises RecipeNotOffloadableError / RecipeGraphError
     workdir = workdir or os.getcwd()
-    log_dir = Path(workdir) / ".shinobi" / safe_slurm_name(recipe.name, "recipe name", error=OffloadCompileError)
+    recipe_dir = safe_slurm_name(recipe.name, "recipe name", error=OffloadCompileError)
+    log_dir = Path(log_dir) if log_dir is not None else Path(workdir) / ".shinobi" / recipe_dir
     sbatch_opts = sbatch_opts or {}
 
     validated_recipe = recipe.inputs_model(**inputs)

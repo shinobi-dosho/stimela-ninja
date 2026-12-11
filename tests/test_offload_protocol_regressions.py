@@ -12,7 +12,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
 from shinobi.config import AppConfig
-from shinobi.offload import bundle as bundle_module
+import shinobi.storage as storage_module
 from shinobi.offload._codec import BundleError, ModelSpec, pack, unpack
 from shinobi.offload.bundle import RecipeBundle, ScopeSpec, Submission, freeze_recipe, write_new
 from shinobi.offload.code import CodeBundle, capture_code
@@ -268,7 +268,8 @@ def test_failed_parent_sync_is_reported_and_cannot_overwrite_record(tmp_path, mo
         raise OSError("directory fsync failed")
 
     with monkeypatch.context() as patch:
-        patch.setattr(bundle_module, "_sync_directory_chain", failed_sync)
+        # The post-link sync lives in the shared publish primitive.
+        patch.setattr(storage_module, "sync_directory_chain", failed_sync)
         with pytest.raises(OSError, match="fsync failed"):
             write_new(path, record)
     # Post-link failure is uncertain durability, never a successful return.

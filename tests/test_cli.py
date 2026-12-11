@@ -1,3 +1,5 @@
+import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -615,6 +617,184 @@ def _remote_launch_cmd(monkeypatch, tmp_path, argv):
     result = CliRunner().invoke(main, argv)
     launch = [c[-1] for c in commands if c[0] == "ssh" and "setsid" in c[-1]]
     return result, launch[-1] if launch else None
+
+
+def test_run_remote_twice_keeps_both_handles(monkeypatch, tmp_path):
+    """Relaunching a target used to overwrite `.shinobi/<name>/handle.json`,
+    the only local record of a run that may still be going.
+    """
+    argv = ["run", f"{FIXTURES_ABS}:greet", "--remote", "user@host:/path", "--text", "hi"]
+    first, _ = _remote_launch_cmd(monkeypatch, tmp_path, argv)
+    second, _ = _remote_launch_cmd(monkeypatch, tmp_path, argv)
+    assert first.exit_code == 0, first.output
+    assert second.exit_code == 0, second.output
+
+    handles = sorted((tmp_path / ".shinobi").glob("*/handle.json"))
+    assert len(handles) == 2
+    for path, result in zip(sorted(handles, key=lambda p: str(p) in second.output), (first, second)):
+        data = json.loads(path.read_text())
+        assert data["schema_version"] == 2
+        assert data["engine"] == "ssh"
+        assert data["launch_id"] == path.parent.name
+        assert data["name"] == "sample_targets.greet"
+        assert data["pid"] == "12345"
+        assert data["launch_id"][:8] in data["log_file"]
+        assert str(path) in result.output
+        assert f"ninja logs {data['launch_id'][:8]} --follow" in result.output
+
+
+def test_compile_submit_writes_a_unique_handle_and_per_launch_logs(monkeypatch, tmp_path):
+    scripts = []
+    job_ids = iter(["101", "102", "201", "202"])
+
+    def fake_sbatch(args, **kwargs):
+        scripts.append(Path(args[-1]).read_text())
+        return subprocess.CompletedProcess(args, 0, f"{next(job_ids)}\n", "")
+
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", fake_sbatch)
+    argv = ["compile", f"{FIXTURES}:path_pipe", "--ms", "/scratch/obs.ms", "--container-runtime", "none", "--workdir", str(tmp_path), "--submit"]
+    first = CliRunner().invoke(main, argv)
+    second = CliRunner().invoke(main, argv)
+    assert first.exit_code == 0, first.output
+    assert second.exit_code == 0, second.output
+
+    handles = sorted((tmp_path / ".shinobi").glob("*/handle.json"), key=lambda p: str(p) in second.output)
+    assert len(handles) == 2
+    for path, result, expected_jobs, batch in zip(handles, (first, second), ({"ms_make": "101", "ms_use": "102"}, {"ms_make": "201", "ms_use": "202"}), (scripts[:2], scripts[2:])):
+        data = json.loads(path.read_text())
+        launch_id = path.parent.name
+        assert data["schema_version"] == 2
+        assert data["engine"] == "slurm"
+        assert data["launch_id"] == launch_id
+        assert data["name"] == data["recipe"] == "path_pipe"
+        assert data["jobs"] == expected_jobs
+        assert data["workdir"] == str(tmp_path.resolve())
+        assert str(path) in result.output
+        # Each launch's job logs land in its own directory, beside its handle.
+        for script in batch:
+            assert f"#SBATCH --output={tmp_path / '.shinobi' / launch_id}/" in script
+    # Nothing was written under the recipe-named directory a preview uses.
+    assert not (tmp_path / ".shinobi" / "path_pipe").exists()
+
+
+def _refuse_handle(*args, **kwargs):
+    raise OSError(28, "No space left on device")
+
+
+def test_run_remote_names_the_running_job_when_its_handle_cannot_be_written(monkeypatch, tmp_path):
+    """The run is already detached by then; the error is the only record of
+    where it went.
+    """
+    monkeypatch.setattr("shinobi.offload.tracking.publish_handle", _refuse_handle)
+    result, _ = _remote_launch_cmd(monkeypatch, tmp_path, ["run", f"{FIXTURES_ABS}:greet", "--remote", "user@host:/path", "--text", "hi"])
+    assert result.exit_code == 1
+    assert "launched on user@host (detached, pid=12345, log /path/ninja-run-" in result.output
+    assert "could not write its handle" in result.output
+    assert "No space left on device" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_compile_submit_names_the_queued_jobs_when_their_handle_cannot_be_written(monkeypatch, tmp_path):
+    job_ids = iter(["101", "102"])
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", lambda args, **k: subprocess.CompletedProcess(args, 0, f"{next(job_ids)}\n", ""))
+    monkeypatch.setattr("shinobi.offload.tracking.publish_handle", _refuse_handle)
+    result = CliRunner().invoke(main, ["compile", f"{FIXTURES}:path_pipe", "--ms", "/scratch/obs.ms", "--container-runtime", "none", "--workdir", str(tmp_path), "--submit"])
+    assert result.exit_code == 1
+    assert "submitted jobs {'ms_make': '101', 'ms_use': '102'} (detached), but could not write its handle" in result.output
+    assert "No space left on device" in result.output
+    assert "Traceback" not in result.output
+
+
+def _fail_the_leaf_sync(monkeypatch):
+    """Fail only the fsync of a handle's own launch directory, which happens
+    after the link -- so the handle exists and its durability is in doubt.
+    """
+    import shinobi.storage as storage
+    from shinobi.offload.tracking import is_launch_id
+
+    real = storage.sync_directory
+
+    def sync_directory(path):
+        if is_launch_id(Path(path).name):
+            raise OSError(5, "Input/output error")
+        real(path)
+
+    monkeypatch.setattr(storage, "sync_directory", sync_directory)
+
+
+def test_run_remote_says_a_linked_handle_may_not_be_durable(monkeypatch, tmp_path):
+    _fail_the_leaf_sync(monkeypatch)
+    result, _ = _remote_launch_cmd(monkeypatch, tmp_path, ["run", f"{FIXTURES_ABS}:greet", "--remote", "user@host:/path", "--text", "hi"])
+    assert result.exit_code == 1
+    (handle,) = (tmp_path / ".shinobi").glob("*/handle.json")
+    assert f"its handle {handle} was written and may not be durable" in result.output
+    assert "could not write" not in result.output
+
+
+def test_compile_submit_says_a_linked_handle_may_not_be_durable(monkeypatch, tmp_path):
+    job_ids = iter(["101", "102"])
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", lambda args, **k: subprocess.CompletedProcess(args, 0, f"{next(job_ids)}\n", ""))
+    _fail_the_leaf_sync(monkeypatch)
+    result = CliRunner().invoke(main, ["compile", f"{FIXTURES}:path_pipe", "--ms", "/scratch/obs.ms", "--container-runtime", "none", "--workdir", str(tmp_path), "--submit"])
+    assert result.exit_code == 1
+    (handle,) = (tmp_path / ".shinobi").glob("*/handle.json")
+    assert "submitted jobs {'ms_make': '101', 'ms_use': '102'} (detached)" in result.output
+    assert f"its handle {handle} was written and may not be durable" in result.output
+
+
+@pytest.mark.parametrize("route", [["--worker"], []])
+def test_compile_refuses_the_launch_directory_as_submission_root(tmp_path, route):
+    """Staged under `.shinobi` itself, a submission shares its directory with
+    the pointer handle beside it; refuse before anything is staged.
+    """
+    result = CliRunner().invoke(
+        main,
+        ["compile", f"{FIXTURES}:path_pipe", "--ms", "/scratch/obs.ms", *route, "--submit", "--workdir", str(tmp_path), "--submission-root", str(tmp_path / ".shinobi")],
+    )
+    assert result.exit_code != 0
+    assert "--submission-root must not be the workspace's .shinobi directory" in result.output
+    assert not (tmp_path / ".shinobi").exists()
+
+
+def test_compile_submit_creates_and_syncs_its_launch_directory_before_sbatch(monkeypatch, tmp_path):
+    """`submit_slurm` creates the log directory with a plain mkdir, and
+    publishing the handle into an existing directory syncs only the leaf;
+    without creating it durably first, the entries for `.shinobi` and the
+    launch directory would never be synced.
+    """
+    import shinobi.storage as storage
+
+    events = []
+    real_sync = storage.sync_directory
+
+    def recording_sync(path):
+        events.append(("sync", Path(path)))
+        real_sync(path)
+
+    def fake_sbatch(args, **kwargs):
+        events.append(("sbatch", None))
+        return subprocess.CompletedProcess(args, 0, f"{100 + len(events)}\n", "")
+
+    monkeypatch.setattr(storage, "sync_directory", recording_sync)
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", fake_sbatch)
+    result = CliRunner().invoke(main, ["compile", f"{FIXTURES}:path_pipe", "--ms", "/scratch/obs.ms", "--container-runtime", "none", "--workdir", str(tmp_path), "--submit"])
+    assert result.exit_code == 0, result.output
+
+    (handle,) = (tmp_path / ".shinobi").glob("*/handle.json")
+    launch = handle.parent
+    first_sbatch = events.index(("sbatch", None))
+    # Created by this launch, each new entry synced in its parent, before any job exists.
+    assert events[:first_sbatch] == [("sync", tmp_path), ("sync", tmp_path / ".shinobi")]
+    # The handle publish still syncs the leaf, after the jobs were accepted.
+    assert events[first_sbatch:].count(("sync", launch)) == 1
+    assert events[-1] == ("sync", launch)
+
+
+def test_compile_preview_keeps_the_recipe_log_dir(tmp_path):
+    result = CliRunner().invoke(main, ["compile", f"{FIXTURES}:path_pipe", "--ms", "/scratch/obs.ms", "--container-runtime", "none", "--workdir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert f"#SBATCH --output={tmp_path / '.shinobi' / 'path_pipe'}/" in result.output
+    assert not (tmp_path / ".shinobi").exists()
 
 
 def test_run_remote_forwards_provenance_sandbox_and_quiet(monkeypatch, tmp_path):
