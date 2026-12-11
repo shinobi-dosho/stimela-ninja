@@ -82,6 +82,28 @@ def test_script_has_sbatch_directives_and_logs():
     assert "#SBATCH --output=/work/.shinobi/pipe/make.out" in script
 
 
+def test_log_dir_override_moves_job_logs_only():
+    default = compile_slurm(_linear_recipe(), {"ms": "/scratch/x.ms"}, workdir="/work", container_runtime=None)
+    launch = Path("/work/.shinobi/0123abcd-0000-4000-8000-000000000000")
+    moved = compile_slurm(_linear_recipe(), {"ms": "/scratch/x.ms"}, workdir="/work", container_runtime=None, log_dir=launch)
+
+    assert moved.log_dir == launch
+    assert moved.recipe == default.recipe
+    for before, after in zip(default.jobs, moved.jobs):
+        assert f"#SBATCH --output={launch}/{after.name}.out" in after.script
+        assert f"#SBATCH --error={launch}/{after.name}.err" in after.script
+        # Everything else -- chdir, argv, dependencies -- is unchanged.
+        assert after.script.replace(str(launch), "/work/.shinobi/pipe") == before.script
+        assert after.depends_on == before.depends_on
+
+
+def test_recipe_name_is_still_validated_with_a_log_dir_override():
+    recipe = _linear_recipe()
+    recipe.name = "bad name\n#SBATCH --account=stolen"
+    with pytest.raises(OffloadCompileError, match="recipe name"):
+        compile_slurm(recipe, {"ms": "/x.ms"}, workdir="/work", container_runtime=None, log_dir=Path("/work/.shinobi/0123abcd-0000-4000-8000-000000000000"))
+
+
 def test_sbatch_opts_are_emitted():
     wf = compile_slurm(_linear_recipe(), {"ms": "/x.ms"}, workdir="/work", container_runtime=None, sbatch_opts={"partition": "gpu"})
     assert "#SBATCH --partition=gpu" in wf.jobs[0].script

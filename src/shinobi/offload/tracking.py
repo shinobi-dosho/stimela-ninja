@@ -6,10 +6,30 @@ for a tool whose runs last hours: a `--remote` launch prints a handle
 path and an `ssh host tail -f ...` line, and from then on keeping track
 of what is running where is the operator's problem.
 
-This module is the plural version. It discovers the handles a workspace
-has accumulated (`discover`), asks each engine what became of its run
-(`probe`), and streams a running one's remote log locally (`follow`).
-Presentation lives in the CLI; nothing here imports `rich` or `click`.
+This module is the plural version. It publishes a launch's handle
+(`publish_handle`), discovers the handles a workspace has accumulated
+(`discover`), resolves one by name or id (`find`), asks each engine what
+became of its run (`probe`), and streams a running one's remote log
+locally (`follow`). Presentation lives in the CLI; nothing here imports
+`rich` or `click`.
+
+Each `ninja run --remote` and `ninja compile --submit` writes a new
+version-2 handle at `.shinobi/<launch_id>/handle.json`, published
+no-replace, so relaunching a target never overwrites the handle of a run
+that may still be going. The launch id is a UUID4 minted per hand-off.
+It identifies the *hand-off* and nothing else: it is not the dispatch
+run id a manifest records, not a worker attempt id, not a mixed
+submission's workflow id and not a scheduler job id, and must never be
+reused as any of them. A handle also records the `name` an operator
+types (`<file stem>.<target>` for `--remote`, the recipe name for
+Slurm); several launches may share a name, and the newest wins when one
+is asked for by name.
+
+Handles written before version 2 live at `.shinobi/<name>/handle.json`
+and are read as they always were: the directory is the name and there is
+no launch id. They are never rewritten or moved. A mixed submission's
+pointer lives under its workflow id and is named after its recipe; it
+has a workflow id and no launch id, and the two are never conflated.
 
 The contract `shinobi.offload` established for status holds throughout:
 state is reconstructed *fresh* on every call, from the handle plus one
@@ -26,20 +46,35 @@ import re
 import shlex
 import subprocess
 import threading
+import time
+import uuid
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
 from shinobi.exceptions import BackendError
+from shinobi.storage import publish_new_file
 
 # Slurm states that mean "not finished yet". Everything else `sacct` can
 # report is terminal, and anything unrecognised is treated as terminal
 # rather than left spinning forever in a table.
 _SLURM_PENDING = {"PENDING", "RUNNING", "REQUEUED", "RESIZING", "SUSPENDED", "CONFIGURING", "COMPLETING"}
-# The timestamp `launch_remote` embeds in `ninja-run-<ts>.log`, for handles
-# written before `launched_at` was recorded as a field of its own.
-_LOG_TS = re.compile(r"-run-(\d+)\.log\Z")
+# The timestamp `launch_remote` embeds in `ninja-run-<ts>[-<id8>].log`, for
+# handles written before `launched_at` was recorded as a field of its own.
+_LOG_TS = re.compile(r"-run-(\d+)(?:-[0-9a-f]{8})?\.log\Z")
+
+# Version 2 handles carry `schema_version`, `launch_id`, `name` and
+# `launched_at` beside each engine's own fields, which are unchanged so an
+# older `ninja status <path>` still reads them.
+HANDLE_SCHEMA_VERSION = 2
+# The shortest launch-id prefix `find` will resolve. Shorter prefixes would
+# match by accident far too often to be worth the typing they save.
+MIN_ID_PREFIX = 4
+# The canonical lowercase spelling `str(uuid.UUID)` produces. Anything else is
+# refused as a launch id before it can become part of a path.
+_LAUNCH_ID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 
 RUNNING = "RUNNING"
 FINISHED = "FINISHED"
@@ -94,6 +129,12 @@ class Launch:
     it. `state` is None until something probes it -- `discover` is cheap
     and offline by design, so a caller that only wants to list what exists
     never pays for a round trip per launch.
+
+    `launch_id` is the hand-off's UUID, set only for a version-2 handle
+    whose recorded `launch_id` is its directory. It is not a run id,
+    attempt id, workflow id or job id. `workflow_id` is set only for a
+    mixed submission's pointer, which has no launch id. A handle written
+    before version 2 under `.shinobi/<name>/` has neither.
     """
 
     name: str
@@ -102,6 +143,27 @@ class Launch:
     handle: dict[str, Any] = field(default_factory=dict)
     launched_at: float | None = None
     state: RunState | None = None
+    launch_id: str | None = None
+    workflow_id: str | None = None
+
+    @property
+    def short_id(self) -> str:
+        """The first eight characters of the launch id, or `-` when there
+        is none. Enough to type back to `find`.
+        """
+        return self.launch_id[:8] if self.launch_id else "-"
+
+    @property
+    def display_id(self) -> str:
+        """`short_id`, or `wf:<first eight>` for a mixed pointer, so a
+        listing never shows a workflow id as though it were a launch id.
+        Either prefix (without `wf:`) can be typed back to `find`.
+        """
+        if self.launch_id:
+            return self.launch_id[:8]
+        if self.workflow_id:
+            return f"wf:{self.workflow_id[:8]}"
+        return "-"
 
     @property
     def host(self) -> str:
@@ -124,13 +186,125 @@ class Launch:
         return f"{path.rstrip('/')}/{log_file}" if path and log_file else None
 
 
+def new_launch_id() -> str:
+    """Mint the id of one hand-off: a fresh UUID4 in canonical form.
+
+    Minted per `ninja run --remote` or `ninja compile --submit`, never
+    derived from anything else and never reused as a run id, attempt id,
+    workflow id or job id.
+    """
+    return str(uuid.uuid4())
+
+
+def is_launch_id(value: object) -> bool:
+    """Whether `value` is spelled as a launch id: a canonical lowercase
+    UUID, the only form accepted before an id becomes part of a path.
+    """
+    return isinstance(value, str) and _LAUNCH_ID.match(value) is not None
+
+
+def handle_path(base: Path | str, launch_id: str) -> Path:
+    """Where the handle of launch `launch_id` lives under `base`.
+
+    Raises `ValueError` for anything but a canonical UUID, before a path is
+    built from it, so an id cannot address anything outside `.shinobi`.
+    """
+    if not is_launch_id(launch_id):
+        raise ValueError(f"launch_id must be a canonical lowercase UUID, got {launch_id!r}")
+    return Path(base) / ".shinobi" / launch_id / "handle.json"
+
+
+def publish_handle(base: Path | str, handle: Mapping[str, Any]) -> Path:
+    """Write `handle` as a new version-2 handle under `base` and return its path.
+
+    The handle lands at `handle_path(base, launch_id)` and is published
+    no-replace by `storage.publish_new_file`: an existing handle is never
+    overwritten, and a clash raises `FileExistsError`. Only the directories
+    this call creates and the handle's own directory are synced, never the
+    ancestors of `base`. A launch directory that already exists is not
+    re-synced: a caller that creates it first (as `ninja compile --submit`
+    does, for its job logs) must create it with `storage.ensure_directory`.
+    On a filesystem without hard links the handle is created exclusively
+    instead. An `OSError` raised after the link (a
+    failed directory sync) leaves the handle visible but of uncertain
+    durability, so a caller must not assume no handle exists.
+
+    `handle` must carry a non-empty `engine` and `name` and a canonical
+    UUID `launch_id`. `schema_version` is set here and `launched_at`
+    defaults to now.
+    """
+    launch_id = handle.get("launch_id")
+    path = handle_path(base, launch_id)
+    for key in ("engine", "name"):
+        value = handle.get(key)
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"a launch handle needs a non-empty string {key!r}, got {value!r}")
+    record: dict[str, Any] = {"schema_version": HANDLE_SCHEMA_VERSION, **{key: value for key, value in handle.items() if key != "schema_version"}}
+    if not record.get("launched_at"):
+        record["launched_at"] = time.time()
+    payload = json.dumps(record, indent=2).encode()
+    # Readable as a handle always was (umask-filtered 0666), unlike worker records.
+    return publish_new_file(path, lambda stream: stream.write(payload), durability="parent", exclusive_fallback=True, mode=0o666)
+
+
+def _is_mixed_pointer(data: dict[str, Any]) -> bool:
+    return data.get("engine") == "slurm" and bool(data.get("mixed"))
+
+
+def _launch_from(path: Path, data: Any) -> Launch | None:
+    """The `Launch` a parsed handle at `path` describes, or None to skip it.
+
+    A handle has a launch id only when it records `launch_id` and that is
+    its own directory; its name is the recorded `name`. A handle whose
+    recorded `launch_id` disagrees with its directory was copied or moved
+    and is skipped rather than resolved under an identity it does not
+    claim. A mixed submission's pointer records no launch id: it is named
+    by its `recipe` and, when its directory is a canonical UUID, carries
+    that directory as its `workflow_id` -- never as a launch id. Anything
+    else is a handle from before version 2, named by its directory exactly
+    as such handles were always read.
+    """
+    if not isinstance(data, dict):
+        return None
+    directory = path.parent.name
+    launch_id = workflow_id = None
+    recorded = data.get("launch_id")
+    if recorded is not None:
+        if recorded != directory or not is_launch_id(recorded):
+            return None
+        name, launch_id = str(data.get("name") or directory), recorded
+    elif _is_mixed_pointer(data):
+        name = str(data.get("recipe") or directory)
+        workflow_id = directory if is_launch_id(directory) else None
+    else:
+        name = directory
+    return Launch(
+        name=name,
+        handle_path=path,
+        engine=str(data.get("engine", UNKNOWN)),
+        handle=data,
+        launched_at=_launched_at(data, path),
+        launch_id=launch_id,
+        workflow_id=workflow_id,
+    )
+
+
 def discover(base: Path | str | None = None) -> list[Launch]:
     """Every launch handle under `base`, oldest first.
 
-    Handles live at `.shinobi/<name>/handle.json` -- the layout
-    `ninja run --remote` and `ninja compile --submit` already write and
-    `ninja clean --launches` already removes. `<name>` is the launch's
-    identity here, which is why it can be typed instead of a path.
+    Handles live at `.shinobi/<launch_id>/handle.json` -- the layout
+    `ninja run --remote` and `ninja compile --submit` write and
+    `ninja clean --launches` removes -- beside older handles at
+    `.shinobi/<name>/handle.json` and mixed submissions' pointers at
+    `.shinobi/<workflow_id>/handle.json` (see `_launch_from`). Each launch
+    has a name an operator can type; a version-2 handle also has a launch
+    id that tells relaunches of one name apart, and a mixed pointer a
+    workflow id.
+
+    Ordered by launch time, so the newest launch of a name is the last one
+    listed. Equal launch times are broken by publication order (the handle
+    file's modification time in nanoseconds; a handle is written once and
+    never touched again), then by id or name so the order is total.
 
     A handle that will not parse is skipped rather than fatal: one
     truncated file (a launch interrupted mid-write) must not take down the
@@ -141,21 +315,21 @@ def discover(base: Path | str | None = None) -> list[Launch]:
     for path in sorted(root.glob(".shinobi/*/handle.json")):
         try:
             data = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):  # unreadable, undecodable or not JSON
             continue
-        if not isinstance(data, dict):
-            continue
-        launches.append(
-            Launch(
-                name=path.parent.name,
-                handle_path=path,
-                engine=str(data.get("engine", UNKNOWN)),
-                handle=data,
-                launched_at=_launched_at(data, path),
-            )
-        )
-    launches.sort(key=lambda launch: (launch.launched_at or 0.0, launch.name))
+        launch = _launch_from(path, data)
+        if launch is not None:
+            launches.append(launch)
+    launches.sort(key=_launch_order)
     return launches
+
+
+def _launch_order(launch: Launch) -> tuple[float, int, str]:
+    try:
+        published = launch.handle_path.stat().st_mtime_ns
+    except OSError:
+        published = 0
+    return (launch.launched_at or 0.0, published, launch.launch_id or launch.workflow_id or launch.name)
 
 
 def _launched_at(handle: dict[str, Any], path: Path) -> float | None:
@@ -177,28 +351,107 @@ def _launched_at(handle: dict[str, Any], path: Path) -> float | None:
         return None
 
 
-def find(name_or_path: str, base: Path | str | None = None) -> Launch:
-    """Resolve one launch by name (as `ninja runs` lists it) or by the
-    path of its handle file, so the two commands accept each other's
-    output without the operator translating between them.
+class AmbiguousLaunchError(LookupError):
+    """A run reference matched more than one launch.
+
+    Attributes:
+        ref: The reference as typed.
+        candidates: Every launch it matched, oldest first. Its `launch_id`
+            or `workflow_id` says which identity matched; the message uses
+            `Launch.display_id`, which shows a launch id as its first eight
+            characters and marks only a workflow id, as `wf:<first eight>`.
+    """
+
+    def __init__(self, ref: str, candidates: list[Launch]):
+        self.ref = ref
+        self.candidates = candidates
+        super().__init__(f"{ref!r} matches {len(candidates)} launches: {', '.join(launch.display_id for launch in candidates)}")
+
+
+# The marker `Launch.display_id` puts before a workflow id, accepted back by
+# `find` so a listing's ID column can be typed as shown.
+_WORKFLOW_PREFIX = "wf:"
+
+
+def _match_ids(ref: str, launches: list[Launch], ids) -> Launch | None:
+    """The one launch whose id (from `ids`) is `ref`, or the one whose id
+    starts with a `ref` of at least `MIN_ID_PREFIX` characters; None if
+    there is none, `AmbiguousLaunchError` if a prefix matches several.
+    """
+    for launch in launches:
+        if ids(launch) == ref:
+            return launch
+    if len(ref) < MIN_ID_PREFIX:
+        return None
+    prefixed = [launch for launch in launches if (ids(launch) or "").startswith(ref)]
+    if len(prefixed) > 1:
+        raise AmbiguousLaunchError(ref, prefixed)
+    return prefixed[0] if prefixed else None
+
+
+def find(name_or_path: str, base: Path | str | None = None, *, unique: bool = False) -> Launch:
+    """Resolve one launch from a run reference, so `ninja runs`,
+    `ninja status` and `ninja logs` accept each other's output.
+
+    In order, the reference is: the path of an existing handle file or of
+    a launch directory holding one; an exact launch id; an exact mixed
+    workflow id; an exact name, of which the newest launch wins (see
+    `discover` for the order); and a prefix of at least `MIN_ID_PREFIX`
+    characters matching exactly one launch id or workflow id. An exact
+    name therefore wins over an id prefix that happens to spell it.
+
+    `wf:<id>` -- the form `ninja runs` shows for a mixed submission -- is
+    matched against workflow ids only, exactly or by a prefix of at least
+    `MIN_ID_PREFIX` characters.
+
+    Raises `AmbiguousLaunchError` (a `LookupError`) when a prefix matches
+    several launches, or with `unique=True` when several launches share
+    the name -- for a caller about to act on one rather than read it --
+    and `LookupError` when nothing matches, including a handle path whose
+    contents are not text, not valid JSON or not a JSON object.
     """
     candidate = Path(name_or_path)
+    if candidate.is_dir() and (candidate / "handle.json").is_file():
+        candidate = candidate / "handle.json"
     if candidate.is_file():
-        launches = [launch for launch in discover(candidate.parent.parent.parent) if launch.handle_path == candidate.resolve() or launch.handle_path == candidate]
-        if launches:
-            return launches[0]
-        data = json.loads(candidate.read_text())
-        return Launch(
-            name=candidate.parent.name,
+        try:
+            data = json.loads(candidate.read_text())
+        except ValueError as exc:  # not text, or not JSON (e.g. truncated)
+            raise LookupError(f"{candidate} is not a readable launch handle: {exc}") from None
+        if not isinstance(data, dict):
+            raise LookupError(f"{candidate} does not hold a launch handle")
+        # A handle named by path is read as it stands, as handle paths always
+        # were, even one `discover` skips because its recorded id disagrees
+        # with its directory: the operator chose this file, not an identity.
+        # It keeps its recorded name but claims no launch id.
+        return _launch_from(candidate, data) or Launch(
+            name=str(data.get("name") or candidate.parent.name),
             handle_path=candidate,
             engine=str(data.get("engine", UNKNOWN)),
             handle=data,
             launched_at=_launched_at(data, candidate),
         )
-    for launch in discover(base):
-        if launch.name == name_or_path:
+    launches = discover(base)
+    if name_or_path.startswith(_WORKFLOW_PREFIX):
+        match = _match_ids(name_or_path[len(_WORKFLOW_PREFIX) :], launches, lambda launch: launch.workflow_id)
+        if match is None:
+            raise LookupError(name_or_path)
+        return match
+    for launch in launches:
+        if launch.launch_id == name_or_path:
             return launch
-    raise LookupError(name_or_path)
+    for launch in launches:
+        if launch.workflow_id == name_or_path:
+            return launch
+    named = [launch for launch in launches if launch.name == name_or_path]
+    if named:
+        if unique and len(named) > 1:
+            raise AmbiguousLaunchError(name_or_path, named)
+        return named[-1]
+    match = _match_ids(name_or_path, launches, lambda launch: launch.launch_id or launch.workflow_id)
+    if match is None:
+        raise LookupError(name_or_path)
+    return match
 
 
 def probe(launch: Launch) -> RunState:

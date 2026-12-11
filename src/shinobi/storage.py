@@ -1,11 +1,13 @@
 """Shared-filesystem publication and mutable-metadata transactions.
 
-Immutable worker observations use atomic no-clobber publication; mutable cache
-indexes and snapshot journals use :class:`JsonFileStore`.  Both routes share
-the durability primitive here, but only mutable metadata takes a short-lived
-transaction lock. :class:`SharedFileLock` uses the same verified primitive for
-the few operations that must exclude a peer across a longer critical section.
-Neither lock is ownership of scientific data a step may mutate.
+Immutable records -- worker and submission observations, and launch handles --
+use atomic no-clobber publication through :func:`publish_new_file`; mutable
+cache indexes and snapshot journals use :class:`JsonFileStore`.  Both routes
+share the durability primitive here, but only mutable metadata takes a
+short-lived transaction lock. :class:`SharedFileLock` uses the same verified
+primitive for the few operations that must exclude a peer across a longer
+critical section. Neither lock is ownership of scientific data a step may
+mutate.
 
 The transaction contract requires 64-bit Linux open-file-description locks
 which conflict with the POSIX locks used by NFSv4, plus atomic same-directory
@@ -33,7 +35,7 @@ import warnings
 from copy import deepcopy
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, BinaryIO, Literal, TypeVar
 from uuid import uuid4
 
 
@@ -123,6 +125,96 @@ def sync_directory(path: Path) -> None:
         os.close(directory)
 
 
+def publish_new_file(
+    path: Path,
+    write: Callable[[BinaryIO], object],
+    *,
+    durability: Literal["ancestry", "parent"] = "ancestry",
+    exclusive_fallback: bool = False,
+    mode: int = 0o600,
+) -> Path:
+    """Publish a new, complete, fsynced file at ``path``; never replace an entry.
+
+    ``write`` fills a temporary in the same directory, which is flushed and
+    fsynced, then hard-linked to ``path``. ``os.link`` refuses an existing
+    entry, so ``FileExistsError`` propagates and the existing file is left
+    alone; readers never see a partial final file. The temporary is always
+    removed. A crash before the link leaves no record, never an inferred one.
+
+    ``durability`` chooses which directory entries are made durable, and how
+    the parent is created:
+
+    ``"ancestry"`` (immutable worker and submission records)
+        Parents are created as needed, and after the link the parent and
+        every ancestor, resolved and as spelled, is fsynced
+        (:func:`sync_directory_chain`), so shared storage reached through a
+        symlink cannot lose the entry.
+    ``"parent"`` (launch handles)
+        Parents are created by :func:`_ensure_directory`, which syncs only
+        the entries it creates, and after the link only the leaf parent is
+        fsynced. Ancestors such as a ``0711`` home directory are never
+        opened, since opening one for an fsync would fail.
+
+    Either way a sync failure after the link propagates: the record is then
+    visible but its durability is uncertain, and a retry still cannot
+    replace it.
+
+    ``exclusive_fallback`` is for local records only (it requires
+    ``durability="parent"``). On a filesystem without hard links
+    (``EPERM``/``ENOTSUP``/``EOPNOTSUPP``) it creates ``path`` itself with
+    ``O_CREAT|O_EXCL`` -- still no-replace -- and unlinks that file, which
+    this call created, if writing it fails. A reader racing that route may
+    see an incomplete file. Worker records never fall back: their
+    shared-storage contract requires the link.
+
+    ``mode`` is the permission requested for the new file before the umask.
+    """
+    if durability not in ("ancestry", "parent"):
+        raise ValueError(f"unknown durability {durability!r}")
+    if exclusive_fallback and durability != "parent":
+        raise ValueError("only durability='parent' records may fall back to an exclusive create")
+    if durability == "ancestry":
+        path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        _ensure_directory(path.parent)
+    temporary = path.parent / f".record-{uuid4().hex}"
+    _write_new(temporary, write, mode)
+    try:
+        try:
+            os.link(temporary, path)  # atomic no-clobber publication
+        except OSError as exc:
+            if not exclusive_fallback or exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
+            _write_new(path, write, mode)
+    finally:
+        os.unlink(temporary)
+    if durability == "ancestry":
+        sync_directory_chain(path.parent)
+    else:
+        sync_directory(path.parent)
+    return path
+
+
+def _write_new(path: Path, write: Callable[[BinaryIO], object], mode: int) -> None:
+    """Create ``path`` exclusively, fill it with ``write`` and fsync it.
+
+    If anything fails after the exclusive create, the file is removed before
+    the error propagates: ``O_EXCL`` made that inode this call's own, so
+    removing it can never discard a peer's record. A failed create (an
+    existing entry included) removes nothing.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, mode)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            write(stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        os.unlink(path)
+        raise
+
+
 def _ensure_directory(path: Path) -> None:
     """Create ``path`` durably, syncing only entries created by this call."""
     missing: list[Path] = []
@@ -138,6 +230,18 @@ def _ensure_directory(path: Path) -> None:
         except FileExistsError:
             continue
         sync_directory(directory.parent)
+
+
+def ensure_directory(path: Path) -> None:
+    """Create ``path`` and any missing parents, fsyncing the parent of each
+    directory this call creates and nothing else.
+
+    For a caller that must create a record's directory before publishing
+    into it with ``durability="parent"``: that publication syncs only what
+    it creates itself, so a directory made beforehand by a plain ``mkdir``
+    would never have its entry made durable.
+    """
+    _ensure_directory(path)
 
 
 class JsonFileStore:

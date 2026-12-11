@@ -380,6 +380,10 @@ shared with the workers::
       --worker-python /data/worker-env/bin/python \
       --code-root /data/src
 
+``--submission-root`` defaults to ``<workspace>/.shinobi/submissions``. It may
+not be ``<workspace>/.shinobi`` itself, where each submission would share a
+directory with the launch handles beside it.
+
 Each allocation imports a pystep only from ``<submission>/code/<index>`` and
 executes exactly one declared step through the ordinary dispatch lifecycle.
 That complete captured root is also mounted and placed on the child runner's
@@ -947,7 +951,8 @@ Submit and detach
 -----------------
 
 Add ``--submit`` to hand the workflow to a real Slurm cluster and detach. A
-handle file is written under ``<workdir>/.shinobi/<recipe>/handle.json``:
+new handle file is written under ``<workdir>/.shinobi/<launch-id>/handle.json``,
+and the jobs' Slurm logs go to the same directory (see :ref:`run-handles`):
 
 .. code-block:: console
 
@@ -957,17 +962,100 @@ handle file is written under ``<workdir>/.shinobi/<recipe>/handle.json``:
 Check on it later
 -----------------
 
-``ninja status`` queries the engine fresh from the handle file -- there is no
-persistent process to keep alive:
+``ninja status`` queries the engine fresh from the handle -- there is no
+persistent process to keep alive. Give it the handle path, the launch id (or
+a prefix of it) or the recipe name:
 
 .. code-block:: console
 
-    $ ninja status /scratch/.shinobi/pipe/handle.json
+    $ ninja status pipe
 
 ``ninja runs`` does the same for *every* launch this workspace has made, in
-one table, and ``ninja logs <name> --follow`` streams a ``--remote`` run's
-output until it finishes. Both reconstruct state the same way and keep
+one table, and ``ninja logs <name-or-id> --follow`` streams a ``--remote``
+run's output until it finishes. Both reconstruct state the same way and keep
 nothing running locally. See :ref:`cli-runs` and :ref:`cli-logs`.
+
+.. _run-handles:
+
+Run handles
+^^^^^^^^^^^
+
+Each ``ninja run --remote`` and plain ``ninja compile --submit`` mints a new
+launch id (a UUID4) and publishes its handle at
+``<workdir>/.shinobi/<launch-id>/handle.json`` without replacing any existing
+file. Relaunching the same target therefore leaves the earlier handle, and the
+record of a run that may still be going, in place. A plain Slurm launch writes
+its job logs into that directory too, and a ``--remote`` run's remote log and
+exit files carry the id's first eight characters
+(``ninja-run-<ts>-<id8>.log``), so two launches in the same second never share
+a file.
+
+A handle goes through the same no-replace publication as worker records -- an
+fsynced temporary hard-linked into place -- but syncs only the directories
+created for the launch and its own launch directory, never the workspace's
+ancestors (a ``0711`` home directory cannot be opened for an fsync). A plain
+``--submit`` creates and syncs the launch directory before its first ``sbatch``,
+since its jobs write their logs there; the handle published after submission
+then syncs the launch directory again. Where hard links are unavailable the
+handle is created exclusively instead. If the sync after the link
+fails, the launch reports that its handle was written but may not be durable;
+the handle is then visible and is never overwritten.
+
+A handle is JSON with ``schema_version: 2``, ``launch_id``, ``name`` (the
+recipe name for Slurm, ``<file stem>.<target>`` for ``--remote``) and
+``launched_at``, beside each engine's own fields, which are unchanged so an
+older ``ninja status <path>`` still reads them:
+
+.. code-block:: json
+
+    {"schema_version": 2, "engine": "slurm", "launch_id": "0b7c2f1e-5d8a-4c1b-9e3f-2a6d4b8c1e07",
+     "name": "pipe", "launched_at": 1765360000.1, "recipe": "pipe",
+     "jobs": {"make": "101", "use": "102"}, "workdir": "/scratch"}
+
+``ninja status`` and ``ninja logs`` resolve a run reference -- typically
+something ``ninja runs`` listed -- in this order:
+
+1. the path of an existing handle file or launch directory;
+2. an exact launch id;
+3. an exact mixed-submission workflow id;
+4. an exact name, choosing the newest launch;
+5. a prefix of at least four characters that matches exactly one launch id or
+   workflow id.
+
+An exact name therefore wins over an id prefix that happens to spell it.
+``wf:<id>``, the form ``ninja runs`` shows for a mixed submission, is matched
+against workflow ids only, exactly or by a prefix of at least four characters.
+A prefix matching several launches is refused with the candidates listed as
+``ninja runs`` shows them: a launch id by its first eight characters, a
+workflow id as ``wf:<first eight>``. "Newest" is the latest
+recorded launch time, which has sub-second precision; equal launch times fall
+back to publication order (the handle file's modification time), then to the
+id.
+
+The launch id identifies the hand-off and nothing else. It is not the dispatch
+run id recorded in a run manifest, not a worker attempt id, not a mixed
+submission's workflow id and not a Slurm job id, and is never reused as any of
+them. A handle has a launch id only if it records one equal to its directory.
+
+Handles written by older releases at ``.shinobi/<name>/handle.json`` are still
+listed and resolved by that name, with no launch id (``-`` in ``ninja runs``),
+and compete with newer launches of the same name on launch time. They are
+never rewritten or moved. A mixed submission's pointer at
+``.shinobi/<workflow-id>/handle.json`` has a workflow id and no launch id: it
+is listed under its recipe name, shown as ``wf:<first eight>`` in the ``ID``
+column and as ``workflow_id`` (with ``id`` null) in ``ninja runs --json``.
+A handle whose recorded ``launch_id`` disagrees with its directory is skipped
+by the listing; given by path, it is read under its recorded name with no
+launch id.
+
+A plain ``--submit`` creates ``.shinobi/<launch-id>/`` for its job logs before
+submitting, so a submission that fails part-way may leave that directory with
+logs but no handle; ``ninja clean --launches`` only removes directories that
+hold a handle, so such a directory has to be removed by hand. Jobs that
+``sbatch`` accepted before the failure stay queued or running but are recorded in no
+handle, and the error names only the step whose ``sbatch`` call failed and
+``sbatch``'s own message, not the ids already accepted; find those with
+``squeue`` or ``sacct``, where each job is named after its step.
 
 Once a run is done, remove its handle file and Slurm job logs with
 ``ninja clean --launches --workdir <workdir>`` (or run it from ``<workdir>``;

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import multiprocessing
@@ -421,3 +422,106 @@ def test_lock_acquisition_failure_is_explicit(tmp_path, monkeypatch):
     monkeypatch.setattr(fcntl, "fcntl", fail_lock)
     with pytest.raises(SharedStorageError, match="cannot establish transaction lock"):
         store.update(lambda data: data.update(value=1))
+
+
+def _bytes(data):
+    return lambda stream: stream.write(data)
+
+
+def _no_links(_source, _destination):
+    raise OSError(errno.EPERM, "hard links unsupported")
+
+
+@pytest.mark.parametrize("durability", ["ancestry", "parent"])
+def test_publish_new_file_publishes_complete_bytes_and_never_replaces(tmp_path, durability):
+    path = tmp_path / "launch" / "handle.json"
+
+    assert storage.publish_new_file(path, _bytes(b'{"first": true}'), durability=durability) == path
+    assert path.read_bytes() == b'{"first": true}'
+
+    with pytest.raises(FileExistsError):
+        storage.publish_new_file(path, _bytes(b'{"second": true}'), durability=durability)
+    assert path.read_bytes() == b'{"first": true}'
+    # Neither attempt leaves its temporary behind.
+    assert [entry.name for entry in path.parent.iterdir()] == ["handle.json"]
+
+
+def test_parent_durability_never_opens_ancestors_it_did_not_create(tmp_path, monkeypatch):
+    """A handle's workspace may sit under a 0711 home directory, which cannot
+    be opened for an fsync; only entries this call creates are synced.
+    """
+    base = tmp_path / "work"
+    base.mkdir()
+    opened = []
+    real_open = os.open
+
+    def recording_open(path, flags, *args, **kwargs):
+        if flags & os.O_DIRECTORY:
+            opened.append(Path(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(storage.os, "open", recording_open)
+    path = base / ".shinobi" / "launch" / "handle.json"
+    storage.publish_new_file(path, _bytes(b"{}"), durability="parent")
+    # Created `.shinobi` (synced in `work`), created `launch` (synced in
+    # `.shinobi`), linked the handle (synced in `launch`); nothing above.
+    assert set(opened) == {base, base / ".shinobi", base / ".shinobi" / "launch"}
+
+
+def test_parent_durability_reports_a_failed_sync_and_still_refuses_a_retry(tmp_path, monkeypatch):
+    path = tmp_path / "launch" / "handle.json"
+    path.parent.mkdir()  # so the only sync left is the one after the link
+
+    def failed_sync(_directory):
+        raise OSError("directory fsync failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "sync_directory", failed_sync)
+        with pytest.raises(OSError, match="fsync failed"):
+            storage.publish_new_file(path, _bytes(b"{}"), durability="parent")
+    assert path.is_file()
+    with pytest.raises(FileExistsError):
+        storage.publish_new_file(path, _bytes(b"{}"), durability="parent")
+
+
+def test_publish_new_file_falls_back_to_exclusive_create_without_hard_links(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage.os, "link", _no_links)
+    path = tmp_path / "handle.json"
+
+    storage.publish_new_file(path, _bytes(b"payload"), durability="parent", exclusive_fallback=True)
+    assert path.read_bytes() == b"payload"
+
+    # The fallback is still no-replace.
+    with pytest.raises(FileExistsError):
+        storage.publish_new_file(path, _bytes(b"other"), durability="parent", exclusive_fallback=True)
+    assert path.read_bytes() == b"payload"
+    assert [entry.name for entry in tmp_path.iterdir()] == ["handle.json"]
+
+
+def test_a_failed_exclusive_fallback_leaves_no_partial_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage.os, "link", _no_links)
+    real_fsync = os.fsync
+    calls = []
+
+    def fsync_fails_on_the_final_file(fd):
+        calls.append(fd)
+        if len(calls) == 2:  # the temporary syncs; the fallback's file does not
+            raise OSError("file fsync failed")
+        real_fsync(fd)
+
+    monkeypatch.setattr(storage.os, "fsync", fsync_fails_on_the_final_file)
+    path = tmp_path / "handle.json"
+    with pytest.raises(OSError, match="file fsync failed"):
+        storage.publish_new_file(path, _bytes(b"payload"), durability="parent", exclusive_fallback=True)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_worker_records_never_fall_back_without_hard_links(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage.os, "link", _no_links)
+    path = tmp_path / "record.json"
+    with pytest.raises(PermissionError):
+        storage.publish_new_file(path, _bytes(b"{}"), durability="ancestry")
+    assert list(tmp_path.iterdir()) == []
+    with pytest.raises(ValueError, match="exclusive create"):
+        storage.publish_new_file(path, _bytes(b"{}"), durability="ancestry", exclusive_fallback=True)
+    assert list(tmp_path.iterdir()) == []

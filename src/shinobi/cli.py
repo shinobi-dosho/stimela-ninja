@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -511,13 +513,19 @@ def _run_remote(
     launcher = ["ninja", *ctx.meta.get("remote_group_flags", ()), "run"]
     handle = launch_remote(remote_spec, remote_target, run_argv, venv=venv_mode, venv_path=resolved.path, launcher=launcher)
 
-    handle_path = _handle_path(None, f"{pyfile.stem}.{attr}")
-    handle_path.parent.mkdir(parents=True, exist_ok=True)
-    handle_path.write_text(json.dumps({"engine": "ssh", **handle.__dict__}, indent=2))
-    name = handle_path.parent.name
-    click.echo(f"launched on {remote_spec.host} (detached, pid={handle.pid})")
+    from shinobi.offload.tracking import publish_handle
+
+    try:
+        handle_path = publish_handle(Path.cwd(), {"engine": "ssh", "name": f"{pyfile.stem}.{attr}", **dataclasses.asdict(handle)})
+    except OSError as exc:
+        # The run is already going; say where, whatever became of the handle.
+        raise click.ClickException(
+            f"launched on {remote_spec.host} (detached, pid={handle.pid}, log {handle.path.rstrip('/')}/{handle.log_file}), but {_handle_failure(Path.cwd(), handle.launch_id, exc)}"
+        ) from None
+    short_id = handle.launch_id[:8]
+    click.echo(f"launched on {remote_spec.host} (detached, pid={handle.pid}, id={short_id})")
     click.echo(f"  handle: {handle_path}")
-    click.echo(f"  watch:  ninja logs {name} --follow")
+    click.echo(f"  watch:  ninja logs {short_id} --follow")
     click.echo("  list:   ninja runs")
 
 
@@ -926,6 +934,15 @@ def replay(ctx: click.Context, run_manifest: str, target_override: str | None, a
         raise click.ClickException(f"'{scope.name}' exited with status {result.returncode}")
 
 
+def _submission_record_in(directory: Path) -> Path | None:
+    """The first submission record (`bundle.SUBMISSION_RECORDS`) at or below
+    `directory`, or None. Symlinked directories are not followed.
+    """
+    from shinobi.offload.bundle import SUBMISSION_RECORDS
+
+    return next((entry for entry in directory.rglob("*") if entry.name in SUBMISSION_RECORDS), None)
+
+
 @main.command("clean")
 @click.option("--runs/--no-runs", "runs", default=True, help="Remove run manifests (AppConfig.provenance.dir).")
 @click.option(
@@ -945,7 +962,7 @@ def replay(ctx: click.Context, run_manifest: str, target_override: str | None, a
     "launches",
     default=False,
     help=(
-        "Remove detached-run launch dirs (.shinobi/<recipe>/, holding handle.json "
+        "Remove detached-run launch dirs (.shinobi/<launch>/, holding handle.json "
         "and Slurm job logs). Off by default: unlike runs/cache, deleting one can "
         "destroy `ninja status`'s only local record of a still-running detached job."
     ),
@@ -974,7 +991,7 @@ def clean(ctx: click.Context, runs: bool, cache: bool, sandboxes: bool, launches
     active config (AppConfig.provenance.dir, AppConfig.cache.dir, and
     AppConfig.sandbox.dir) and are selected by default. Cache transaction
     lock inodes are retained; the other targets are removed. Launch dirs
-    (.shinobi/<recipe>/, written by `ninja compile --submit` / `ninja run
+    (.shinobi/<launch>/, written by `ninja compile --submit` / `ninja run
     --remote`) are opt-in via --launches. Use --dry-run to preview.
     """
     config = ctx.obj or AppConfig.load()
@@ -987,7 +1004,16 @@ def clean(ctx: click.Context, runs: bool, cache: bool, sandboxes: bool, launches
         targets.append(("sandboxes", Path(config.sandbox.dir)))
     if launches:
         base = Path(workdir or os.getcwd())
-        found = [p.parent for p in sorted(base.glob(".shinobi/*/handle.json"))]
+        found = []
+        for directory in (p.parent for p in sorted(base.glob(".shinobi/*/handle.json"))):
+            record = _submission_record_in(directory)
+            if record is None:
+                found.append(directory)
+            else:
+                # A submission staged under `.shinobi` itself shares its
+                # directory with the pointer handle; deleting it would destroy
+                # the frozen record of the submission, not just a handle.
+                click.echo(f"launches: skipping {directory} -- it holds a submission record ({record.relative_to(directory)}); remove it by hand if you mean to")
         if found:
             targets.extend((f"launch ({p.name})", p) for p in found)
         else:
@@ -1197,8 +1223,20 @@ def cache_evict(ctx: click.Context, target: int, dry_run: bool) -> None:
     click.echo(f"cache: freed {sum(size for _name, size in removed)} bytes across {len(removed)} snapshots")
 
 
-def _handle_path(workdir: str | None, recipe: str) -> Path:
-    return Path(workdir or os.getcwd()) / ".shinobi" / recipe / "handle.json"
+def _handle_failure(base: Path, launch_id: str, exc: OSError) -> str:
+    """Describe a failed `publish_handle` by what is on disk afterwards.
+
+    The handle is linked before its directory is synced, so a failure can
+    come after the handle became visible; saying it was not written would
+    then send the operator looking for a run that is in fact tracked. A
+    `FileExistsError` means some other file holds the path, not this one.
+    """
+    from shinobi.offload.tracking import handle_path
+
+    path = handle_path(base, launch_id)
+    if path.exists() and not isinstance(exc, FileExistsError):
+        return f"its handle {path} was written and may not be durable: {exc}"
+    return f"could not write its handle: {exc}"
 
 
 @main.command(
@@ -1217,7 +1255,12 @@ def _handle_path(workdir: str | None, recipe: str) -> Path:
 )
 @click.option("--submit", is_flag=True, help="Submit the compiled workflow and detach.")
 @click.option("--worker", is_flag=True, help="Use the experimental frozen-bundle M1 worker lifecycle (requires --submit).")
-@click.option("--submission-root", type=click.Path(path_type=Path), default=None, help="Shared directory for immutable worker submissions.")
+@click.option(
+    "--submission-root",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Shared directory for immutable worker submissions (default: <workspace>/.shinobi/submissions; not .shinobi itself).",
+)
 @click.option("--worker-python", type=click.Path(path_type=Path), default=None, help="Absolute compute-visible Python for the staged worker.")
 @click.option(
     "--dataset-storage-qualification",
@@ -1298,6 +1341,10 @@ def compile_recipe(
             raise click.ClickException("--cache/--no-cache/--cache-dir require --worker; the legacy argv compiler has no runtime cache lifecycle")
         if not worker and dataset_storage_qualification is not None:
             raise click.ClickException("--dataset-storage-qualification requires --worker")
+        if submission_root is not None and submission_root.resolve() == (Path(workdir or os.getcwd()) / ".shinobi").resolve():
+            # Submissions would land beside launch handles as `.shinobi/<id>/`,
+            # sharing the pointer handle's directory and path.
+            raise click.ClickException("--submission-root must not be the workspace's .shinobi directory itself; omit it for .shinobi/submissions or choose another directory")
         return mixed
 
     if builder is None:
@@ -1368,8 +1415,21 @@ def compile_recipe(
             if launched.finalizer_job:
                 click.echo(f"  finalize: {launched.finalizer_job}")
             return
+        from shinobi.offload.tracking import new_launch_id, publish_handle
+
+        # Minted before compiling so the job logs land in this launch's own
+        # directory beside its handle; a preview keeps the default layout.
+        base = Path(workdir or os.getcwd())
+        launch_id = new_launch_id() if submit else None
         try:
-            workflow = compile_slurm(recipe, inputs, workdir=workdir, container_runtime=runtime, execution=ctx.obj.execution if ctx.obj is not None else None)
+            workflow = compile_slurm(
+                recipe,
+                inputs,
+                workdir=workdir,
+                container_runtime=runtime,
+                execution=ctx.obj.execution if ctx.obj is not None else None,
+                log_dir=base / ".shinobi" / launch_id if launch_id else None,
+            )
         except (ShinobiError, RecipeNotOffloadableError, OffloadCompileError, RecipeGraphError) as exc:
             raise click.ClickException(str(exc)) from None
 
@@ -1384,13 +1444,25 @@ def compile_recipe(
                 click.echo(job.script)
             return
 
+        from shinobi.storage import ensure_directory
+
+        # Created and synced here, before any job can write a log into it:
+        # `publish_handle` syncs only directories it creates itself, and
+        # `submit_slurm`'s own mkdir (left as a safety net) syncs nothing.
+        try:
+            ensure_directory(workflow.log_dir)
+        except OSError as exc:
+            raise click.ClickException(f"cannot create launch directory {workflow.log_dir}: {exc}") from None
         try:
             job_ids = submit_slurm(workflow, workdir=workdir)
         except ShinobiError as exc:
             raise click.ClickException(str(exc)) from None
-        handle = _handle_path(workdir, workflow.recipe)
-        handle.parent.mkdir(parents=True, exist_ok=True)
-        handle.write_text(json.dumps({"engine": engine, "recipe": workflow.recipe, "jobs": job_ids}, indent=2))
+        record = {"engine": engine, "launch_id": launch_id, "name": workflow.recipe, "recipe": workflow.recipe, "jobs": job_ids, "workdir": str(base.resolve())}
+        try:
+            handle = publish_handle(base, record)
+        except OSError as exc:
+            # The jobs are already queued; list them, whatever became of the handle.
+            raise click.ClickException(f"submitted jobs {job_ids} (detached), but {_handle_failure(base, launch_id, exc)}") from None
         click.echo(f"submitted {len(job_ids)} jobs (detached); handle: {handle}")
         for name, job_id in job_ids.items():
             click.echo(f"  {name}: {job_id}")
@@ -1404,17 +1476,57 @@ def compile_recipe(
     inner.main(args=ctx.args, prog_name=f"{ctx.info_name} {target}", standalone_mode=False)
 
 
-@main.command("status")
-@click.argument("handle_file")
-def show_status(handle_file: str) -> None:
-    """Report a detached offloaded run's progress from its HANDLE_FILE
-    (written by `ninja compile --submit` or `ninja run --remote`), by
-    querying the engine fresh -- no persistent process.
+# C0 controls, DEL and C1 controls: everything a terminal may act on rather
+# than print, including the ESC that starts an escape sequence.
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _printable(value: object) -> str:
+    """`value` as text that is safe to put on a terminal, for strings that
+    come from a handle file. Control characters are shown as `\\xNN` rather
+    than sent, so a name cannot recolour, clear or retitle the operator's
+    terminal. Only for display; `--json` output is already escaped.
     """
+    return _CONTROL_CHARACTERS.sub(lambda match: f"\\x{ord(match.group()):02x}", str(value))
+
+
+def _resolve_run(run: str, workdir: str | None):
+    """`tracking.find` with its refusals turned into operator-facing errors."""
+    from shinobi.offload.tracking import AmbiguousLaunchError, find
+
+    try:
+        return find(run, workdir)
+    except AmbiguousLaunchError as exc:
+        listed = "\n".join(f"  {_printable(launch.display_id)}  {_printable(launch.name)}  {_printable(launch.handle_path)}" for launch in exc.candidates)
+        raise click.ClickException(f"{run!r} matches {len(exc.candidates)} launches; use a longer id or a handle path:\n{listed}") from None
+    except LookupError as exc:
+        if Path(run).exists():
+            # A path that exists but holds no usable handle, not a missing name.
+            raise click.ClickException(f"cannot read handle {run!r}: {exc}") from None
+        raise click.ClickException(f"no launch named {run!r}; `ninja runs` lists what this workspace has launched") from None
+    except (OSError, json.JSONDecodeError) as exc:
+        raise click.ClickException(f"cannot read handle {run!r}: {exc}") from None
+
+
+@main.command("status")
+@click.argument("handle_file", metavar="RUN")
+@click.option("--workdir", "workdir", default=None, help="Directory to look for launch dirs under when RUN is a name or id (default: cwd).")
+def show_status(handle_file: str, workdir: str | None) -> None:
+    """Report a detached offloaded run's progress, by querying the engine
+    fresh -- no persistent process.
+
+    RUN is the path of a handle file (written by `ninja compile --submit`
+    or `ninja run --remote`), or a name or launch id from `ninja runs`;
+    a name means its newest launch.
+    """
+    if not Path(handle_file).is_file():
+        handle_file = str(_resolve_run(handle_file, workdir).handle_path)
     try:
         data = json.loads(Path(handle_file).read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:  # unreadable, undecodable or not JSON
         raise click.ClickException(f"cannot read handle {handle_file!r}: {exc}") from None
+    if not isinstance(data, dict):
+        raise click.ClickException(f"cannot read handle {handle_file!r}: not a JSON object")
     engine = data.get("engine")
     # An unreachable host is a condition on the operator's network, not a
     # bug in ninja, and a traceback is the wrong way to say so.
@@ -1423,18 +1535,18 @@ def show_status(handle_file: str) -> None:
             from shinobi.offload.mixed import mixed_status
 
             state = mixed_status(data)
-            click.echo(state.describe())
-            click.echo(state.detail)
+            click.echo(_printable(state.describe()))
+            click.echo(_printable(state.detail))
         elif engine == "slurm":
             for name, state in status_slurm(data["jobs"]).items():
-                click.echo(f"{name}: {state}")
+                click.echo(_printable(f"{name}: {state}"))
         elif engine == "slurm-worker":
             for name, state in status_slurm(data["jobs"]).items():
-                click.echo(f"{name}: {state}")
+                click.echo(_printable(f"{name}: {state}"))
             final = Path(data["submission"]) / "finalization.json"
             click.echo(f"finalization: {'published' if final.exists() else 'pending'}")
         elif engine == "ssh":
-            click.echo(status_ssh(data))
+            click.echo(_printable(status_ssh(data)))
         else:
             raise click.ClickException(f"unknown engine in handle: {engine!r}")
     except ShinobiError as exc:
@@ -1489,11 +1601,15 @@ def show_runs(workdir: str | None, as_json: bool, no_probe: bool) -> None:
 
     Reads every `.shinobi/*/handle.json` -- the same handles
     `ninja status` takes one at a time and `ninja clean --launches`
-    removes -- and asks each engine what became of its run. Nothing is
-    cached: a listing is as current as the moment you ask for it.
+    removes -- and asks each engine what became of its run. Every relaunch
+    is its own row; ID is the launch id's first eight characters, or for a
+    mixed submission `wf:` and its workflow id's, either of which (without
+    `wf:`) `ninja status` and `ninja logs` accept. Nothing is cached: a
+    listing is as current as the moment you ask for it.
     """
     from rich.console import Console
     from rich.table import Table
+    from rich.text import Text
 
     from shinobi.offload.tracking import discover, probe_all
 
@@ -1510,6 +1626,8 @@ def show_runs(workdir: str | None, as_json: bool, no_probe: bool) -> None:
             json.dumps(
                 [
                     {
+                        "id": launch.launch_id,
+                        "workflow_id": launch.workflow_id,
                         "name": launch.name,
                         "engine": launch.engine,
                         "host": launch.host,
@@ -1528,13 +1646,17 @@ def show_runs(workdir: str | None, as_json: bool, no_probe: bool) -> None:
 
     console = Console()
     table = Table(box=None, pad_edge=False, header_style="bold")
+    table.add_column("ID")
     table.add_column("NAME", overflow="fold")
     table.add_column("HOST")
     table.add_column("STATE")
     table.add_column("ELAPSED", justify="right")
     for launch in launches:
         text, style = _state_style(launch.state)
-        table.add_row(launch.name, launch.host, f"[{style}]{text}[/{style}]", _elapsed(launch, launch.state))
+        # Text cells, never markup: every one but STATE comes from handle data.
+        table.add_row(
+            Text(_printable(launch.display_id)), Text(_printable(launch.name)), Text(_printable(launch.host)), Text(text, style=style), Text(_elapsed(launch, launch.state))
+        )
     console.print(table)
     running = sum(1 for launch in launches if launch.state and launch.state.running)
     console.print(f"\n[dim]{len(launches)} launch{'es' if len(launches) != 1 else ''}, {running} running[/dim]")
@@ -1546,8 +1668,9 @@ def show_runs(workdir: str | None, as_json: bool, no_probe: bool) -> None:
 @click.option("-n", "--lines", default=40, show_default=True, help="How many lines of existing log to show first.")
 @click.option("--workdir", "workdir", default=None, help="Directory to look for launch dirs under (default: cwd).")
 def show_logs(run: str, follow: bool, lines: int, workdir: str | None) -> None:
-    """Show an offloaded run's log. RUN is a name from `ninja runs`, or a
-    path to a handle file.
+    """Show an offloaded run's log. RUN is a name or launch id from
+    `ninja runs` (a name means its newest launch), or a path to a handle
+    file.
 
     Replaces the `ssh <host> tail -f <path>` line a `--remote` launch
     prints: same mechanism, but it knows which host and which file, it
@@ -1556,16 +1679,12 @@ def show_logs(run: str, follow: bool, lines: int, workdir: str | None) -> None:
     to again.
     """
     from rich.console import Console
+    from rich.text import Text
 
-    from shinobi.offload.tracking import find, follow as follow_log, probe
+    from shinobi.offload.tracking import follow as follow_log, probe
 
     console = Console()
-    try:
-        launch = find(run, workdir)
-    except LookupError:
-        raise click.ClickException(f"no launch named {run!r}; `ninja runs` lists what this workspace has launched") from None
-    except (OSError, json.JSONDecodeError) as exc:
-        raise click.ClickException(f"cannot read handle {run!r}: {exc}") from None
+    launch = _resolve_run(run, workdir)
 
     try:
         state = probe(launch)
@@ -1573,9 +1692,13 @@ def show_logs(run: str, follow: bool, lines: int, workdir: str | None) -> None:
         raise click.ClickException(str(exc)) from None
 
     text, style = _state_style(state)
-    console.print(f"[bold]{launch.name}[/bold] [dim]·[/dim] {launch.host}   [{style}]{text}[/{style}]   [dim]elapsed {_elapsed(launch, state)}[/dim]")
+    # Built as Text, never markup: the name, host and log path come from the
+    # handle, and a `[` in any of them would otherwise be parsed as a tag.
+    console.print(
+        Text.assemble((_printable(launch.name), "bold"), (" · ", "dim"), _printable(launch.host), "   ", (text, style), "   ", (f"elapsed {_elapsed(launch, state)}", "dim"))
+    )
     if launch.log_path:
-        console.print(f"[dim]{launch.log_path}[/dim]")
+        console.print(Text(_printable(launch.log_path), style="dim"))
     console.rule(style="dim")
 
     # Following a run that has already finished would block on a `tail -F`

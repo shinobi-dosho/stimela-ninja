@@ -31,13 +31,17 @@ from shinobi.offload.slurm import (
     submit_worker_slurm,
 )
 from shinobi.offload.tracking import (
+    AmbiguousLaunchError,
     Launch,
     RunState,
     discover,
     find,
     follow,
+    is_launch_id,
+    new_launch_id,
     probe,
     probe_all,
+    publish_handle,
 )
 from shinobi.offload.ssh import (
     RemoteHandle,
@@ -50,6 +54,7 @@ from shinobi.offload.ssh import (
 )
 
 __all__ = [
+    "AmbiguousLaunchError",
     "Launch",
     "OffloadCompileError",
     "RemoteHandle",
@@ -65,12 +70,15 @@ __all__ = [
     "find",
     "find_cab_deps",
     "follow",
+    "is_launch_id",
     "launch_remote",
+    "new_launch_id",
     "parse_remote",
     "probe",
     "probe_all",
     "prepare_worker_slurm",
     "provision_worker_venv",
+    "publish_handle",
     "status_slurm",
     "status_ssh",
     "submit_slurm",

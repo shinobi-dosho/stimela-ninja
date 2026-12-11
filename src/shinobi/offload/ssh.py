@@ -62,6 +62,7 @@ import yaml
 from shinobi.exceptions import BackendError
 from shinobi.offload import remote_venv as rv
 from shinobi.offload.remote_venv import VENV_OFF, resolve_venv_mode
+from shinobi.offload.tracking import is_launch_id, new_launch_id
 
 
 @dataclass
@@ -320,7 +321,11 @@ class RemoteHandle:
         log_file: Remote path to the combined stdout/stderr log.
         exit_file: Remote path to the file the process writes its exit
             code to on completion.
-        launched_at: Unix time the launch was issued.
+        launched_at: Unix time the launch was issued, with sub-second
+            precision so two launches in one second still order correctly.
+        launch_id: UUID of this hand-off, also embedded (first eight
+            characters) in the log and exit filenames. It identifies the
+            launch only; it is not the remote run's dispatch run id.
     """
 
     host: str
@@ -331,8 +336,13 @@ class RemoteHandle:
     # Unix time of the launch, recorded so `ninja runs` can show how long
     # a run has been going without inferring it from a filename or from
     # the handle file's mtime (both of which it still falls back to, for
-    # handles written before this field existed).
-    launched_at: int = 0
+    # handles written before this field existed). A float, not the whole
+    # seconds in the filename: `ninja logs <name>` picks the newest launch
+    # by this, and two launches in one second must not tie.
+    launched_at: float = 0.0
+    # Trailing and defaulted so an existing caller constructing one without
+    # it, positionally or by keyword, keeps working.
+    launch_id: str = ""
 
 
 @dataclass
@@ -664,6 +674,7 @@ def launch_remote(
     add_venv: bool | None = None,
     launcher: list[str] | None = None,
     env: dict[str, str] | None = None,
+    launch_id: str | None = None,
 ) -> RemoteHandle:
     """Launch `ninja run <remote_target> <argv...>` detached on
     `remote.host`, under `remote.path`. See the module docstring for the
@@ -701,9 +712,15 @@ def launch_remote(
     multi-word launcher stays one word per element.
 
     The log and exit filenames follow the launcher's first element, so a
-    caracal run leaves `caracal-run-<ts>.log` beside a `ninja run`'s
-    `ninja-run-<ts>.log` rather than overwriting it. `RemoteHandle` carries
-    both names, so `status_ssh` needs no convention of its own.
+    caracal run leaves `caracal-run-<ts>-<id8>.log` beside a `ninja run`'s
+    `ninja-run-<ts>-<id8>.log` rather than overwriting it. `RemoteHandle`
+    carries both names, so `status_ssh` needs no convention of its own.
+
+    `launch_id` is the UUID of this hand-off (`tracking.new_launch_id`);
+    one is minted when it is None, and anything but a canonical UUID is
+    refused before the host is contacted. Its first eight characters
+    follow the timestamp in the log and exit filenames, so two launches in
+    the same second never share a file. The returned handle carries it.
 
     `env` is exported into the detached shell *after* the venv activation,
     so it wins over anything the venv's own `activate` sets. A remote run
@@ -725,10 +742,15 @@ def launch_remote(
     if not launcher or not isinstance(launcher[0], str) or not launcher[0].strip():
         raise ValueError("launcher must be a non-empty argv prefix")
 
-    ts = int(time.time())
-    stem = f"{Path(launcher[0]).name}-run"
-    log_file = f"{stem}-{ts}.log"
-    exit_file = f"{stem}-{ts}.exit"
+    if launch_id is None:
+        launch_id = new_launch_id()
+    elif not is_launch_id(launch_id):
+        raise ValueError(f"launch_id must be a canonical lowercase UUID, got {launch_id!r}")
+
+    launched_at = time.time()
+    stem = f"{Path(launcher[0]).name}-run-{int(launched_at)}-{launch_id[:8]}"
+    log_file = f"{stem}.log"
+    exit_file = f"{stem}.exit"
     # Absolute, not just cd-relative: the outer `>log_path`/`>exit_path`
     # redirects are opened by the shell that runs *before* `inner`'s own
     # `cd remote.path`, so a bare filename would land wherever the SSH
@@ -756,7 +778,7 @@ def launch_remote(
     if not pid.isdigit():
         raise BackendError(f"unexpected launch output from {remote.host}: {proc.stdout!r} {proc.stderr!r}")
 
-    return RemoteHandle(host=remote.host, path=remote.path, pid=pid, log_file=log_file, exit_file=exit_file, launched_at=ts)
+    return RemoteHandle(host=remote.host, path=remote.path, pid=pid, log_file=log_file, exit_file=exit_file, launched_at=launched_at, launch_id=launch_id)
 
 
 def status_ssh(handle: dict[str, Any]) -> str:
