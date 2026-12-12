@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 
 from pydantic import Field, JsonValue, ValidationError
 
+from shinobi.backends.slurm_script import SLURM_ACTIVE_STATES, is_slurm_job_id, slurm_state_name
 from shinobi.config import AppConfig
 from shinobi.cache import recipe_output_keys
 from shinobi.graph import build_graph
@@ -1178,6 +1179,11 @@ def _mixed_scheduler_states(jobs, execution):
     states = dict.fromkeys(expected, "UNKNOWN")
     if not jobs:
         return states
+    # Records hold the plain id `sbatch --parsable` printed, for an array too:
+    # task ids (`<id>_<task>`) are only ever derived from it, above.
+    bad = {name: job_id for name, job_id in jobs.items() if not is_slurm_job_id(job_id)}
+    if bad:
+        raise ValueError(f"not Slurm job ids: {bad!r}")
     ids = ",".join(dict.fromkeys(jobs.values()))
     try:
         accounting = subprocess.run(
@@ -1206,10 +1212,23 @@ def _mixed_scheduler_states(jobs, execution):
     return states
 
 
-def mixed_status(handle):
-    from shinobi.offload.tracking import RunState, RUNNING, FINISHED, UNKNOWN, _SLURM_PENDING
+def _submission_directory(handle):
+    """A mixed handle's ``submission``, checked before it becomes a path: the
+    handle is a file on shared storage, not a trusted record.
+    """
+    submission = handle.get("submission")
+    if not isinstance(submission, str) or not Path(submission).is_absolute():
+        raise ValueError(f"handle 'submission' must be an absolute path, got {submission!r}")
+    return Path(submission)
 
-    directory = Path(handle["submission"])
+
+def mixed_status(handle):
+    from shinobi.offload.tracking import RunState, RUNNING, FINISHED, UNKNOWN
+
+    try:
+        directory = _submission_directory(handle)
+    except ValueError as exc:
+        return RunState(UNKNOWN, detail=f"malformed handle: {exc}")
     states = {}
     detail = ""
     try:
@@ -1232,7 +1251,7 @@ def mixed_status(handle):
             return RunState(UNKNOWN, detail="scheduler acceptance is uncertain; inspect " + ", ".join(str(path) for path in uncertain))
         states = _mixed_scheduler_states(handle.get("jobs", {}), execution)
         detail = ", ".join(f"{name}={state}" for name, state in states.items())
-        if any(state.split()[0] in _SLURM_PENDING for state in states.values()):
+        if any(slurm_state_name(state) in SLURM_ACTIVE_STATES for state in states.values()):
             return RunState(RUNNING, detail=detail)
         evidence = _CurrentEvidence(directory, bundle, execution)
         invocation, record = evidence.read("finalize", successful=False)
@@ -1247,28 +1266,21 @@ def mixed_status(handle):
 
 def follow_mixed(handle, *, lines=40, wait=True, stop=None):
     """Follow immutable-attempt and scheduler logs on the shared filesystem."""
-    directory = Path(handle["submission"]) / "logs"
-    offsets = {}
-    while True:
-        for path in sorted(p for p in directory.rglob("*") if p.is_file()):
-            with path.open(errors="replace") as stream:
-                if path not in offsets:
-                    content = stream.readlines()
-                    emitted = content[-lines:] if lines else []
-                else:
-                    stream.seek(offsets[path])
-                    emitted = stream.readlines()
-                offsets[path] = stream.tell()
-            for line in emitted:
-                yield f"[{path.relative_to(directory)}] {line}"
-        if not wait or stop is not None and stop.is_set():
-            return
-        if not mixed_status(handle).running:
-            return
-        if stop is not None:
-            stop.wait(0.5)
-        else:
-            time.sleep(0.5)
+    from shinobi.exceptions import BackendError
+    from shinobi.offload.tracking import follow_files
+
+    try:
+        directory = _submission_directory(handle) / "logs"
+    except ValueError as exc:
+        raise BackendError(f"malformed mixed handle: {exc}") from None
+    yield from follow_files(
+        lambda: sorted(p for p in directory.rglob("*") if p.is_file()),
+        root=directory,
+        lines=lines,
+        wait=wait,
+        stop=stop,
+        state=lambda: mixed_status(handle),
+    )
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import platform
+import stat
 import struct
 import sys
 import threading
@@ -193,6 +194,46 @@ def publish_new_file(
     else:
         sync_directory(path.parent)
     return path
+
+
+def open_regular_file(path: Path, *, follow_symlinks: bool = False) -> BinaryIO:
+    """Open ``path`` for reading only if it is a regular file, without blocking.
+
+    For files another user of the shared storage may have planted or
+    replaced. ``O_NONBLOCK`` means opening a FIFO returns instead of waiting
+    for a writer, and the type is checked on the open descriptor, so the
+    file checked is the file read. Anything but a regular file raises
+    ``ValueError``; a symlink as the last component raises ``OSError``
+    (``ELOOP``) unless ``follow_symlinks``, which is for a path the operator
+    typed. A missing file is ``FileNotFoundError``, as for ``open``.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    if not follow_symlinks:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_regular_file(path: Path, *, limit: int, follow_symlinks: bool = False) -> tuple[bytes, os.stat_result]:
+    """The contents of a regular file of at most ``limit`` bytes, and the
+    stat of the very file that was read.
+
+    Opened by :func:`open_regular_file`. A larger file raises ``ValueError``
+    before its contents are kept; the limit is enforced on the read itself,
+    so a file growing meanwhile is refused too.
+    """
+    with open_regular_file(path, follow_symlinks=follow_symlinks) as stream:
+        info = os.fstat(stream.fileno())
+        payload = stream.read(limit + 1) if info.st_size <= limit else b""
+    if info.st_size > limit or len(payload) > limit:
+        raise ValueError(f"{path} is larger than the {limit} bytes allowed")
+    return payload, info
 
 
 def _write_new(path: Path, write: Callable[[BinaryIO], object], mode: int) -> None:

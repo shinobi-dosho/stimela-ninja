@@ -33,9 +33,17 @@ published as the canonical ``finalization.json``. Once every submitted job is
 terminal, the finalizer publishes one stable declaration-order reconstruction;
 later calls return it even if Slurm accounting has purged the jobs. To recover
 after an interrupted submitter or finalizer, keep the submission directory,
-inspect its ``handle.json`` and ``jobs/*.json``, then run::
+inspect its ``handle.json`` and ``jobs/*.json``, then run finalization with the
+submission's staged worker source and interpreter, as the finalizer job does::
 
-  python -m shinobi.offload.worker finalize --submission /shared/path/to/submission
+  env PYTHONPATH=/shared/path/to/submission/worker-src /path/to/worker/python \
+      -m shinobi.offload.worker finalize --submission /shared/path/to/submission
+
+``ninja status`` prints this exact command, for the submission's own worker,
+when every job is terminal but no ``finalization.json`` has been published.
+A plain ``python -m shinobi.offload.worker`` would run whatever Shinobi is
+installed rather than the staged, digested worker source, and is refused when
+its version, Python or platform differs from the staged worker's.
 
 If jobs remain active this reports their current state without freezing it. If
 they are terminal it records the final result. A missing worker record remains

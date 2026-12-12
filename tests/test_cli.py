@@ -153,6 +153,20 @@ def test_compile_reports_dataset_access_refusal_without_a_traceback(monkeypatch,
     assert "Traceback" not in result.output
 
 
+def test_worker_submit_prints_how_to_track_the_submission(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    workflow_id = "5555eeee-0000-4000-8000-000000000000"
+    submission = tmp_path / "submissions" / workflow_id
+    monkeypatch.setattr("shinobi.cli.prepare_worker_slurm", lambda *args, **kwargs: SimpleNamespace(submission_dir=submission))
+    monkeypatch.setattr("shinobi.cli.submit_worker_slurm", lambda workflow: SimpleNamespace(jobs={"make": "101"}, finalizer_job="102"))
+    args = ["compile", f"{FIXTURES}:path_pipe", "--ms", "/scratch/obs.ms", "--workdir", str(tmp_path), "--worker", "--submit", "--submission-root", str(tmp_path / "submissions")]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert f"handle: {submission / 'handle.json'}" in result.output
+    assert f"track: ninja status wf:5555eeee --workdir {tmp_path.resolve()}" in result.output
+
+
 def test_run_stepref_target():
     result = CliRunner().invoke(main, ["run", f"{FIXTURES}:greet_step", "--text", "via step"])
     assert result.exit_code == 0, result.output

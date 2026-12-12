@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import threading
@@ -31,7 +32,6 @@ from shinobi.offload import (
     WorkerSubmissionError,
     compile_slurm,
     prepare_worker_slurm,
-    status_slurm,
     status_ssh,
     submit_slurm,
     submit_worker_slurm,
@@ -1414,6 +1414,10 @@ def compile_recipe(
                 click.echo(f"  {name}: {job_id}")
             if launched.finalizer_job:
                 click.echo(f"  finalize: {launched.finalizer_job}")
+            track = f"ninja status wf:{workflow.submission_dir.name[:8]}"
+            if workspace != Path.cwd().resolve():
+                track += f" --workdir {shlex.quote(str(workspace))}"
+            click.echo(f"track: {track}")
             return
         from shinobi.offload.tracking import new_launch_id, publish_handle
 
@@ -1477,17 +1481,18 @@ def compile_recipe(
 
 
 # C0 controls, DEL and C1 controls: everything a terminal may act on rather
-# than print, including the ESC that starts an escape sequence.
-_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# than print, including the ESC that starts an escape sequence. Surrogates,
+# which JSON can spell and no output encoding can carry, go with them.
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
 def _printable(value: object) -> str:
     """`value` as text that is safe to put on a terminal, for strings that
-    come from a handle file. Control characters are shown as `\\xNN` rather
-    than sent, so a name cannot recolour, clear or retitle the operator's
+    come from a handle file. Control characters are shown as `\\xNN` (a lone
+    surrogate as `\\uNNNN`) rather than sent, so a name cannot recolour, clear or retitle the operator's
     terminal. Only for display; `--json` output is already escaped.
     """
-    return _CONTROL_CHARACTERS.sub(lambda match: f"\\x{ord(match.group()):02x}", str(value))
+    return _CONTROL_CHARACTERS.sub(lambda match: f"\\x{ord(match.group()):02x}" if match.group() < "\u0100" else f"\\u{ord(match.group()):04x}", str(value))
 
 
 def _resolve_run(run: str, workdir: str | None):
@@ -1517,13 +1522,18 @@ def show_status(handle_file: str, workdir: str | None) -> None:
 
     RUN is the path of a handle file (written by `ninja compile --submit`
     or `ninja run --remote`), or a name or launch id from `ninja runs`;
-    a name means its newest launch.
+    a name means its newest launch. A worker submission is FINISHED only
+    once its finalization is published; until then an UNKNOWN state says
+    what is missing.
     """
+    from shinobi.offload.tracking import read_handle
+
     if not Path(handle_file).is_file():
         handle_file = str(_resolve_run(handle_file, workdir).handle_path)
     try:
-        data = json.loads(Path(handle_file).read_text())
-    except (OSError, ValueError) as exc:  # unreadable, undecodable or not JSON
+        # RUN may be a symlink the operator made to a handle; it is followed.
+        data = read_handle(Path(handle_file), follow_symlinks=True)
+    except (OSError, ValueError) as exc:  # unreadable, not a regular file, undecodable or not JSON
         raise click.ClickException(f"cannot read handle {handle_file!r}: {exc}") from None
     if not isinstance(data, dict):
         raise click.ClickException(f"cannot read handle {handle_file!r}: not a JSON object")
@@ -1538,13 +1548,21 @@ def show_status(handle_file: str, workdir: str | None) -> None:
             click.echo(_printable(state.describe()))
             click.echo(_printable(state.detail))
         elif engine == "slurm":
-            for name, state in status_slurm(data["jobs"]).items():
+            from shinobi.offload.slurm import query_job_states
+            from shinobi.offload.tracking import _handle_jobs
+
+            try:
+                jobs = _handle_jobs(data)
+            except ValueError as exc:
+                raise click.ClickException(f"cannot read handle {handle_file!r}: {_printable(exc)}") from None
+            for name, state in query_job_states(jobs).items():
                 click.echo(_printable(f"{name}: {state}"))
         elif engine == "slurm-worker":
-            for name, state in status_slurm(data["jobs"]).items():
-                click.echo(_printable(f"{name}: {state}"))
-            final = Path(data["submission"]) / "finalization.json"
-            click.echo(f"finalization: {'published' if final.exists() else 'pending'}")
+            from shinobi.offload.tracking import probe
+
+            state = probe(_resolve_run(handle_file, workdir))
+            click.echo(_printable(state.describe()))
+            click.echo(_printable(state.detail))
         elif engine == "ssh":
             click.echo(_printable(status_ssh(data)))
         else:
@@ -1603,7 +1621,7 @@ def show_runs(workdir: str | None, as_json: bool, no_probe: bool) -> None:
     `ninja status` takes one at a time and `ninja clean --launches`
     removes -- and asks each engine what became of its run. Every relaunch
     is its own row; ID is the launch id's first eight characters, or for a
-    mixed submission `wf:` and its workflow id's, either of which (without
+    mixed or worker submission `wf:` and its workflow id's, either of which (without
     `wf:`) `ninja status` and `ninja logs` accept. Nothing is cached: a
     listing is as current as the moment you ask for it.
     """
@@ -1681,7 +1699,7 @@ def show_logs(run: str, follow: bool, lines: int, workdir: str | None) -> None:
     from rich.console import Console
     from rich.text import Text
 
-    from shinobi.offload.tracking import follow as follow_log, probe
+    from shinobi.offload.tracking import FINISHED, follow as follow_log, probe
 
     console = Console()
     launch = _resolve_run(run, workdir)
@@ -1705,14 +1723,19 @@ def show_logs(run: str, follow: bool, lines: int, workdir: str | None) -> None:
     # of a file nothing will append to again. Print its tail and stop.
     waiting = follow and state.running
     if follow and not state.running:
-        console.print("[dim]run has already finished; showing the tail of its log[/dim]")
+        if state.state == FINISHED:
+            console.print("[dim]run has already finished; showing the tail of its log[/dim]")
+        else:
+            console.print("[dim]the run's state is unknown (`ninja status` says why); showing the tail of its log[/dim]")
 
     stop = threading.Event()
 
     def _watch() -> None:
-        """Poll for completion so the follower can stop on its own. `tail
+        """Poll for completion so an ssh follower can stop on its own. `tail
         -F` never will: a finished run's log just goes quiet, which is
-        indistinguishable from a slow step.
+        indistinguishable from a slow step. A mixed or worker follow reads
+        local files and checks the run itself, so a second poll here would
+        only double the scheduler queries.
         """
         while not stop.wait(5.0):
             try:
@@ -1722,7 +1745,7 @@ def show_logs(run: str, follow: bool, lines: int, workdir: str | None) -> None:
             except ShinobiError:
                 continue
 
-    watcher = threading.Thread(target=_watch, daemon=True) if waiting else None
+    watcher = threading.Thread(target=_watch, daemon=True) if waiting and launch.engine == "ssh" else None
     if watcher:
         watcher.start()
 
@@ -1743,7 +1766,10 @@ def show_logs(run: str, follow: bool, lines: int, workdir: str | None) -> None:
         stream.close()
 
     if waiting:
-        final = probe(launch)
+        try:
+            final = probe(launch)
+        except ShinobiError as exc:
+            raise click.ClickException(f"the log has ended, but the run's state could not be read: {exc}") from None
         text, style = _state_style(final)
         console.rule(style="dim")
         console.print(f"[{style}]{text}[/{style}] [dim]after {_elapsed(launch, final)}[/dim]")

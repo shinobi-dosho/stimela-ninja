@@ -682,7 +682,7 @@ def test_status_requeued_array_precedes_old_finalizer(graph, monkeypatch):
 
     monkeypatch.setattr(mixed.subprocess, "run", scheduler)
     assert mixed.mixed_status(handle.model_dump()).exit_code == 0
-    for state in ("PENDING", "RUNNING", "REQUEUED"):
+    for state in ("PENDING", "RUNNING", "REQUEUED", "STOPPED", "REQUEUE_HOLD"):
         live_state = f"814_0|{state}\n"
         assert mixed.mixed_status(handle.model_dump()).running
     live_state = ""
@@ -848,3 +848,93 @@ def test_migration_rechecks_invocations_after_publication(graph, monkeypatch):
     with pytest.raises(BundleError, match="invocation changed"):
         mixed.convert_records(directory)
     assert not (directory / "results" / str(mixed._latest(directory, "finalize").attempt_id) / "final.v7.json").exists()
+
+
+@pytest.mark.parametrize("submission", [None, 7, "", "relative/dir", "/does/not/exist"])
+def test_a_malformed_mixed_submission_is_unknown_not_a_crash(submission):
+    from shinobi.offload.mixed import mixed_status
+    from shinobi.offload.tracking import UNKNOWN
+
+    handle = {"engine": "slurm", "mixed": True, "jobs": {}}
+    if submission is not None:
+        handle["submission"] = submission
+    assert mixed_status(handle).state == UNKNOWN
+
+
+def test_follow_mixed_streams_logs_and_reads_once_more_after_the_run_ends(tmp_path, monkeypatch):
+    import shinobi.offload.mixed as mixed
+    from shinobi.offload import tracking
+
+    log = tmp_path / "logs" / "unit-0-0" / "run.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("one\n")
+    monkeypatch.setattr(tracking, "_sleep", lambda seconds: None)
+    ticks = iter(range(0, 1000, 10))
+    monkeypatch.setattr(tracking, "_clock", lambda: next(ticks))
+    probes = []
+
+    def status(handle):
+        probes.append(handle)
+        if len(probes) == 1:
+            return tracking.RunState(tracking.RUNNING)
+        with log.open("a") as stream:
+            stream.write("two\n")
+        return tracking.RunState(tracking.FINISHED, exit_code=0)
+
+    monkeypatch.setattr(mixed, "mixed_status", status)
+    lines = list(mixed.follow_mixed({"submission": str(tmp_path)}))
+    assert lines == ["[unit-0-0/run.log] one", "[unit-0-0/run.log] two"]
+
+
+def test_follow_mixed_refuses_a_malformed_submission():
+    from shinobi.exceptions import BackendError
+    from shinobi.offload.mixed import follow_mixed
+
+    with pytest.raises(BackendError, match="malformed mixed handle"):
+        list(follow_mixed({"submission": "relative"}, wait=False))
+
+
+@pytest.mark.parametrize("job_id", ["1,2", "-j", "42_0", "", None])
+def test_a_hostile_mixed_job_id_is_unknown_and_runs_no_command(tmp_path, monkeypatch, job_id):
+    """Records hold the bare id sbatch printed, so even an array task id is
+    not a legitimate stored value.
+    """
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    import shinobi.offload.mixed as mixed
+    from shinobi.offload.tracking import UNKNOWN
+
+    execution = SimpleNamespace(plan=SimpleNamespace(units=[SimpleNamespace(step_index=0)]))
+    monkeypatch.setattr(mixed, "_load", lambda directory: (None, execution))
+    record = mixed.Invocation(workflow_id=uuid4(), bundle_digest="d", name="step-0", job_id=job_id)
+    mixed.write_new(tmp_path / "jobs" / "step-0.json", record)
+
+    def no_command(*args, **kwargs):
+        raise AssertionError("no subprocess may run for a hostile job id")
+
+    monkeypatch.setattr(subprocess, "run", no_command)
+    state = mixed.mixed_status({"submission": str(tmp_path), "jobs": {}})
+    assert state.state == UNKNOWN
+    assert "not Slurm job ids" in state.detail
+
+
+def test_mixed_still_matches_the_array_tasks_of_a_plain_job_id(monkeypatch):
+    from types import SimpleNamespace
+
+    import shinobi.offload.mixed as mixed
+
+    execution = SimpleNamespace(plan=SimpleNamespace(units=[SimpleNamespace(step_index=0)] * 2))
+    asked = []
+
+    def scheduler(argv, **kwargs):
+        asked.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="123_0|COMPLETED\n123_1|RUNNING\n124|PENDING\n", stderr="")
+
+    monkeypatch.setattr(mixed.subprocess, "run", scheduler)
+    # `sbatch --parsable` on a federated cluster prints `<id>;<cluster>`; what is stored is the id.
+    from shinobi.backends.slurm_script import parse_sbatch_job_id
+
+    jobs = {"step-0": parse_sbatch_job_id("123;cluster\n"), "gather-0": parse_sbatch_job_id("124\n")}
+    assert mixed._mixed_scheduler_states(jobs, execution) == {"step-0_0": "COMPLETED", "step-0_1": "RUNNING", "gather-0": "PENDING"}
+    assert asked[0][2] == asked[1][2] == "123,124"

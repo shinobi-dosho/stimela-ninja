@@ -794,10 +794,12 @@ def status_ssh(handle: dict[str, Any]) -> str:
     """
     from shinobi.offload.tracking import probe_ssh
 
-    path, log_file = handle["path"], handle["log_file"]
     state = probe_ssh(handle)
     if state.state == "RUNNING":
         return "RUNNING"
+    if state.detail.startswith("malformed handle"):
+        return f"UNKNOWN -- {state.detail}"
+    see = f"see {handle['path']}/{handle.get('log_file')}"
     if state.state == "FINISHED":
-        return "FINISHED (success)" if state.exit_code == 0 else f"FINISHED (exit {state.exit_code}) -- see {path}/{log_file}"
-    return f"UNKNOWN -- see {path}/{log_file}"
+        return "FINISHED (success)" if state.exit_code == 0 else f"FINISHED (exit {state.exit_code}) -- {see}"
+    return f"UNKNOWN -- {see}"
