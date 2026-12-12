@@ -9,9 +9,10 @@ of what is running where is the operator's problem.
 This module is the plural version. It publishes a launch's handle
 (`publish_handle`), discovers the handles a workspace has accumulated
 (`discover`), resolves one by name or id (`find`), asks each engine what
-became of its run (`probe`), and streams a running one's remote log
-locally (`follow`). Presentation lives in the CLI; nothing here imports
-`rich` or `click`.
+became of its run (`probe`), and streams a running one's log locally
+(`follow`, over ssh for `--remote` and from the shared filesystem for
+mixed and worker submissions). Presentation lives in the CLI; nothing here
+imports `rich` or `click`.
 
 Each `ninja run --remote` and `ninja compile --submit` writes a new
 version-2 handle at `.shinobi/<launch_id>/handle.json`, published
@@ -27,9 +28,16 @@ is asked for by name.
 
 Handles written before version 2 live at `.shinobi/<name>/handle.json`
 and are read as they always were: the directory is the name and there is
-no launch id. They are never rewritten or moved. A mixed submission's
-pointer lives under its workflow id and is named after its recipe; it
-has a workflow id and no launch id, and the two are never conflated.
+no launch id. They are never rewritten or moved. A mixed or worker
+submission's pointer lives at `pointer_path(base, workflow_id)` and is
+named after its recipe; it has a workflow id and no launch id, and the
+two are never conflated.
+
+Every handle lives on storage other people may be able to write, so each
+field is validated before it reaches a path, a scheduler argv or the
+terminal, and a malformed handle becomes an `UNKNOWN` state rather than a
+crash. Probing is observational: it reads records and asks the scheduler,
+and never finalizes, releases or rewrites anything.
 
 The contract `shinobi.offload` established for status holds throughout:
 state is reconstructed *fresh* on every call, from the handle plus one
@@ -42,25 +50,25 @@ second after launch.
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import shlex
 import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
+from shinobi.backends.slurm_script import SLURM_ACTIVE_STATES, SLURM_FAILED_STATES, is_slurm_job_id, slurm_state_name
 from shinobi.exceptions import BackendError
-from shinobi.storage import publish_new_file
+from shinobi.storage import open_regular_file, publish_new_file, read_regular_file
 
-# Slurm states that mean "not finished yet". Everything else `sacct` can
-# report is terminal, and anything unrecognised is treated as terminal
-# rather than left spinning forever in a table.
-_SLURM_PENDING = {"PENDING", "RUNNING", "REQUEUED", "RESIZING", "SUSPENDED", "CONFIGURING", "COMPLETING"}
 # The timestamp `launch_remote` embeds in `ninja-run-<ts>[-<id8>].log`, for
 # handles written before `launched_at` was recorded as a field of its own.
 _LOG_TS = re.compile(r"-run-(\d+)(?:-[0-9a-f]{8})?\.log\Z")
@@ -69,6 +77,10 @@ _LOG_TS = re.compile(r"-run-(\d+)(?:-[0-9a-f]{8})?\.log\Z")
 # `launched_at` beside each engine's own fields, which are unchanged so an
 # older `ninja status <path>` still reads them.
 HANDLE_SCHEMA_VERSION = 2
+# The largest handle file that will be read. A handle holds a few strings and
+# at most one short `step: job id` entry per step, so this leaves room for tens
+# of thousands of steps while a planted huge file costs a listing nothing.
+MAX_HANDLE_BYTES = 4 * 1024**2
 # The shortest launch-id prefix `find` will resolve. Shorter prefixes would
 # match by accident far too often to be worth the typing they save.
 MIN_ID_PREFIX = 4
@@ -133,8 +145,10 @@ class Launch:
     `launch_id` is the hand-off's UUID, set only for a version-2 handle
     whose recorded `launch_id` is its directory. It is not a run id,
     attempt id, workflow id or job id. `workflow_id` is set only for a
-    mixed submission's pointer, which has no launch id. A handle written
-    before version 2 under `.shinobi/<name>/` has neither.
+    mixed or worker submission's pointer (or a submission's own
+    `handle.json`, read by path) whose directory is a canonical UUID; such
+    a handle has no launch id. A handle written before version 2 under
+    `.shinobi/<name>/` has neither.
     """
 
     name: str
@@ -155,7 +169,7 @@ class Launch:
 
     @property
     def display_id(self) -> str:
-        """`short_id`, or `wf:<first eight>` for a mixed pointer, so a
+        """`short_id`, or `wf:<first eight>` for a submission pointer, so a
         listing never shows a workflow id as though it were a launch id.
         Either prefix (without `wf:`) can be typed back to `find`.
         """
@@ -174,16 +188,19 @@ class Launch:
         host column of the first non-ssh engine to arrive, which is a wrong
         answer rather than a missing one.
         """
-        return self.handle.get("host") or f"({self.engine})"
+        return str(self.handle.get("host") or f"({self.engine})")
 
     @property
     def log_path(self) -> str | None:
         """Remote path of the combined stdout/stderr log, for engines that
-        have one. Slurm's output is per-job and lives wherever the batch
-        script put it, so there is no single file to point at.
+        have one. Slurm's output is per-job, so there is no single file to
+        point at; `follow` streams a mixed or worker submission's logs from
+        its submission directory instead.
         """
         path, log_file = self.handle.get("path"), self.handle.get("log_file")
-        return f"{path.rstrip('/')}/{log_file}" if path and log_file else None
+        if not (isinstance(path, str) and path and isinstance(log_file, str) and log_file):
+            return None
+        return f"{path.rstrip('/')}/{log_file}"
 
 
 def new_launch_id() -> str:
@@ -212,6 +229,20 @@ def handle_path(base: Path | str, launch_id: str) -> Path:
     if not is_launch_id(launch_id):
         raise ValueError(f"launch_id must be a canonical lowercase UUID, got {launch_id!r}")
     return Path(base) / ".shinobi" / launch_id / "handle.json"
+
+
+def pointer_path(base: Path | str, workflow_id: str) -> Path:
+    """Where a mixed or worker submission's pointer for `workflow_id` lives
+    under `base`: `<base>/.shinobi/<workflow_id>/handle.json`.
+
+    Deliberately separate from `handle_path`, although the layout matches:
+    a workflow id and a launch id are different identities and never share
+    an API. Raises `ValueError` for anything but a canonical lowercase
+    UUID, before a path is built from it.
+    """
+    if not is_launch_id(workflow_id):
+        raise ValueError(f"workflow_id must be a canonical lowercase UUID, got {workflow_id!r}")
+    return Path(base) / ".shinobi" / workflow_id / "handle.json"
 
 
 def publish_handle(base: Path | str, handle: Mapping[str, Any]) -> Path:
@@ -247,8 +278,21 @@ def publish_handle(base: Path | str, handle: Mapping[str, Any]) -> Path:
     return publish_new_file(path, lambda stream: stream.write(payload), durability="parent", exclusive_fallback=True, mode=0o666)
 
 
-def _is_mixed_pointer(data: dict[str, Any]) -> bool:
-    return data.get("engine") == "slurm" and bool(data.get("mixed"))
+def _is_submission_pointer(data: dict[str, Any]) -> bool:
+    """A mixed submission's handle, or a worker submission's pointer or its
+    in-submission `handle.json` -- each named by its recipe, never by a
+    launch id.
+    """
+    return (data.get("engine") == "slurm" and bool(data.get("mixed"))) or data.get("engine") == "slurm-worker"
+
+
+def _handle_name(data: dict[str, Any], directory: str) -> str:
+    """The name an operator types for a handle: a submission's recipe, or
+    the recorded `name`, falling back to the handle's directory.
+    """
+    if _is_submission_pointer(data):
+        return str(data.get("recipe") or directory)
+    return str(data.get("name") or directory)
 
 
 def _launch_from(path: Path, data: Any) -> Launch | None:
@@ -258,11 +302,15 @@ def _launch_from(path: Path, data: Any) -> Launch | None:
     its own directory; its name is the recorded `name`. A handle whose
     recorded `launch_id` disagrees with its directory was copied or moved
     and is skipped rather than resolved under an identity it does not
-    claim. A mixed submission's pointer records no launch id: it is named
-    by its `recipe` and, when its directory is a canonical UUID, carries
-    that directory as its `workflow_id` -- never as a launch id. Anything
-    else is a handle from before version 2, named by its directory exactly
-    as such handles were always read.
+    claim. A mixed or worker submission's pointer records no launch id: it
+    is named by its `recipe` and, when its directory is a canonical UUID,
+    carries that directory as its `workflow_id` -- never as a launch id. A
+    pointer that records a `workflow_id` (as a worker pointer does) is
+    skipped by the same rule unless that is its own directory. A worker
+    submission's own `handle.json` records none and is read the same way,
+    its directory being the submission's. Anything else is a handle from
+    before version 2, named by its directory exactly as such handles were
+    always read.
     """
     if not isinstance(data, dict):
         return None
@@ -273,8 +321,11 @@ def _launch_from(path: Path, data: Any) -> Launch | None:
         if recorded != directory or not is_launch_id(recorded):
             return None
         name, launch_id = str(data.get("name") or directory), recorded
-    elif _is_mixed_pointer(data):
-        name = str(data.get("recipe") or directory)
+    elif _is_submission_pointer(data):
+        recorded_workflow = data.get("workflow_id")
+        if recorded_workflow is not None and (recorded_workflow != directory or not is_launch_id(recorded_workflow)):
+            return None
+        name = _handle_name(data, directory)
         workflow_id = directory if is_launch_id(directory) else None
     else:
         name = directory
@@ -289,17 +340,33 @@ def _launch_from(path: Path, data: Any) -> Launch | None:
     )
 
 
+def read_handle(path: Path, *, follow_symlinks: bool = False) -> Any:
+    """Parse the handle file at `path` as JSON, whatever it turns out to hold.
+
+    Only a regular file of at most `MAX_HANDLE_BYTES` is read, so a FIFO or
+    an enormous file cannot hang or exhaust a listing. `follow_symlinks` is
+    for a path the operator typed. Raises `OSError` if it cannot be opened
+    and `ValueError` if it is not such a file, not UTF-8 or not JSON.
+    """
+    payload, _info = read_regular_file(path, limit=MAX_HANDLE_BYTES, follow_symlinks=follow_symlinks)
+    try:
+        return json.loads(payload.decode())
+    except RecursionError:
+        raise ValueError(f"{path} is nested too deeply to be a handle") from None
+
+
 def discover(base: Path | str | None = None) -> list[Launch]:
     """Every launch handle under `base`, oldest first.
 
     Handles live at `.shinobi/<launch_id>/handle.json` -- the layout
     `ninja run --remote` and `ninja compile --submit` write and
     `ninja clean --launches` removes -- beside older handles at
-    `.shinobi/<name>/handle.json` and mixed submissions' pointers at
-    `.shinobi/<workflow_id>/handle.json` (see `_launch_from`). Each launch
-    has a name an operator can type; a version-2 handle also has a launch
-    id that tells relaunches of one name apart, and a mixed pointer a
-    workflow id.
+    `.shinobi/<name>/handle.json` and mixed and worker submissions'
+    pointers at `.shinobi/<workflow_id>/handle.json` (see `_launch_from`
+    and `pointer_path`). Each launch has a name an operator can type; a
+    version-2 handle also has a launch id that tells relaunches of one name
+    apart, and a submission pointer a workflow id. A handle whose recorded
+    `launch_id` or `workflow_id` is not its own directory is skipped.
 
     Ordered by launch time, so the newest launch of a name is the last one
     listed. Equal launch times are broken by publication order (the handle
@@ -308,14 +375,16 @@ def discover(base: Path | str | None = None) -> list[Launch]:
 
     A handle that will not parse is skipped rather than fatal: one
     truncated file (a launch interrupted mid-write) must not take down the
-    listing of every other run.
+    listing of every other run. So is one that is not a regular file or is
+    a symlink: `ninja` only ever publishes regular files there, and nobody
+    chose this path by hand.
     """
     root = Path(base) if base is not None else Path.cwd()
     launches: list[Launch] = []
     for path in sorted(root.glob(".shinobi/*/handle.json")):
         try:
-            data = json.loads(path.read_text())
-        except (OSError, ValueError):  # unreadable, undecodable or not JSON
+            data = read_handle(path)
+        except (OSError, ValueError):  # unreadable, not a regular file, undecodable or not JSON
             continue
         launch = _launch_from(path, data)
         if launch is not None:
@@ -332,19 +401,35 @@ def _launch_order(launch: Launch) -> tuple[float, int, str]:
     return (launch.launched_at or 0.0, published, launch.launch_id or launch.workflow_id or launch.name)
 
 
+def _timestamp(value: object) -> float | None:
+    """`value` as a Unix time, or None unless it is a finite, non-negative
+    number. JSON can spell an infinity or an integer no float holds, and
+    neither may reach the arithmetic behind a listing.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        stamp = float(value)
+    except OverflowError:
+        return None
+    return stamp if math.isfinite(stamp) and stamp >= 0 else None
+
+
 def _launched_at(handle: dict[str, Any], path: Path) -> float | None:
     """When the run was launched, best-effort, in three descending orders
     of directness: the field `launch_remote` records, the timestamp it
     embeds in the log filename (for handles written before that field
     existed), and failing both the handle file's own mtime -- which is
-    written once, at launch, and never touched again.
+    written once, at launch, and never touched again. A recorded time that
+    is not a usable number is passed over like a missing one.
     """
-    stamp = handle.get("launched_at")
-    if isinstance(stamp, (int, float)):
-        return float(stamp)
+    stamp = _timestamp(handle.get("launched_at"))
+    if stamp is not None:
+        return stamp
     match = _LOG_TS.search(str(handle.get("log_file", "")))
-    if match:
-        return float(match.group(1))
+    stamp = _timestamp(float(match.group(1))) if match else None
+    if stamp is not None:
+        return stamp
     try:
         return path.stat().st_mtime
     except OSError:
@@ -394,13 +479,14 @@ def find(name_or_path: str, base: Path | str | None = None, *, unique: bool = Fa
     `ninja status` and `ninja logs` accept each other's output.
 
     In order, the reference is: the path of an existing handle file or of
-    a launch directory holding one; an exact launch id; an exact mixed
-    workflow id; an exact name, of which the newest launch wins (see
+    a launch directory holding one (including a worker submission
+    directory, whose own `handle.json` is read); an exact launch id; an
+    exact submission workflow id; an exact name, of which the newest launch wins (see
     `discover` for the order); and a prefix of at least `MIN_ID_PREFIX`
     characters matching exactly one launch id or workflow id. An exact
     name therefore wins over an id prefix that happens to spell it.
 
-    `wf:<id>` -- the form `ninja runs` shows for a mixed submission -- is
+    `wf:<id>` -- the form `ninja runs` shows for a submission pointer -- is
     matched against workflow ids only, exactly or by a prefix of at least
     `MIN_ID_PREFIX` characters.
 
@@ -415,7 +501,8 @@ def find(name_or_path: str, base: Path | str | None = None, *, unique: bool = Fa
         candidate = candidate / "handle.json"
     if candidate.is_file():
         try:
-            data = json.loads(candidate.read_text())
+            # The operator typed this path, so a symlink to a handle is followed.
+            data = read_handle(candidate, follow_symlinks=True)
         except ValueError as exc:  # not text, or not JSON (e.g. truncated)
             raise LookupError(f"{candidate} is not a readable launch handle: {exc}") from None
         if not isinstance(data, dict):
@@ -423,9 +510,9 @@ def find(name_or_path: str, base: Path | str | None = None, *, unique: bool = Fa
         # A handle named by path is read as it stands, as handle paths always
         # were, even one `discover` skips because its recorded id disagrees
         # with its directory: the operator chose this file, not an identity.
-        # It keeps its recorded name but claims no launch id.
+        # It keeps its recorded name but claims no launch or workflow id.
         return _launch_from(candidate, data) or Launch(
-            name=str(data.get("name") or candidate.parent.name),
+            name=_handle_name(data, candidate.parent.name),
             handle_path=candidate,
             engine=str(data.get("engine", UNKNOWN)),
             handle=data,
@@ -464,6 +551,10 @@ def probe(launch: Launch) -> RunState:
         return probe_ssh(launch.handle)
     if launch.engine == "slurm":
         return probe_slurm(launch.handle)
+    if launch.engine == "slurm-worker":
+        from shinobi.offload.worker import worker_status
+
+        return worker_status(launch.handle, workflow_id=launch.workflow_id)
     return RunState(UNKNOWN, detail=f"unknown engine {launch.engine!r}")
 
 
@@ -474,7 +565,8 @@ def probe_all(launches: list[Launch], *, max_workers: int = 8) -> list[Launch]:
     entirely latency: a serial sweep of a dozen launches against a
     cluster on the other side of an ocean takes long enough that the
     listing feels broken. A probe that raises becomes an `UNKNOWN` row
-    carrying the reason -- one unreachable host must not empty the table.
+    carrying the reason -- one unreachable host, or one handle whose
+    fields are not what its engine expects, must not empty the table.
     """
     if not launches:
         return launches
@@ -484,6 +576,9 @@ def probe_all(launches: list[Launch], *, max_workers: int = 8) -> list[Launch]:
             launch.state = probe(launch)
         except (BackendError, OSError) as exc:
             launch.state = RunState(UNKNOWN, detail=str(exc))
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            # A malformed handle: a missing or mistyped field.
+            launch.state = RunState(UNKNOWN, detail=f"malformed handle: {type(exc).__name__}: {exc}")
 
     with ThreadPoolExecutor(max_workers=min(max_workers, len(launches))) as pool:
         list(pool.map(_one, launches))
@@ -493,10 +588,15 @@ def probe_all(launches: list[Launch], *, max_workers: int = 8) -> list[Launch]:
 def probe_ssh(handle: dict[str, Any]) -> RunState:
     """Structured form of `offload.ssh.status_ssh`: same single round trip
     and the same shell test, returning the state rather than a sentence
-    about it, so a table can align on it and a follower can wait for it.
+    about it, so a table can align on it and a follower can wait for it. A
+    handle with a missing or mistyped field is `UNKNOWN` without any ssh.
     """
     from shinobi.offload.ssh import _ssh
 
+    for key in ("host", "path", "pid", "exit_file"):
+        value = handle.get(key)
+        if not isinstance(value, str) or not value:
+            return RunState(UNKNOWN, detail=f"malformed handle: {key!r} must be a non-empty string, got {value!r}")
     host, path, pid = handle["host"], handle["path"], handle["pid"]
     exit_path = f"{path.rstrip('/')}/{handle['exit_file']}"
     quoted = shlex.quote(exit_path)
@@ -515,41 +615,201 @@ def probe_ssh(handle: dict[str, Any]) -> RunState:
         return RunState(RUNNING)
     if result.isdigit():
         stamp = fields[1] if len(fields) > 1 and fields[1].isdigit() else None
-        return RunState(FINISHED, exit_code=int(result), finished_at=float(stamp) if stamp else None)
+        return RunState(FINISHED, exit_code=int(result), finished_at=_timestamp(float(stamp)) if stamp else None)
     # No exit file and no live process. The usual cause is a run killed
     # outright -- OOM, node reboot, `scancel` -- which writes no exit code
     # because the shell that would have written it died too.
     return RunState(UNKNOWN, detail="no exit file and no live process")
 
 
+def _handle_jobs(handle: Mapping[str, Any]) -> dict[str, str]:
+    """A plain Slurm handle's `jobs`, checked: a non-empty object mapping
+    step names to plain numeric job ids.
+
+    Raises `ValueError` otherwise, before any id can reach a scheduler
+    argv: a handle is a file on shared storage, not a trusted record.
+    """
+    jobs = handle.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        raise ValueError(f"'jobs' must be a non-empty object of step name to Slurm job id, got {jobs!r}")
+    for name, job_id in jobs.items():
+        if not isinstance(name, str) or not is_slurm_job_id(job_id):
+            raise ValueError(f"'jobs' entry {name!r}: {job_id!r} is not a Slurm job id")
+    return dict(jobs)
+
+
+# Per-job verdicts, in aggregate precedence: one running job keeps the
+# whole workflow running, an unaccounted one makes it unknown, and only
+# then does a failure decide it.
+_JOB_RUNNING, _JOB_UNKNOWN, _JOB_FAILED, _JOB_COMPLETED = range(4)
+
+
+def _job_verdict(state: str) -> int:
+    name = slurm_state_name(state)
+    if name in SLURM_ACTIVE_STATES:
+        return _JOB_RUNNING
+    if name == "COMPLETED":
+        return _JOB_COMPLETED
+    if name.startswith("CANCELLED") or name in SLURM_FAILED_STATES:
+        return _JOB_FAILED
+    # Not yet in accounting, or a state this vocabulary does not know:
+    # never a finished run.
+    return _JOB_UNKNOWN
+
+
 def probe_slurm(handle: dict[str, Any]) -> RunState:
     """Aggregate a compiled DAG's per-job Slurm states into one row.
 
-    A submitted recipe is many jobs; a listing has one line. Pending or
-    running anywhere means the workflow is still going, any failure means
-    it failed (an `afterok` chain will not proceed past one anyway), and
-    only all-terminal-and-clean is success.
+    A submitted recipe is many jobs; a listing has one line. Precedence is
+    RUNNING, then UNKNOWN, then FINISHED (failure), then FINISHED
+    (success): pending or running anywhere means the workflow is still
+    going; a job neither `sacct` nor `squeue` can account for means nobody
+    can say; any failure means it failed (an `afterok` chain will not
+    proceed past one anyway); and only all-`COMPLETED` is success. A
+    handle whose `jobs` are malformed is `UNKNOWN` without asking the
+    scheduler anything.
     """
-    from shinobi.offload.slurm import status_slurm
-
     if handle.get("mixed"):
         from shinobi.offload.mixed import mixed_status
 
         return mixed_status(handle)
-    jobs = handle.get("jobs") or {}
-    if not jobs:
-        return RunState(UNKNOWN, detail="handle lists no jobs")
-    states = status_slurm(jobs)
+    try:
+        jobs = _handle_jobs(handle)
+    except ValueError as exc:
+        return RunState(UNKNOWN, detail=f"malformed handle: {exc}")
+    from shinobi.offload.slurm import query_job_states
+
+    states = query_job_states(jobs)
     detail = ", ".join(f"{name}={state}" for name, state in states.items())
-    if any(state.split()[0] in _SLURM_PENDING for state in states.values()):
+    verdict = min(_job_verdict(state) for state in states.values())
+    if verdict == _JOB_RUNNING:
         return RunState(RUNNING, detail=detail)
-    if any(state.split()[0] != "COMPLETED" for state in states.values()):
-        return RunState(FINISHED, exit_code=1, detail=detail)
-    return RunState(FINISHED, exit_code=0, detail=detail)
+    if verdict == _JOB_UNKNOWN:
+        return RunState(UNKNOWN, detail=detail)
+    return RunState(FINISHED, exit_code=1 if verdict == _JOB_FAILED else 0, detail=detail)
+
+
+# How many rechecks in a row may say `UNKNOWN` before a follow believes it.
+# One is not evidence that a run ended: accounting lags, a queue query times
+# out, a record is not visible over NFS yet. At the default interval this is
+# half a minute.
+_UNKNOWN_RECHECKS = 7
+
+# Indirection for tests, which drive the recheck throttle with a fake clock.
+_clock = time.monotonic
+_sleep = time.sleep
+
+
+def _read_regular(path: Path, offset: int | None, lines: int) -> tuple[list[str], int | None]:
+    """New lines of `path` since byte `offset` (the last `lines` of it when
+    `offset` is None) and the offset to resume from.
+
+    Only an existing regular file is read (`open_regular_file`): one not
+    there yet returns no lines and None, and a symlink, FIFO or device is
+    skipped, so a planted log path cannot redirect the follower or block it
+    on a pipe.
+    """
+    try:
+        stream = open_regular_file(path)
+    except (OSError, ValueError):
+        return [], offset
+    with stream:
+        if offset is not None and os.fstat(stream.fileno()).st_size < offset:
+            offset = 0  # truncated or replaced: start again
+        if offset is None:
+            # Bounded: a multi-gigabyte log is scanned, never held.
+            emitted = list(deque(stream, maxlen=max(lines, 0)))
+        else:
+            stream.seek(offset)
+            emitted = stream.readlines()
+        offset = stream.tell()
+    return [line.decode(errors="replace").rstrip("\n") for line in emitted], offset
+
+
+def follow_files(
+    paths: Callable[[], Iterable[Path]],
+    *,
+    root: Path,
+    lines: int = 40,
+    wait: bool = True,
+    stop: threading.Event | None = None,
+    state: Callable[[], RunState] | None = None,
+    poll: float = 0.5,
+    recheck: float = 5.0,
+) -> Iterator[str]:
+    """Yield the lines of a set of local (shared-filesystem) log files as
+    they are written, each prefixed `[<path relative to root>] `.
+
+    `paths` is called on every pass, so files that appear later -- the
+    log of a job that has only just started -- are picked up; one not
+    there yet is skipped until it is. A file there at the start begins
+    `lines` back from its end; one that appears later is read from its
+    beginning, since all of it was written during the follow.
+
+    `wait=False` reads once and returns. Otherwise the follow ends when
+    `stop` is set or when `state()` says the run has ended, whichever comes
+    first, and after one more read either way, so lines written just before
+    the end are not lost. `state` is consulted at most once per `recheck`
+    seconds, since it may be a scheduler round trip. `FINISHED` ends the
+    follow at once; `UNKNOWN` only when `_UNKNOWN_RECHECKS` checks in a row
+    say so, since a brief outage looks the same. If `state` raises
+    `BackendError` the engine could not be asked, which is not evidence
+    either way: the follow goes on and asks again later.
+    """
+    offsets: dict[Path, int | None] = {}
+    start: int | None = None  # the tail, on the first pass only
+
+    def read() -> Iterator[str]:
+        for path in paths():
+            offset = offsets.get(path)
+            emitted, offsets[path] = _read_regular(path, start if offset is None else offset, lines)
+            if not emitted:
+                continue
+            try:
+                label = str(path.relative_to(root))
+            except ValueError:
+                label = str(path)
+            if not label.isprintable():  # a file name is not ours to trust on a terminal
+                label = ascii(label)[1:-1]
+            for line in emitted:
+                yield f"[{label}] {line}"
+
+    checked: float | None = None
+    unknowns = 0
+    while True:
+        # Sampled before the read, so a `stop` set at any point is always
+        # followed by one complete read before the follow ends.
+        stopped = stop is not None and stop.is_set()
+        yield from read()
+        start = 0
+        if not wait or stopped:
+            return
+        if state is not None:
+            now = _clock()
+            if checked is None or now - checked >= recheck:
+                checked = now
+                try:
+                    observed = state()
+                except BackendError:
+                    pass
+                else:
+                    unknowns = unknowns + 1 if observed.state == UNKNOWN else 0
+                    if observed.state == FINISHED or unknowns >= _UNKNOWN_RECHECKS:
+                        yield from read()
+                        return
+        if stop is not None:
+            stop.wait(poll)
+        else:
+            _sleep(poll)
 
 
 def follow(launch: Launch, *, lines: int = 40, wait: bool = True, stop: threading.Event | None = None) -> Iterator[str]:
     """Yield the remote log of `launch`, line by line, as it is written.
+
+    A mixed or worker submission's logs live on the shared filesystem
+    under its submission directory and are read from there instead
+    (`follow_files`), each line prefixed with the file it came from. A
+    plain Slurm launch has no log to follow.
 
     Starts `lines` back from the end so a follower joining a run in
     progress sees context rather than an empty screen until the tool next
@@ -573,10 +833,17 @@ def follow(launch: Launch, *, lines: int = 40, wait: bool = True, stop: threadin
 
         yield from follow_mixed(launch.handle, lines=lines, wait=wait, stop=stop)
         return
+    if launch.engine == "slurm-worker":
+        from shinobi.offload.worker import follow_worker
+
+        yield from follow_worker(launch.handle, workflow_id=launch.workflow_id, lines=lines, wait=wait, stop=stop)
+        return
     log_path = launch.log_path
     if log_path is None:
         raise BackendError(f"{launch.name}: this launch has no single log file to follow (engine {launch.engine!r})")
-    host = launch.handle["host"]
+    host = launch.handle.get("host")
+    if not isinstance(host, str) or not host:
+        raise BackendError(f"{launch.name}: malformed handle: 'host' must be a non-empty string, got {host!r}")
     remote_cmd = f"tail -n {int(lines)} {'-F ' if wait else ''}{shlex.quote(log_path)}"
     # `--` and the single pre-joined trailing argument for the same reasons
     # `offload.ssh._ssh` uses them: ssh concatenates every trailing element

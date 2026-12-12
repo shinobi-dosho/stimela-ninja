@@ -20,6 +20,64 @@ from pathlib import Path
 from shinobi.resources import Resources
 
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+_JOB_ID = re.compile(r"\A[0-9]+\Z")
+
+# One vocabulary for Slurm job states, shared by run tracking, worker
+# finalization and ownership reconciliation so they cannot disagree about
+# whether a job is still going. Active states are the ones `squeue` can
+# report for a job that has not ended; a job in any of them may still run
+# (or run again) and must never be read as finished.
+SLURM_ACTIVE_STATES = frozenset(
+    {
+        "PENDING",
+        "RUNNING",
+        "CONFIGURING",
+        "COMPLETING",
+        "REQUEUED",
+        "RESIZING",
+        "SUSPENDED",
+        "STOPPED",
+        "REQUEUE_HOLD",
+        "REQUEUE_FED",
+        "RESV_DEL_HOLD",
+        "SIGNALING",
+        "STAGE_OUT",
+    }
+)
+# Terminal states that are failures. `CANCELLED` is matched by prefix
+# (`slurm_state_name` already drops `by <uid>`), and `COMPLETED` is the one
+# terminal success; anything else is unrecognised, which no caller may treat
+# as finished.
+SLURM_FAILED_STATES = frozenset(
+    {
+        "FAILED",
+        "TIMEOUT",
+        "NODE_FAIL",
+        "OUT_OF_MEMORY",
+        "PREEMPTED",
+        "BOOT_FAIL",
+        "DEADLINE",
+        "REVOKED",
+        "SPECIAL_EXIT",
+    }
+)
+
+
+def slurm_state_name(text: str) -> str:
+    """The bare state name in Slurm's state text: upper-cased, its first
+    word only (`CANCELLED by 1000` is `CANCELLED`) and without a `+` suffix
+    (`sacct` reports a requeued job as `REQUEUED+`). Empty text is `UNKNOWN`.
+    """
+    return (str(text).strip().upper().split() or ["UNKNOWN"])[0].split("+")[0] or "UNKNOWN"
+
+
+def is_slurm_job_id(value: object) -> bool:
+    """Whether `value` is spelled as a plain Slurm job id: a string of ASCII
+    digits and nothing else. Checked before an id read from a handle or
+    record reaches a `sacct`/`squeue` argv, so a recorded value can never
+    become an option, a list or an array expression.
+    """
+    return isinstance(value, str) and _JOB_ID.match(value) is not None
 
 
 def sbatch_resource_opts(resources: Resources | None) -> dict[str, str]:

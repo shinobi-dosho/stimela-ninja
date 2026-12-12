@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import platform
 import subprocess
@@ -1840,3 +1841,652 @@ def test_worker_unknown_inventory_retains_successful_attempt_and_cache_oracle(tm
         assert entry["run_id"] == str(plan.attempts[0].attempt_id)
         assert entry["products"] is None
         assert (tmp_path / "first.txt").read_text() == "frozen"
+
+
+# --- worker pointer and observational status -----------------------------
+
+
+def _pointer(tmp_path: Path, plan) -> Path:
+    from shinobi.offload.tracking import pointer_path
+
+    return pointer_path(tmp_path, str(plan.workflow_id))
+
+
+def _sbatch(ids):
+    calls = []
+    ids = iter(ids)
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=next(ids), stderr="")
+
+    return calls, run
+
+
+def test_worker_pointer_is_published_before_the_first_sbatch(tmp_path, monkeypatch):
+    from shinobi.offload.tracking import discover
+    from shinobi.offload.worker import WorkerPointer
+
+    workflow, _bundle, plan = _prepared(tmp_path)
+    pointer = _pointer(tmp_path, plan)
+    seen = []
+    calls, run = _sbatch(("101\n", "102\n", "199\n"))
+
+    def first_sees_pointer(argv, **kwargs):
+        if not calls:
+            record = WorkerPointer.model_validate_json(pointer.read_text())
+            seen.append(record)
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", first_sees_pointer)
+    submit_worker_slurm(workflow)
+    (record,) = seen
+    assert record.workflow_id == plan.workflow_id
+    assert record.recipe == "worker-pipe"
+    assert record.submission == str(workflow.submission_dir)
+    assert record.jobs == {}
+    (launch,) = discover(tmp_path)
+    assert launch.handle_path == pointer
+    assert launch.name == "worker-pipe"
+    assert launch.workflow_id == str(plan.workflow_id)
+    assert launch.launch_id is None
+
+
+def test_competing_ownership_failure_withdraws_the_claim_and_the_pointer(tmp_path, monkeypatch):
+    workflow, _bundle, plan = _prepared(tmp_path)
+    competing, _bundle, competing_plan = _prepared(tmp_path)
+    _calls, run = _sbatch(("101\n", "102\n", "199\n"))
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", run)
+    submit_worker_slurm(workflow)
+    with pytest.raises(WorkspaceOwnershipError):
+        submit_worker_slurm(competing)
+    assert not (competing.submission_dir / "submission-claim.json").exists()
+    assert not _pointer(tmp_path, competing_plan).exists()
+    assert not _pointer(tmp_path, competing_plan).parent.exists()
+    assert _pointer(tmp_path, plan).is_file()
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_pointer_publication_failure_submits_nothing(tmp_path, monkeypatch, foreign):
+    import shinobi.storage as storage
+
+    workflow, _bundle, plan = _prepared(tmp_path)
+    pointer = _pointer(tmp_path, plan)
+    if foreign:
+        pointer.parent.mkdir(parents=True)
+        pointer.write_text("someone else's")
+    else:
+        real = storage.publish_new_file
+
+        def failing(path, write, **kwargs):
+            assert Path(path) == pointer
+            real(path, write, **kwargs)  # visible, then the sync "fails"
+            raise OSError("sync failed")
+
+        monkeypatch.setattr(storage, "publish_new_file", failing)
+
+    def no_sbatch(*args, **kwargs):
+        raise AssertionError("nothing may be submitted without a pointer")
+
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", no_sbatch)
+    with pytest.raises(OffloadCompileError, match="nothing was submitted"):
+        submit_worker_slurm(workflow)
+    assert not (workflow.submission_dir / "submission-claim.json").exists()
+    assert inspect_workspace(Path(plan.ownership_workspace)) is None
+    if foreign:
+        assert pointer.read_text() == "someone else's"
+    else:
+        assert not pointer.exists()
+
+
+def test_a_submission_root_at_the_workspaces_shinobi_directory_is_refused(tmp_path, monkeypatch):
+    bundle = freeze_recipe(_recipe(), {}, config=AppConfig(), workspace=tmp_path)
+    workflow = prepare_worker_slurm(bundle, submission_root=tmp_path / ".shinobi", worker_python=Path(sys.executable))
+
+    def no_sbatch(*args, **kwargs):
+        raise AssertionError("nothing may be submitted")
+
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", no_sbatch)
+    with pytest.raises(OffloadCompileError, match="pointer directory"):
+        submit_worker_slurm(workflow)
+    assert not (workflow.submission_dir / "submission-claim.json").exists()
+    assert not (workflow.submission_dir / "handle.json").exists()
+
+
+def _tree(*roots: Path) -> dict[str, tuple[int, int]]:
+    return {str(path): (path.stat().st_mtime_ns, path.stat().st_size) for root in roots if root.exists() for path in sorted(root.rglob("*"))}
+
+
+def _status_case(tmp_path, monkeypatch, *, steps=None, finalizer=True):
+    """A prepared worker submission with ownership held and accepted-job
+    records for `steps` (default: all), plus its pointer-shaped handle. The
+    writers status must never reach are replaced by ones that fail.
+    """
+    from tests._worker import acquire_worker_ownership
+
+    workflow, bundle, plan = _prepared(tmp_path)
+    directory = workflow.submission_dir
+    acquire_worker_ownership(directory, plan)
+    (directory / "jobs").mkdir(exist_ok=True)
+    for index, attempt in enumerate(plan.attempts):
+        if steps is None or attempt.step_path in steps:
+            write_new(
+                directory / "jobs" / f"{index:04d}.json",
+                SubmittedJob(workflow_id=plan.workflow_id, bundle_digest=bundle.digest, step_path=attempt.step_path, attempt_id=attempt.attempt_id, job_id=str(100 + index)),
+            )
+    if finalizer:
+        write_new(directory / "finalizer-job.json", SubmittedFinalizer(workflow_id=plan.workflow_id, bundle_digest=bundle.digest, job_id="199"))
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("status must never finalize or release ownership")
+
+    monkeypatch.setattr("shinobi.offload.worker.finalize_submission", forbidden)
+    monkeypatch.setattr("shinobi.ownership.release_workspace", forbidden)
+    handle = {"schema_version": 1, "engine": "slurm-worker", "workflow_id": str(plan.workflow_id), "recipe": "worker-pipe", "submission": str(directory), "jobs": {}}
+    return workflow, bundle, plan, handle
+
+
+def _scheduler(monkeypatch, states=None):
+    """Patch the status query: `states` maps step names (and "finalizer")
+    to Slurm text; None means the scheduler must not be asked at all.
+    """
+    asked = []
+
+    def query(jobs):
+        if states is None:
+            raise AssertionError("the scheduler must not be queried")
+        asked.append(dict(jobs))
+        return {key: states[key.removeprefix("step ")] for key in jobs}
+
+    monkeypatch.setattr("shinobi.offload.slurm.query_job_states", query)
+    return asked
+
+
+def _observe(tmp_path, plan, handle, **kwargs):
+    """`worker_status`, asserting it changed nothing on disk and left the
+    workflow's ownership in place.
+    """
+    from shinobi.offload.worker import worker_status
+
+    roots = (tmp_path, Path(plan.ownership_registry).parent)
+    before = _tree(*roots)
+    state = worker_status(handle, **kwargs)
+    assert _tree(*roots) == before
+    owner = inspect_workspace(Path(plan.ownership_workspace))
+    assert owner is not None and owner.workflow_id == str(plan.workflow_id)
+    return state
+
+
+@pytest.mark.parametrize(
+    "states",
+    [
+        {"write": "PENDING", "copy": "PENDING", "finalizer": "PENDING"},
+        {"write": "RUNNING", "copy": "PENDING", "finalizer": "PENDING"},
+        {"write": "COMPLETED", "copy": "COMPLETED", "finalizer": "PENDING"},
+        {"write": "COMPLETED", "copy": "REQUEUE_HOLD", "finalizer": "PENDING"},
+    ],
+)
+def test_worker_status_is_running_while_any_job_or_the_finalizer_is_active(tmp_path, monkeypatch, states):
+    from shinobi.offload.tracking import RUNNING
+
+    _workflow, _bundle, plan, handle = _status_case(tmp_path, monkeypatch)
+    asked = _scheduler(monkeypatch, states)
+    state = _observe(tmp_path, plan, handle, workflow_id=str(plan.workflow_id))
+    assert state.state == RUNNING
+    assert asked == [{"step write": "100", "step copy": "101", "finalizer": "199"}]
+    assert "finalize=" in state.detail
+
+
+def _finalization(bundle, plan, *, complete=True, **override):
+    from shinobi.offload.worker import Finalization, FinalizedStep
+
+    steps = tuple(FinalizedStep(step_path=attempt.step_path, attempt_id=attempt.attempt_id, state="succeeded" if complete else "failed") for attempt in plan.attempts)
+    return Finalization(**{"workflow_id": plan.workflow_id, "bundle_digest": bundle.digest, "complete": complete, "steps": steps, **override})
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_worker_status_is_finished_only_from_a_published_finalization(tmp_path, monkeypatch, complete):
+    from shinobi.offload.tracking import FINISHED
+
+    workflow, bundle, plan, handle = _status_case(tmp_path, monkeypatch)
+    path = write_new(workflow.submission_dir / "finalization.json", _finalization(bundle, plan, complete=complete))
+    _scheduler(monkeypatch, None)
+    state = _observe(tmp_path, plan, handle)
+    assert state.state == FINISHED
+    assert state.exit_code == (0 if complete else 1)
+    assert state.finished_at == path.stat().st_mtime
+    assert state.detail == ("write=succeeded, copy=succeeded" if complete else "write=failed, copy=failed")
+
+
+def test_unfinalized_terminal_workflow_is_unknown_with_the_exact_finalize_command(tmp_path, monkeypatch):
+    import shlex
+
+    from shinobi.offload.tracking import UNKNOWN
+    from shinobi.offload.worker import finalizer_argv
+
+    workflow, _bundle, plan, handle = _status_case(tmp_path, monkeypatch)
+    _scheduler(monkeypatch, {"write": "COMPLETED", "copy": "FAILED", "finalizer": "CANCELLED by 1000"})
+    state = _observe(tmp_path, plan, handle)
+    assert state.state == UNKNOWN
+    command = shlex.join(finalizer_argv(plan.worker, workflow.submission_dir))
+    assert state.detail.endswith(f"finalization.json not published; run: {command}")
+    # The hint is the command the compiled finalizer job runs.
+    assert command in workflow.finalizer.script.splitlines()
+
+
+def test_a_job_accounting_does_not_know_yet_is_not_sent_to_finalize(tmp_path, monkeypatch):
+    from shinobi.offload.tracking import UNKNOWN
+
+    _workflow, _bundle, plan, handle = _status_case(tmp_path, monkeypatch)
+    _scheduler(monkeypatch, {"write": "COMPLETED", "copy": "UNKNOWN", "finalizer": "UNKNOWN"})
+    state = _observe(tmp_path, plan, handle)
+    assert state.state == UNKNOWN
+    assert "no recognised terminal state for copy (UNKNOWN)" in state.detail
+    assert "not published" not in state.detail
+
+
+def test_an_unfamiliar_state_is_not_sent_to_finalize_which_would_not_settle_it(tmp_path, monkeypatch):
+    from shinobi.offload.tracking import UNKNOWN
+
+    _workflow, _bundle, plan, handle = _status_case(tmp_path, monkeypatch)
+    _scheduler(monkeypatch, {"write": "COMPLETED", "copy": "SOMETHING_NEW", "finalizer": "COMPLETED"})
+    state = _observe(tmp_path, plan, handle)
+    assert state.state == UNKNOWN
+    assert "no recognised terminal state for copy (SOMETHING_NEW)" in state.detail
+    assert "run:" not in state.detail
+
+
+def test_completed_steps_get_the_finalize_hint(tmp_path, monkeypatch):
+    _workflow, _bundle, plan, handle = _status_case(tmp_path, monkeypatch)
+    _scheduler(monkeypatch, {"write": "COMPLETED", "copy": "COMPLETED", "finalizer": "COMPLETED"})
+    detail = _observe(tmp_path, plan, handle).detail
+    assert "finalization.json not published; run: env " in detail
+    assert "terminal state" not in detail
+
+
+_RECORDS = ["submission.json", "execution.json", "finalization.json", "finalizer-job.json", "jobs/0000.json"]
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "oversized"])
+@pytest.mark.parametrize("name", _RECORDS)
+def test_a_record_that_is_not_a_plausible_regular_file_is_unknown_and_never_blocks(tmp_path, monkeypatch, name, kind):
+    import shinobi.offload.worker as worker
+    from shinobi.offload.tracking import UNKNOWN
+    from tests._bounded import bounded
+
+    workflow, bundle, plan, handle = _status_case(tmp_path, monkeypatch)
+    record = workflow.submission_dir / name
+    if name == "finalization.json":
+        record.write_text(_finalization(bundle, plan).model_dump_json())
+    if kind == "oversized":
+        # Still valid JSON: only its size is wrong, for the limit in force.
+        monkeypatch.setattr(worker, "MAX_STATUS_RECORD_BYTES", 100_000)
+        record.write_text(record.read_text() + " " * 100_000)
+    else:
+        target = record.rename(tmp_path / "moved.json")
+        os.mkfifo(record) if kind == "fifo" else record.symlink_to(target)
+    _scheduler(monkeypatch, None)
+    state = bounded(lambda: _observe(tmp_path, plan, handle))
+    assert state.state == UNKNOWN
+    assert record.name in state.detail
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything")
+@pytest.mark.parametrize("name", ["submission.json", "jobs"])
+def test_records_another_user_may_not_read_are_unknown(tmp_path, monkeypatch, name):
+    """Another user sees the pointer but not the 0600 records; that must not
+    read as a crash or as an incomplete submission to be force-released.
+    """
+    from shinobi.offload.tracking import UNKNOWN, Launch, probe_all
+
+    workflow, _bundle, plan, handle = _status_case(tmp_path, monkeypatch)
+    _scheduler(monkeypatch, None)
+    target = workflow.submission_dir / name
+    mode = target.stat().st_mode
+    target.chmod(0)
+    try:
+        (launch,) = probe_all([Launch(name="p", handle_path=tmp_path / "h", engine="slurm-worker", handle=handle)])
+    finally:
+        target.chmod(mode)
+    assert launch.state.state == UNKNOWN
+    assert "records are not readable" in launch.state.detail
+    assert "release" not in launch.state.detail
+
+
+def test_pointer_is_readable_by_others_and_submission_records_are_not(tmp_path, monkeypatch):
+    workflow, _bundle, plan = _prepared(tmp_path)
+    _calls, run = _sbatch(("101\n", "102\n", "199\n"))
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", run)
+    previous = os.umask(0o022)
+    try:
+        submit_worker_slurm(workflow)
+    finally:
+        os.umask(previous)
+    assert _pointer(tmp_path, plan).stat().st_mode & 0o777 == 0o644
+    for name in (*_RECORDS[:2], *_RECORDS[3:], "handle.json", "submission-claim.json"):
+        assert (workflow.submission_dir / name).stat().st_mode & 0o777 == 0o600, name
+
+
+def _fail_before_sbatch(monkeypatch, where):
+    if where == "mkdtemp":
+
+        def mkdtemp(*args, **kwargs):
+            raise OSError("no space")
+
+        monkeypatch.setattr("shinobi.offload.slurm.tempfile.mkdtemp", mkdtemp)
+    else:
+        real = Path.write_text
+
+        def write_text(self, *args, **kwargs):
+            if self.suffix == ".sh":
+                raise OSError("no space")
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_text", write_text)
+
+    def no_sbatch(*args, **kwargs):
+        raise AssertionError("sbatch must not be reached")
+
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", no_sbatch)
+
+
+def _without_ownership(workflow):
+    path = workflow.submission_dir / "execution.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "ownership_required": False}))
+
+
+@pytest.mark.parametrize("where", ["mkdtemp", "script"])
+def test_pointer_is_withdrawn_when_submission_fails_before_any_sbatch(tmp_path, monkeypatch, where):
+    workflow, _bundle, plan = _prepared(tmp_path)
+    _without_ownership(workflow)
+    with monkeypatch.context() as patch:
+        _fail_before_sbatch(patch, where)
+        with pytest.raises(OSError, match="no space"):
+            submit_worker_slurm(workflow)
+    assert not _pointer(tmp_path, plan).parent.exists()
+    assert not (workflow.submission_dir / "submission-claim.json").exists()
+
+    # Nothing was submitted and nothing is held, so the same workflow can be retried.
+    _calls, run = _sbatch(("101\n", "102\n", "199\n"))
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", run)
+    assert submit_worker_slurm(workflow).finalizer_job == "199"
+
+
+@pytest.mark.parametrize("where", ["mkdtemp", "script", "marker"])
+def test_pointer_stays_with_a_held_lease_so_the_lease_can_be_found(tmp_path, monkeypatch, where):
+    """Nothing releases the lease on these paths. The pointer's status gives
+    the exact authority and workflow id that releasing it needs.
+    """
+    from shinobi.offload.tracking import UNKNOWN, find, probe
+
+    workflow, _bundle, plan = _prepared(tmp_path)
+    if where == "marker":
+        (workflow.submission_dir / "ownership.json").write_text("{}")
+    _fail_before_sbatch(monkeypatch, where)
+    with pytest.raises((OSError, ValueError)):
+        submit_worker_slurm(workflow)
+    assert inspect_workspace(Path(plan.ownership_workspace)).workflow_id == str(plan.workflow_id)
+    state = probe(find(f"wf:{str(plan.workflow_id)[:8]}", tmp_path))
+    assert state.state == UNKNOWN
+    assert f"ninja workspace release --workdir {plan.ownership_workspace} --workflow-id {plan.workflow_id} --force" in state.detail
+
+
+def test_pointer_stays_once_an_sbatch_was_attempted(tmp_path, monkeypatch):
+    workflow, _bundle, plan = _prepared(tmp_path)
+    _without_ownership(workflow)
+
+    def unknown_outcome(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", unknown_outcome)
+    with pytest.raises(KeyboardInterrupt):
+        submit_worker_slurm(workflow)
+    assert _pointer(tmp_path, plan).is_file()
+    assert (workflow.submission_dir / "submission-claim.json").exists()
+
+
+@pytest.mark.parametrize("accepted", [0, 1])
+def test_a_missing_sbatch_withdraws_the_pointer_only_if_nothing_ran_before_it(tmp_path, monkeypatch, accepted):
+    workflow, _bundle, plan = _prepared(tmp_path)
+    _without_ownership(workflow)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if len(calls) > accepted:
+            raise FileNotFoundError("sbatch")
+        return subprocess.CompletedProcess(argv, 0, stdout="101\n", stderr="")
+
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", run)
+    with pytest.raises(FileNotFoundError):
+        submit_worker_slurm(workflow)
+    assert _pointer(tmp_path, plan).is_file() is bool(accepted)
+    assert (workflow.submission_dir / "submission-claim.json").exists() is bool(accepted)
+
+
+@pytest.mark.parametrize("stage", ["publication", "ownership"])
+def test_the_claim_outlives_the_pointer_it_guards_while_both_are_withdrawn(tmp_path, monkeypatch, stage):
+    """Without the claim a concurrent retry could publish its own pointer at
+    the same path, which this call would then delete.
+    """
+    import shinobi.storage as storage
+
+    workflow, _bundle, plan = _prepared(tmp_path)
+    pointer = _pointer(tmp_path, plan)
+    claim = workflow.submission_dir / "submission-claim.json"
+
+    def fail(*args, **kwargs):
+        raise OSError("down")
+
+    if stage == "publication":
+        monkeypatch.setattr(storage, "publish_new_file", fail)
+    else:
+        monkeypatch.setattr("shinobi.ownership.acquire_workspace", fail)
+    real = Path.unlink
+    guarded = []
+
+    def unlink(self, *args, **kwargs):
+        if self == pointer:
+            guarded.append(claim.exists())
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises((OSError, OffloadCompileError)):
+        submit_worker_slurm(workflow)
+    assert guarded == [True]
+    assert not claim.exists() and not pointer.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything")
+def test_a_workspace_below_an_unreadable_directory_can_still_submit(tmp_path, monkeypatch):
+    """The submissions live elsewhere, so nothing needs the workspace's
+    ancestors to be readable, only searchable.
+    """
+    home = tmp_path / "home"
+    workspace = home / "ws"
+    workspace.mkdir(parents=True)
+    bundle = freeze_recipe(_recipe(), {}, config=AppConfig(), workspace=workspace)
+    workflow = prepare_worker_slurm(bundle, submission_root=tmp_path / "subs", worker_python=Path(sys.executable))
+    _calls, run = _sbatch(("101\n", "102\n", "199\n"))
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", run)
+    home.chmod(0o311)
+    try:
+        submit_worker_slurm(workflow)
+        assert (workspace / ".shinobi" / workflow.submission_dir.name / "handle.json").is_file()
+    finally:
+        home.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"workflow_id": "00000000-0000-4000-8000-000000000000"},
+        {"bundle_digest": "sha256:other"},
+    ],
+)
+def test_a_foreign_finalization_is_unknown_without_asking_the_scheduler(tmp_path, monkeypatch, override):
+    from shinobi.offload.tracking import UNKNOWN
+
+    workflow, bundle, plan, handle = _status_case(tmp_path, monkeypatch)
+    (workflow.submission_dir / "finalization.json").write_text(_finalization(bundle, plan, **override).model_dump_json())
+    _scheduler(monkeypatch, None)
+    state = _observe(tmp_path, plan, handle)
+    assert state.state == UNKNOWN
+    assert f"does not belong to workflow {plan.workflow_id}" in state.detail
+
+
+@pytest.mark.parametrize("content", ["", "{", "[]", '{"schema_version": 1}'])
+def test_a_malformed_finalization_is_unknown(tmp_path, monkeypatch, content):
+    from shinobi.offload.tracking import UNKNOWN
+
+    workflow, _bundle, plan, handle = _status_case(tmp_path, monkeypatch)
+    (workflow.submission_dir / "finalization.json").write_text(content)
+    _scheduler(monkeypatch, None)
+    assert _observe(tmp_path, plan, handle).state == UNKNOWN
+
+
+def _job(plan, bundle, index, **override):
+    attempt = plan.attempts[index]
+    fields = {"workflow_id": plan.workflow_id, "bundle_digest": bundle.digest, "step_path": attempt.step_path, "attempt_id": attempt.attempt_id, "job_id": str(300 + index)}
+    return SubmittedJob(**{**fields, **override}).model_dump_json()
+
+
+@pytest.mark.parametrize(
+    ("override", "reason"),
+    [
+        ({"workflow_id": "00000000-0000-4000-8000-000000000000"}, "does not belong"),
+        ({"bundle_digest": "sha256:other"}, "does not belong"),
+        ({"step_path": "write"}, "duplicate"),
+        ({"step_path": "nope"}, "unplanned"),
+        ({"attempt_id": "00000000-0000-4000-8000-000000000000"}, "wrong planned attempt"),
+        ({"job_id": "1,2"}, "Slurm job id"),
+        ({"job_id": "--format=%x"}, "Slurm job id"),
+    ],
+)
+def test_a_forged_job_record_is_unknown_and_runs_no_command(tmp_path, monkeypatch, override, reason):
+    from shinobi.offload.tracking import UNKNOWN
+
+    workflow, bundle, plan, handle = _status_case(tmp_path, monkeypatch)
+    (workflow.submission_dir / "jobs" / "0009.json").write_text(_job(plan, bundle, 1, **override))
+    (workflow.submission_dir / "jobs" / "0001.json").unlink()
+
+    def no_command(*args, **kwargs):
+        raise AssertionError("no subprocess may run for a forged record")
+
+    monkeypatch.setattr(subprocess, "run", no_command)
+    state = _observe(tmp_path, plan, handle)
+    assert state.state == UNKNOWN
+    assert reason in state.detail
+
+
+def test_a_forged_finalizer_record_is_unknown(tmp_path, monkeypatch):
+    from shinobi.offload.tracking import UNKNOWN
+
+    workflow, bundle, plan, handle = _status_case(tmp_path, monkeypatch, finalizer=False)
+    (workflow.submission_dir / "finalizer-job.json").write_text(SubmittedFinalizer(workflow_id=plan.workflow_id, bundle_digest=bundle.digest, job_id="-1").model_dump_json())
+    _scheduler(monkeypatch, None)
+    assert _observe(tmp_path, plan, handle).state == UNKNOWN
+
+
+def test_hostile_handles_are_unknown_and_never_raise(tmp_path, monkeypatch):
+    import shutil
+
+    from shinobi.offload.tracking import UNKNOWN
+
+    workflow, _bundle, plan, handle = _status_case(tmp_path, monkeypatch)
+    _scheduler(monkeypatch, None)
+    other = "00000000-0000-4000-8000-000000000000"
+    copied = workflow.submission_dir.parent / other
+    shutil.copytree(workflow.submission_dir, copied)
+    cases = [
+        ({**handle, "submission": 5}, {}),
+        ({**handle, "submission": None}, {}),
+        ({**handle, "submission": "runs/" + str(plan.workflow_id)}, {}),
+        ({**handle, "submission": str(workflow.submission_dir.parent)}, {}),
+        ({**handle, "submission": str(workflow.submission_dir) + "\x00"}, {}),
+        ({**handle, "workflow_id": other}, {}),
+        (handle, {"workflow_id": other}),
+        ({**handle, "workflow_id": other, "submission": str(copied)}, {}),
+        ({**handle, "submission": str(workflow.submission_dir.parent / "11111111-0000-4000-8000-000000000000")}, {}),
+    ]
+    for case, kwargs in cases:
+        state = _observe(tmp_path, plan, case, **kwargs)
+        assert state.state == UNKNOWN, case
+        assert state.detail, case
+
+
+def test_an_interrupted_submitter_leaves_an_incomplete_unknown_submission(tmp_path, monkeypatch):
+    from shinobi.offload.tracking import UNKNOWN, find
+
+    class Killed(BaseException):
+        pass
+
+    workflow, _bundle, plan = _prepared(tmp_path)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if len(calls) == 2:
+            raise Killed
+        return subprocess.CompletedProcess(argv, 0, stdout="101\n", stderr="")
+
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", run)
+    with pytest.raises(Killed):
+        submit_worker_slurm(workflow)
+    assert not (workflow.submission_dir / "handle.json").exists()
+    launch = find(f"wf:{str(plan.workflow_id)[:8]}", tmp_path)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("status must never finalize or release ownership")
+
+    monkeypatch.setattr("shinobi.offload.worker.finalize_submission", forbidden)
+    monkeypatch.setattr("shinobi.ownership.release_workspace", forbidden)
+    _scheduler(monkeypatch, {"write": "COMPLETED"})
+    state = _observe(tmp_path, plan, launch.handle, workflow_id=launch.workflow_id)
+    assert state.state == UNKNOWN
+    assert "incomplete submission: 1 of 2" in state.detail
+    assert "may still be submitting" in state.detail
+    assert f"ninja workspace release --workdir {plan.ownership_workspace} --workflow-id {plan.workflow_id} --force" in state.detail
+
+
+def test_a_submission_from_before_pointers_resolves_by_path(tmp_path, monkeypatch):
+    from shinobi.offload.tracking import RUNNING, find, probe
+
+    workflow, _bundle, plan, _handle = _status_case(tmp_path, monkeypatch)
+    write_new(
+        workflow.submission_dir / "handle.json",
+        WorkerHandleRecord(recipe="worker-pipe", submission=str(workflow.submission_dir), jobs={"write": "100", "copy": "101"}, finalizer="199"),
+    )
+    _scheduler(monkeypatch, {"write": "RUNNING", "copy": "PENDING", "finalizer": "PENDING"})
+    for ref in (str(workflow.submission_dir), str(workflow.submission_dir / "handle.json")):
+        launch = find(ref)
+        assert launch.workflow_id == str(plan.workflow_id)
+        assert probe(launch).state == RUNNING
+
+
+def test_follow_worker_reads_exact_logs_and_never_opens_a_hostile_step_name(tmp_path, monkeypatch):
+    from shinobi.offload.worker import follow_worker
+
+    workflow, _bundle, plan, handle = _status_case(tmp_path, monkeypatch)
+    directory = workflow.submission_dir
+    logs = directory / "logs"
+    logs.mkdir(exist_ok=True)
+    (logs / "write.out").write_text("w1\nw2\n")
+    (logs / "finalize.err").write_text("f\n")
+    (logs / "stray.out").write_text("never\n")
+    (directory / "escape.out").write_text("escaped\n")
+    data = plan.model_dump(mode="json")
+    data["attempts"] = [*data["attempts"], {"step_path": "../escape", "attempt_id": "00000000-0000-4000-8000-000000000001"}]
+    (directory / "execution.json").write_text(json.dumps(data))
+    opened = []
+    real_open = os.open
+
+    def spy(path, *args, **kwargs):
+        opened.append(str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy)
+    lines = list(follow_worker(handle, lines=10, wait=False))
+    assert lines == ["[write.out] w1", "[write.out] w2", "[finalize.err] f"]
+    assert not any("escape" in path or "stray" in path for path in opened)
+    assert {Path(path).name for path in opened if Path(path).parent == logs} == {"write.out", "write.err", "copy.out", "copy.err", "finalize.out", "finalize.err"}

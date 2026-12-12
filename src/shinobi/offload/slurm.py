@@ -35,6 +35,7 @@ from the shared schema-level access analysis and merges them into each job's
 
 from __future__ import annotations
 
+import contextlib
 import os
 import hashlib
 import json
@@ -43,6 +44,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -53,6 +55,7 @@ from pydantic_core import PydanticUndefined
 from shinobi.backends.container import build_container_argv
 from shinobi.backends.slurm_script import (
     build_sbatch_script,
+    is_slurm_job_id,
     parse_sbatch_job_id,
     sacct_job_fields,
     safe_slurm_name,
@@ -456,8 +459,14 @@ def submit_slurm(workflow: SlurmWorkflow, *, workdir: str | None = None) -> dict
 
 def status_slurm(job_ids: dict[str, str]) -> dict[str, str]:
     """Query Slurm (`sacct`) once for each submitted job and return
-    {step name -> state}. This is how a fresh `ninja status` invocation
-    reconstructs a detached run's progress without any persistent process.
+    {step name -> state}.
+
+    This is the accounting-only oracle that worker finalization
+    (`worker.finalize_submission`) and ownership reconciliation
+    (`ownership.inspect_ownership`) build their terminality decisions on;
+    its semantics are deliberately left alone. A job accounting does not
+    know yet is `"UNKNOWN"` here. Status displays use `query_job_states`
+    instead, which also asks the live queue.
 
     Live-verified against a real cluster by `tests/test_slurm_live.py`
     (see module docstring).
@@ -472,6 +481,89 @@ def status_slurm(job_ids: dict[str, str]) -> dict[str, str]:
         fields = sacct_job_fields(proc.stdout, job_id)
         states[name] = fields[1].strip() if fields and len(fields) >= 2 else "UNKNOWN"
     return states
+
+
+def _squeue_state(stdout: str, job_id: str) -> str | None:
+    """The live-queue state of `job_id` in `squeue --format=%i|%T` output.
+
+    An exact id row wins. Failing that, a row for one of its array tasks
+    (`<id>_<task>`) still means the job is in the queue, so its state is
+    reported rather than leaving a queued job looking unaccounted for.
+    """
+    task: str | None = None
+    for line in stdout.splitlines():
+        fields = line.strip().split("|")
+        if len(fields) < 2 or not fields[1].strip():
+            continue
+        if fields[0] == job_id:
+            return fields[1].strip()
+        if task is None and fields[0].startswith(f"{job_id}_"):
+            task = fields[1].strip()
+    return task
+
+
+def query_job_states(job_ids: Mapping[str, str]) -> dict[str, str]:
+    """Ask Slurm, read-only, what state each job is in: {name -> state}.
+
+    For status displays only (`ninja status`, `ninja runs`, `ninja logs`).
+    One batched `sacct` covers every job; one `squeue` then covers those
+    accounting does not list yet (a job can sit in the queue before it
+    reaches the accounting database). A job neither knows is `"UNKNOWN"`,
+    never finished. Rows `squeue` printed are used whatever its exit status.
+    If `sacct` fails, `squeue` alone answers; if `squeue` fails as well and
+    printed no row for any of these jobs, this raises `BackendError`, since
+    an unreachable scheduler and a job that vanished are different facts.
+
+    Every id must be a plain numeric job id (`is_slurm_job_id`); anything
+    else raises `ValueError` before any command is built, so a value read
+    from a handle can never become a scheduler option. Finalization and
+    ownership keep using the accounting-only `status_slurm`.
+    """
+    bad = {name: job_id for name, job_id in job_ids.items() if not is_slurm_job_id(job_id)}
+    if bad:
+        raise ValueError(f"not Slurm job ids: {bad!r}")
+    if not job_ids:
+        return {}
+    unique = list(dict.fromkeys(job_ids.values()))
+    found: dict[str, str] = {}
+    accounting_error: str | None = None
+    try:
+        proc = subprocess.run(
+            ["sacct", "-j", ",".join(unique), "--format=JobID,State", "--noheader", "--parsable2"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        accounting_error = str(exc)
+    else:
+        if proc.returncode:
+            accounting_error = proc.stderr.strip() or f"sacct exited {proc.returncode}"
+        else:
+            for job_id in unique:
+                fields = sacct_job_fields(proc.stdout, job_id)
+                if fields and len(fields) >= 2 and fields[1].strip():
+                    found[job_id] = fields[1].strip()
+    missing = [job_id for job_id in unique if job_id not in found]
+    if missing:
+        try:
+            proc = subprocess.run(
+                ["squeue", "--jobs", ",".join(missing), "--noheader", "--format=%i|%T"],
+                capture_output=True,
+                text=True,
+            )
+        except OSError as exc:
+            queue_error: str | None = str(exc)
+        else:
+            queue_error = (proc.stderr.strip() or f"squeue exited {proc.returncode}") if proc.returncode else None
+            # A non-zero exit may concern only some of the ids, so whatever
+            # was printed still counts.
+            for job_id in missing:
+                state = _squeue_state(proc.stdout, job_id)
+                if state is not None:
+                    found[job_id] = state
+        if accounting_error is not None and queue_error is not None and not found:
+            raise BackendError(f"could not query Slurm: sacct: {accounting_error}; squeue: {queue_error}")
+    return {name: found.get(job_id, "UNKNOWN") for name, job_id in job_ids.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -756,7 +848,7 @@ def _prepare_worker_slurm(
     from shinobi.graph import build_graph
     from shinobi.offload._codec import unpack
     from shinobi.offload.bundle import RecipeBundle, write_new
-    from shinobi.offload.worker import ExecutionPlan, PlannedAttempt
+    from shinobi.offload.worker import ExecutionPlan, PlannedAttempt, finalizer_argv
     from shinobi.ownership import WorkspaceAccess, ownership_registry, ownership_workspace, scope_declares_writes, scope_requires_ownership
 
     if not isinstance(bundle, RecipeBundle):
@@ -930,7 +1022,7 @@ def _prepare_worker_slurm(
     )
     write_new(submission_dir / "execution.json", plan)
 
-    final_argv = ["env", f"PYTHONPATH={worker.source}", worker.python, "-m", "shinobi.offload.worker", "finalize", "--submission", str(submission_dir)]
+    final_argv = finalizer_argv(worker, submission_dir)
     finalizer = SlurmJob(
         name="finalize",
         script=build_sbatch_script(
@@ -989,25 +1081,75 @@ def prepare_worker_slurm(
 
 
 def submit_worker_slurm(workflow: WorkerSlurmWorkflow) -> WorkerSlurmHandle:
-    """Submit a worker workflow, durably recording every accepted job id."""
+    """Submit a worker workflow, durably recording every accepted job id.
+
+    Before the first `sbatch`, and before workspace ownership is taken, a
+    `WorkerPointer` is published no-replace at
+    `tracking.pointer_path(<workspace>, workflow_id)`, so the submission is
+    discoverable by `ninja runs` even if this process dies part-way. If the
+    pointer cannot be published, or ownership cannot be acquired, the
+    one-shot claim and the pointer are withdrawn and nothing is submitted.
+
+    A later failure before any `sbatch` ran also withdraws both, unless
+    workspace ownership is held by then: the lease is not released here, and
+    the pointer is what leads back to it. Once an `sbatch` has run its
+    outcome may be unknown, so both always stay; one that could not be
+    executed at all (no Slurm on this host) did not run.
+
+    Whenever both are withdrawn the claim goes last: it is what keeps a
+    concurrent retry out until this call has stopped touching the pointer.
+    """
     if workflow.execution_blocked_reason is not None:
         raise DatasetLifecycleUnavailableError(workflow.execution_blocked_reason)
     from shinobi.offload.bundle import RecipeBundle, Submission, write_new
-    from shinobi.offload.worker import ExecutionPlan, SubmissionClaim, SubmittedFinalizer, SubmittedJob, WorkerHandleRecord
+    from shinobi.offload.tracking import pointer_path
+    from shinobi.offload.worker import ExecutionPlan, SubmissionClaim, SubmittedFinalizer, SubmittedJob, WorkerHandleRecord, WorkerPointer
+    from shinobi.storage import publish_new_file
 
     directory = workflow.submission_dir
-    (directory / "logs").mkdir(parents=True, exist_ok=True)
-    (directory / "jobs").mkdir(parents=True, exist_ok=True)
     submission = Submission.model_validate_json((directory / "submission.json").read_text())
     bundle = RecipeBundle.read(directory / "bundle.json")
     plan = ExecutionPlan.model_validate_json((directory / "execution.json").read_text())
+    recipe_name = bundle.declaration().name
+    pointer = pointer_path(bundle.workspace, str(plan.workflow_id))
+    if pointer.parent.resolve() == directory.resolve():
+        # The pointer would be the submission's own handle.json: a submission
+        # root of `<workspace>/.shinobi` itself puts both at one path.
+        raise OffloadCompileError(f"submission {directory} is the workflow's pointer directory; use a submission root other than the workspace's .shinobi directory")
+    pointer_record = WorkerPointer(workflow_id=plan.workflow_id, recipe=recipe_name, submission=str(directory.absolute()))
+    (directory / "logs").mkdir(parents=True, exist_ok=True)
+    (directory / "jobs").mkdir(parents=True, exist_ok=True)
+    claim = directory / "submission-claim.json"
     try:
-        write_new(
-            directory / "submission-claim.json",
-            SubmissionClaim(workflow_id=plan.workflow_id, bundle_digest=plan.bundle_digest),
-        )
+        write_new(claim, SubmissionClaim(workflow_id=plan.workflow_id, bundle_digest=plan.bundle_digest))
     except FileExistsError:
         raise OffloadCompileError(f"workflow {plan.workflow_id} has already begun scheduler submission; prepare a new workflow to retry") from None
+
+    def withdraw_pointer() -> None:
+        with contextlib.suppress(OSError):
+            pointer.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            pointer.parent.rmdir()  # only if empty: never anything another writer put there
+
+    # Published before ownership and before the first sbatch, so `ninja runs`
+    # lists the submission whatever happens to this process from here on.
+    # Published as `tracking.publish_handle` publishes a launch handle, not as
+    # a worker record: the workspace need not be on the submission's storage,
+    # so its ancestors are not synced (one may be searchable but not readable)
+    # and hard links are not required; and it is readable under the umask, so
+    # other users can list the run. The records it points to stay owner-only.
+    try:
+        publish_new_file(pointer, lambda stream: stream.write(pointer_record.model_dump_json(indent=2).encode()), durability="parent", exclusive_fallback=True, mode=0o666)
+    except BaseException as exc:
+        # Nothing has been submitted: withdraw the one-shot claim so this
+        # workflow can be retried, and the pointer unless another file
+        # already held its path.
+        if not isinstance(exc, FileExistsError):
+            withdraw_pointer()
+        claim.unlink(missing_ok=True)
+        if isinstance(exc, OSError):
+            raise OffloadCompileError(f"could not publish the run pointer {pointer}: {exc}; nothing was submitted") from exc
+        raise
     from shinobi.ownership import WorkspaceOwner, acquire_workspace
 
     if plan.ownership_required:
@@ -1024,8 +1166,10 @@ def submit_worker_slurm(workflow: WorkerSlurmWorkflow) -> WorkerSlurmHandle:
             # Ownership was never secured, so the one-shot claim written above
             # must not survive: a retry of this same workflow would otherwise
             # hit the FileExistsError guard and report "already began
-            # submission" despite no job ever being submitted.
-            (directory / "submission-claim.json").unlink(missing_ok=True)
+            # submission" despite no job ever being submitted. Nor may the
+            # pointer: it would list a submission that never reached Slurm.
+            withdraw_pointer()
+            claim.unlink(missing_ok=True)
             raise
         try:
             write_new(directory / "ownership.json", lease.owner)
@@ -1036,7 +1180,31 @@ def submit_worker_slurm(workflow: WorkerSlurmWorkflow) -> WorkerSlurmHandle:
                 if required == lease.owner
                 else "the staged workspace-ownership requirement disagrees with the active owner"
             ) from None
-    script_dir = Path(tempfile.mkdtemp(prefix="scripts-", dir=directory))
+    sbatch_ran = False
+
+    def sbatch(args: list[str]) -> subprocess.CompletedProcess[str]:
+        nonlocal sbatch_ran
+        before, sbatch_ran = sbatch_ran, True
+        try:
+            return subprocess.run(args, capture_output=True, text=True)
+        except (FileNotFoundError, PermissionError):
+            sbatch_ran = before  # it could not be executed, so it accepted nothing
+            raise
+
+    def withdraw_unused() -> None:
+        # With ownership held the pointer stays: the owning authority is
+        # derived from the write targets and need not be this workspace, so
+        # `ninja workspace inspect` here may report it free, while the
+        # pointer's status names the exact authority and release command.
+        if not sbatch_ran and not plan.ownership_required:
+            withdraw_pointer()
+            claim.unlink(missing_ok=True)
+
+    try:
+        script_dir = Path(tempfile.mkdtemp(prefix="scripts-", dir=directory))
+    except BaseException:
+        withdraw_unused()
+        raise
     job_ids: dict[str, str] = {}
     finalizer_id = None
     failure: BackendError | None = None
@@ -1047,7 +1215,7 @@ def submit_worker_slurm(workflow: WorkerSlurmWorkflow) -> WorkerSlurmHandle:
             args = ["sbatch", "--parsable"]
             if job.depends_on:
                 args.append(f"--dependency=afterok:{':'.join(job_ids[parent] for parent in job.depends_on)}")
-            proc = subprocess.run([*args, str(script)], capture_output=True, text=True)
+            proc = sbatch([*args, str(script)])
             if proc.returncode:
                 failure = BackendError(f"sbatch failed for step '{job.name}': {proc.stderr.strip()}")
                 break
@@ -1065,7 +1233,7 @@ def submit_worker_slurm(workflow: WorkerSlurmWorkflow) -> WorkerSlurmHandle:
         args = ["sbatch", "--parsable"]
         if job_ids:
             args.append(f"--dependency=afterany:{':'.join(job_ids.values())}")
-        proc = subprocess.run([*args, str(final_script)], capture_output=True, text=True)
+        proc = sbatch([*args, str(final_script)])
         if proc.returncode:
             if failure is None:
                 failure = BackendError(f"sbatch failed for finalizer: {proc.stderr.strip()}")
@@ -1079,13 +1247,16 @@ def submit_worker_slurm(workflow: WorkerSlurmWorkflow) -> WorkerSlurmHandle:
                     job_id=finalizer_id,
                 ),
             )
+    except BaseException:
+        withdraw_unused()
+        raise
     finally:
         shutil.rmtree(script_dir, ignore_errors=True)
     handle = WorkerSlurmHandle(submission_dir=directory, jobs=job_ids, finalizer_job=finalizer_id)
     write_new(
         directory / "handle.json",
         WorkerHandleRecord(
-            recipe=bundle.declaration().name,
+            recipe=recipe_name,
             submission=str(directory),
             jobs=job_ids,
             finalizer=finalizer_id,
