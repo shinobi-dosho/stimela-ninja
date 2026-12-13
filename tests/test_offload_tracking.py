@@ -37,6 +37,8 @@ from shinobi.offload.tracking import (
     publish_handle,
 )
 
+from tests._bounded import bounded
+
 _SSH_HANDLE = {"engine": "ssh", "host": "host", "path": "/remote/path", "pid": "1", "log_file": "l.log", "exit_file": "e.exit"}
 
 
@@ -88,6 +90,35 @@ def test_discover_skips_a_handle_that_is_not_an_object(tmp_path):
     bad.parent.mkdir(parents=True)
     bad.write_text("[1, 2, 3]")
     assert discover(tmp_path) == []
+
+
+def test_discover_is_not_hung_by_a_fifo_or_fooled_by_odd_handles(monkeypatch, tmp_path):
+    """Anyone who can write to the workspace can plant these."""
+    monkeypatch.setattr(tracking, "MAX_HANDLE_BYTES", 2000)
+    good = _write_handle(tmp_path, "good", _SSH_HANDLE)
+    for name in ("fifo", "link", "huge", "deep", "directory"):
+        (tmp_path / ".shinobi" / name).mkdir()
+    os.mkfifo(tmp_path / ".shinobi" / "fifo" / "handle.json")
+    (tmp_path / ".shinobi" / "link" / "handle.json").symlink_to(good)
+    (tmp_path / ".shinobi" / "huge" / "handle.json").write_text(json.dumps({**_SSH_HANDLE, "pad": "x" * 2000}))
+    (tmp_path / ".shinobi" / "directory" / "handle.json").mkdir()
+    assert [launch.name for launch in bounded(lambda: discover(tmp_path))] == ["good"]
+    monkeypatch.setattr(tracking, "MAX_HANDLE_BYTES", 4 * 1024**2)
+    (tmp_path / ".shinobi" / "huge" / "handle.json").unlink()
+    (tmp_path / ".shinobi" / "deep" / "handle.json").write_text("[" * 200_000)
+    assert [launch.name for launch in discover(tmp_path)] == ["good"]
+
+
+def test_find_follows_a_symlink_the_operator_typed_but_not_a_fifo(tmp_path):
+    good = _write_handle(tmp_path, "good", _SSH_HANDLE)
+    link = tmp_path / "my-run.json"
+    link.symlink_to(good)
+    assert find(str(link)).handle["host"] == "host"
+    (tmp_path / "planted").mkdir()
+    os.mkfifo(tmp_path / "planted" / "handle.json")
+    for ref in (tmp_path / "planted", tmp_path / "planted" / "handle.json"):
+        with pytest.raises(LookupError):
+            bounded(lambda ref=ref: find(str(ref), tmp_path))
 
 
 def test_discover_on_an_empty_workspace_is_empty_not_an_error(tmp_path):
@@ -316,6 +347,62 @@ def test_a_mixed_pointer_has_a_workflow_id_and_no_launch_id(tmp_path):
     assert find(workflow_id[:8], tmp_path).handle_path == path
 
 
+_WORKER = {"schema_version": 1, "engine": "slurm-worker", "recipe": "pipe", "submission": "/s", "jobs": {}, "launched_at": 6.0}
+
+
+def test_a_worker_pointer_is_listed_by_recipe_under_its_workflow_id(tmp_path):
+    workflow_id = new_launch_id()
+    path = _write_handle(tmp_path, workflow_id, {**_WORKER, "workflow_id": workflow_id})
+    (launch,) = discover(tmp_path)
+    assert launch.handle_path == path
+    assert launch.name == "pipe"
+    assert launch.engine == "slurm-worker"
+    assert launch.launch_id is None
+    assert launch.workflow_id == workflow_id
+    assert launch.display_id == f"wf:{workflow_id[:8]}"
+    for ref in (f"wf:{workflow_id[:8]}", workflow_id[:8], workflow_id, "pipe"):
+        assert find(ref, tmp_path).handle_path == path
+
+
+def test_a_worker_pointer_whose_workflow_id_disagrees_with_its_directory_is_skipped(tmp_path):
+    directory = new_launch_id()
+    path = _write_handle(tmp_path, directory, {**_WORKER, "workflow_id": new_launch_id()})
+    assert discover(tmp_path) == []
+    with pytest.raises(LookupError):
+        find(f"wf:{directory[:8]}", tmp_path)
+    # Named by path it is still read, under its recipe, with no workflow id.
+    launch = find(str(path))
+    assert launch.name == "pipe"
+    assert launch.workflow_id is None and launch.launch_id is None
+
+
+@pytest.mark.parametrize("recorded", ["not-a-uuid", "ABCDEF00-0000-4000-8000-000000000000", 7])
+def test_a_worker_pointer_with_a_non_canonical_workflow_id_is_skipped(tmp_path, recorded):
+    _write_handle(tmp_path, "ABCDEF00-0000-4000-8000-000000000000" if recorded != 7 else new_launch_id(), {**_WORKER, "workflow_id": recorded})
+    assert discover(tmp_path) == []
+
+
+def test_a_worker_submissions_own_handle_resolves_by_path_and_directory(tmp_path):
+    """Submissions from before pointers existed have only
+    `<submission>/handle.json` (a WorkerHandleRecord, no workflow id): given
+    by path or by the submission directory it still resolves, its directory
+    supplying the workflow id.
+    """
+    workflow_id = new_launch_id()
+    submission = tmp_path / ".shinobi" / "submissions" / workflow_id
+    submission.mkdir(parents=True)
+    record = {"schema_version": 1, "engine": "slurm-worker", "recipe": "pipe", "submission": str(submission), "jobs": {"a": "1"}, "finalizer": "2"}
+    (submission / "handle.json").write_text(json.dumps(record))
+    for ref in (str(submission / "handle.json"), str(submission)):
+        launch = find(ref)
+        assert launch.name == "pipe"
+        assert launch.engine == "slurm-worker"
+        assert launch.workflow_id == workflow_id
+        assert launch.launch_id is None
+    # Not under `.shinobi/*/`, so not in the listing.
+    assert discover(tmp_path) == []
+
+
 def test_a_uuid_directory_without_a_recorded_launch_id_is_not_a_launch_id(tmp_path):
     directory = new_launch_id()
     _write_handle(tmp_path, directory, {**_SSH_HANDLE, "launched_at": 1})
@@ -488,27 +575,96 @@ def test_probe_ssh_asks_for_the_exit_code_and_mtime_in_one_round_trip(monkeypatc
 # --- probing slurm ----------------------------------------------------
 
 
+def _states(monkeypatch, states):
+    """Patch the status-only scheduler query; record what it was asked."""
+    asked = []
+
+    def query(jobs):
+        asked.append(dict(jobs))
+        return {name: states[name] for name in jobs}
+
+    monkeypatch.setattr("shinobi.offload.slurm.query_job_states", query)
+    return asked
+
+
 def test_probe_slurm_is_running_while_any_job_is_pending(monkeypatch):
-    monkeypatch.setattr("shinobi.offload.slurm.status_slurm", lambda jobs: {"a": "COMPLETED", "b": "PENDING"})
+    _states(monkeypatch, {"a": "COMPLETED", "b": "PENDING"})
     assert probe_slurm({"jobs": {"a": "1", "b": "2"}}).state == RUNNING
 
 
 def test_probe_slurm_fails_if_any_job_did(monkeypatch):
-    monkeypatch.setattr("shinobi.offload.slurm.status_slurm", lambda jobs: {"a": "COMPLETED", "b": "FAILED"})
+    _states(monkeypatch, {"a": "COMPLETED", "b": "FAILED"})
     state = probe_slurm({"jobs": {"a": "1", "b": "2"}})
     assert state.failed
     assert "b=FAILED" in state.detail
 
 
 def test_probe_slurm_succeeds_only_when_every_job_completed(monkeypatch):
-    monkeypatch.setattr("shinobi.offload.slurm.status_slurm", lambda jobs: {"a": "COMPLETED", "b": "COMPLETED"})
+    asked = _states(monkeypatch, {"a": "COMPLETED", "b": "COMPLETED"})
     state = probe_slurm({"jobs": {"a": "1", "b": "2"}})
     assert state.state == FINISHED
     assert state.exit_code == 0
+    assert asked == [{"a": "1", "b": "2"}]
 
 
-def test_probe_slurm_with_no_jobs_is_unknown(monkeypatch):
-    assert probe_slurm({"jobs": {}}).state == UNKNOWN
+def test_a_job_the_scheduler_does_not_know_is_unknown_not_a_failure(monkeypatch):
+    """A job neither sacct nor squeue reports yet must not turn a run of
+    otherwise-completed jobs into FINISHED (exit 1).
+    """
+    _states(monkeypatch, {"a": "COMPLETED", "b": "UNKNOWN"})
+    state = probe_slurm({"jobs": {"a": "1", "b": "2"}})
+    assert state.state == UNKNOWN
+    assert "b=UNKNOWN" in state.detail
+
+
+def test_a_stopped_job_is_still_running(monkeypatch):
+    _states(monkeypatch, {"a": "COMPLETED", "b": "STOPPED"})
+    assert probe_slurm({"jobs": {"a": "1", "b": "2"}}).state == RUNNING
+
+
+def test_a_cancelled_job_with_its_uid_is_a_failure(monkeypatch):
+    _states(monkeypatch, {"a": "COMPLETED", "b": "CANCELLED by 1000"})
+    state = probe_slurm({"jobs": {"a": "1", "b": "2"}})
+    assert state.state == FINISHED and state.exit_code == 1
+
+
+def test_an_unrecognised_state_is_unknown_never_finished(monkeypatch):
+    _states(monkeypatch, {"a": "COMPLETED", "b": "SOMETHING_NEW"})
+    assert probe_slurm({"jobs": {"a": "1", "b": "2"}}).state == UNKNOWN
+
+
+@pytest.mark.parametrize(
+    ("states", "expected"),
+    [
+        ({"a": "RUNNING", "b": "UNKNOWN", "c": "FAILED", "d": "COMPLETED"}, (RUNNING, None)),
+        ({"a": "REQUEUED+", "b": "UNKNOWN", "c": "FAILED", "d": "COMPLETED"}, (RUNNING, None)),
+        ({"a": "UNKNOWN", "b": "UNKNOWN", "c": "FAILED", "d": "COMPLETED"}, (UNKNOWN, None)),
+        ({"a": "TIMEOUT", "b": "FAILED", "c": "FAILED", "d": "COMPLETED"}, (FINISHED, 1)),
+        ({"a": "COMPLETED", "b": "COMPLETED", "c": "COMPLETED", "d": "COMPLETED"}, (FINISHED, 0)),
+    ],
+)
+def test_probe_slurm_aggregates_running_then_unknown_then_failure_then_success(monkeypatch, states, expected):
+    _states(monkeypatch, states)
+    state = probe_slurm({"jobs": {"a": "1", "b": "2", "c": "3", "d": "4"}})
+    assert (state.state, state.exit_code) == expected
+
+
+@pytest.mark.parametrize(
+    "jobs",
+    [None, {}, ["1", "2"], {"a": 1}, {"a": "1,2"}, {"a": "-j"}, {"a": ""}, {"a": " 1"}, {"a": "1\n"}, "1"],
+)
+def test_a_malformed_jobs_field_is_unknown_and_asks_no_scheduler(monkeypatch, jobs):
+    """A handle is a file on shared storage; its ids are checked before any
+    can reach a sacct or squeue argv.
+    """
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("no subprocess may run for a malformed handle")
+
+    monkeypatch.setattr(subprocess, "run", refuse)
+    state = probe_slurm({"engine": "slurm", "jobs": jobs})
+    assert state.state == UNKNOWN
+    assert "malformed handle" in state.detail
 
 
 # --- probing many -----------------------------------------------------
@@ -541,6 +697,45 @@ def test_probe_all_turns_one_unreachable_host_into_a_row_not_a_crash(monkeypatch
 
 def test_probe_all_on_nothing_does_nothing(monkeypatch):
     assert probe_all([]) == []
+
+
+def test_probe_all_turns_a_malformed_handle_into_a_row_not_a_crash(monkeypatch, tmp_path):
+    """An ssh handle with no host must become one UNKNOWN row, not empty the
+    listing.
+    """
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", lambda *a, **k: _FakeProc(stdout="RUNNING\n"))
+    _write_handle(tmp_path, "fine", {**_SSH_HANDLE, "launched_at": 1})
+    _write_handle(tmp_path, "broken", {"engine": "ssh", "launched_at": 2})
+    states = {launch.name: launch.state for launch in probe_all(discover(tmp_path))}
+    assert states["fine"].state == RUNNING
+    assert states["broken"].state == UNKNOWN
+    assert "malformed handle" in states["broken"].detail
+
+
+def test_probe_all_turns_a_worker_backend_error_into_a_row(monkeypatch, tmp_path):
+    def unreachable(handle, *, workflow_id=None):
+        raise BackendError("could not query Slurm: down")
+
+    monkeypatch.setattr("shinobi.offload.worker.worker_status", unreachable)
+    _write_handle(tmp_path, new_launch_id(), {**_WORKER, "launched_at": 1})
+    (launch,) = probe_all(discover(tmp_path))
+    assert launch.state.state == UNKNOWN
+    assert "could not query Slurm" in launch.state.detail
+
+
+def test_probe_dispatches_a_worker_pointer_to_worker_status(monkeypatch, tmp_path):
+    seen = []
+
+    def status(handle, *, workflow_id=None):
+        seen.append((handle, workflow_id))
+        return RunState(RUNNING, detail="w")
+
+    monkeypatch.setattr("shinobi.offload.worker.worker_status", status)
+    workflow_id = new_launch_id()
+    _write_handle(tmp_path, workflow_id, {**_WORKER, "workflow_id": workflow_id})
+    launch = find(f"wf:{workflow_id[:8]}", tmp_path)
+    assert tracking.probe(launch).state == RUNNING
+    assert seen == [(launch.handle, workflow_id)]
 
 
 def test_probe_of_an_unknown_engine_says_so(tmp_path):
@@ -714,7 +909,218 @@ def test_a_child_that_floods_stderr_does_not_wedge_the_follow(monkeypatch, tmp_p
     assert any("log line" in line for line in lines), "the line written after the flood never arrived"
 
 
+def test_pointer_path_is_the_workflow_directory_and_refuses_a_non_uuid(tmp_path):
+    workflow_id = new_launch_id()
+    assert tracking.pointer_path(tmp_path, workflow_id) == tmp_path / ".shinobi" / workflow_id / "handle.json"
+    for bad in ("../x", "ABCDEF00-0000-4000-8000-000000000000", "", None):
+        with pytest.raises(ValueError):
+            tracking.pointer_path(tmp_path, bad)
+
+
+# --- following shared-filesystem logs -----------------------------------
+
+
+def _files(root, *names):
+    return lambda: [root / name for name in names]
+
+
+def test_follow_files_tails_each_file_with_its_relative_path(tmp_path):
+    (tmp_path / "a.out").write_text("1\n2\n3\n")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "b.err").write_text("x\n")
+    lines = list(tracking.follow_files(_files(tmp_path, "a.out", "sub/b.err", "absent.out"), root=tmp_path, lines=2, wait=False))
+    assert lines == ["[a.out] 2", "[a.out] 3", "[sub/b.err] x"]
+
+
+def test_follow_files_never_opens_a_symlink_or_fifo(tmp_path):
+    secret = tmp_path / "secret"
+    secret.write_text("do not print\n")
+    (tmp_path / "link.out").symlink_to(secret)
+    os.mkfifo(tmp_path / "pipe.out")
+    assert bounded(lambda: list(tracking.follow_files(_files(tmp_path, "link.out", "pipe.out"), root=tmp_path, wait=False))) == []
+
+
+def test_follow_files_picks_up_a_file_that_appears_later_and_reads_once_more_at_the_end(monkeypatch, tmp_path):
+    monkeypatch.setattr(tracking, "_sleep", lambda seconds: None)
+    clock = iter(range(0, 1000, 10))
+    monkeypatch.setattr(tracking, "_clock", lambda: next(clock))
+    path = tmp_path / "late.out"
+    checks = []
+
+    def state():
+        checks.append(len(checks))
+        if len(checks) == 1:
+            path.write_text("first\n")
+            return RunState(RUNNING)
+        # The run ends with a line nobody has read yet.
+        with path.open("a") as stream:
+            stream.write("last\n")
+        return RunState(FINISHED, exit_code=0)
+
+    lines = list(tracking.follow_files(_files(tmp_path, "late.out"), root=tmp_path, state=state, poll=0))
+    assert lines == ["[late.out] first", "[late.out] last"]
+    assert len(checks) == 2
+
+
+def test_follow_files_rechecks_the_state_at_most_once_per_interval(monkeypatch, tmp_path):
+    now = [0.0]
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += 1.0
+
+    monkeypatch.setattr(tracking, "_sleep", sleep)
+    monkeypatch.setattr(tracking, "_clock", lambda: now[0])
+    calls = []
+
+    def state():
+        calls.append(now[0])
+        return RunState(RUNNING if len(calls) < 3 else FINISHED)
+
+    list(tracking.follow_files(lambda: [], root=tmp_path, state=state, poll=1.0, recheck=5.0))
+    assert calls == [0.0, 5.0, 10.0]
+    assert len(sleeps) == 10
+
+
+def test_follow_files_reads_once_more_after_stop(tmp_path):
+    path = tmp_path / "a.out"
+    path.write_text("one\n")
+    stop = threading.Event()
+    stream = tracking.follow_files(_files(tmp_path, "a.out"), root=tmp_path, stop=stop, state=lambda: RunState(RUNNING), poll=0.01)
+    assert next(stream) == "[a.out] one"
+    with path.open("a") as handle:
+        handle.write("two\n")
+    stop.set()
+    assert list(stream) == ["[a.out] two"]
+
+
+def test_follow_files_ends_with_the_run_even_if_stop_is_given_and_never_set(monkeypatch, tmp_path):
+    """A library caller passes `stop` so it *can* end the follow early, not
+    to take over noticing that the run ended.
+    """
+    now = [0.0]
+    monkeypatch.setattr(tracking, "_clock", lambda: now[0])
+    path = tmp_path / "a.out"
+    path.write_text("one\n")
+    calls = []
+
+    class Stop(threading.Event):
+        def wait(self, timeout=None):
+            now[0] += 1.0
+            assert now[0] < 100, "the follow never ended"
+            return False
+
+    def state():
+        calls.append(now[0])
+        if len(calls) < 3:
+            return RunState(RUNNING)
+        with path.open("a") as handle:
+            handle.write("last\n")
+        return RunState(FINISHED, exit_code=0)
+
+    lines = list(tracking.follow_files(_files(tmp_path, "a.out"), root=tmp_path, stop=Stop(), state=state, recheck=5.0))
+    assert lines == ["[a.out] one", "[a.out] last"]
+    assert calls == [0.0, 5.0, 10.0]
+
+
+def test_follow_files_survives_a_scheduler_that_cannot_be_asked(monkeypatch, tmp_path):
+    monkeypatch.setattr(tracking, "_sleep", lambda seconds: None)
+    answers = [BackendError("down"), RunState(RUNNING), RunState(FINISHED)]
+
+    def state():
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    list(tracking.follow_files(lambda: [], root=tmp_path, state=state, recheck=0.0))
+    assert answers == []
+
+
+def test_follow_dispatches_a_worker_launch_to_follow_worker(monkeypatch, tmp_path):
+    seen = []
+
+    def follow_worker(handle, *, workflow_id=None, lines=40, wait=True, stop=None):
+        seen.append((workflow_id, lines, wait))
+        yield "[write.out] hi"
+
+    monkeypatch.setattr("shinobi.offload.worker.follow_worker", follow_worker)
+    workflow_id = new_launch_id()
+    launch = Launch(name="pipe", handle_path=tmp_path / "h.json", engine="slurm-worker", handle=dict(_WORKER), workflow_id=workflow_id)
+    assert list(tracking.follow(launch, lines=5, wait=False)) == ["[write.out] hi"]
+    assert seen == [(workflow_id, 5, False)]
+
+
 def test_follow_refuses_an_engine_with_no_single_log(tmp_path):
     launch = Launch(name="x", handle_path=tmp_path / "h.json", engine="slurm", handle={"engine": "slurm", "jobs": {}})
     with pytest.raises(BackendError, match="no single log file"):
+        list(tracking.follow(launch))
+
+
+# --- second review round -------------------------------------------------
+
+
+@pytest.mark.parametrize(("lines", "expected"), [(2, 100), (0, 100)])
+def test_follow_files_reads_a_file_that_appears_later_from_its_beginning(monkeypatch, tmp_path, lines, expected):
+    """All of it was written during the follow, so `lines` must not cut it."""
+    monkeypatch.setattr(tracking, "_sleep", lambda seconds: None)
+    (tmp_path / "early.out").write_text("1\n2\n3\n")
+    states = [RunState(RUNNING), RunState(FINISHED)]
+
+    def state():
+        if len(states) == 2:
+            (tmp_path / "late.out").write_text("".join(f"{n}\n" for n in range(100)))
+        return states.pop(0)
+
+    seen = list(tracking.follow_files(_files(tmp_path, "early.out", "late.out"), root=tmp_path, lines=lines, state=state, recheck=0.0))
+    assert len([line for line in seen if line.startswith("[early.out]")]) == lines
+    assert [line for line in seen if line.startswith("[late.out]")] == [f"[late.out] {n}" for n in range(expected)]
+
+
+def test_follow_files_outlasts_a_transient_unknown_but_not_a_lasting_one(monkeypatch, tmp_path):
+    monkeypatch.setattr(tracking, "_sleep", lambda seconds: None)
+    limit = tracking._UNKNOWN_RECHECKS
+    asked = []
+    answers = [UNKNOWN] * (limit - 1) + [RUNNING] + [UNKNOWN] * (limit + 5)
+
+    def state():
+        asked.append(answers[len(asked)])
+        return RunState(asked[-1])
+
+    list(tracking.follow_files(lambda: [], root=tmp_path, state=state, recheck=0.0))
+    assert len(asked) == (limit - 1) + 1 + limit
+
+
+def test_follow_files_escapes_a_hostile_file_name(tmp_path):
+    name = "x\x1b]0;owned\x07.out"
+    (tmp_path / name).write_text("hi\n")
+    (line,) = tracking.follow_files(_files(tmp_path, name), root=tmp_path, wait=False)
+    assert line == "[x\\x1b]0;owned\\x07.out] hi"
+
+
+@pytest.mark.parametrize("stamp", ["9" * 400, "-" + "9" * 400, "1e999", "-1e999", "NaN", "-5", "true", '"soon"'])
+def test_an_unusable_launch_time_falls_back_to_the_files_own(tmp_path, stamp):
+    path = tmp_path / ".shinobi" / "odd" / "handle.json"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"engine": "slurm", "jobs": {"a": "1"}, "launched_at": %s}' % stamp)
+    (launch,) = discover(tmp_path)
+    assert launch.launched_at == path.stat().st_mtime
+
+
+@pytest.mark.parametrize("field", ["host", "path", "pid", "exit_file"])
+@pytest.mark.parametrize("value", [5, None, "", ["x"]])
+def test_probe_ssh_of_a_mistyped_field_is_unknown_without_any_ssh(monkeypatch, field, value):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("no ssh for a malformed handle")
+
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", forbidden)
+    state = tracking.probe_ssh({**_SSH_HANDLE, field: value})
+    assert state.state == UNKNOWN
+    assert "malformed handle" in state.detail and repr(field) in state.detail
+
+
+def test_follow_of_an_ssh_handle_without_a_usable_host_is_refused(tmp_path):
+    launch = Launch(name="x", handle_path=tmp_path / "h.json", engine="ssh", handle={**_SSH_HANDLE, "log_file": "run.log", "host": None})
+    with pytest.raises(BackendError, match="malformed handle"):
         list(tracking.follow(launch))

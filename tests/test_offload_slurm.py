@@ -7,7 +7,8 @@ from pydantic import BaseModel
 from shinobi.exceptions import BackendError
 from shinobi.graph import RecipeNotOffloadableError
 from shinobi.offload import OffloadCompileError, compile_slurm, status_slurm, submit_slurm
-from shinobi.offload.slurm import MutationOrder
+from shinobi.backends.slurm_script import slurm_state_name
+from shinobi.offload.slurm import MutationOrder, query_job_states
 from shinobi.resources import Resources
 from shinobi.steps.schema import Cab, InputRef, Mutability, OutputRef, ParamMeta, Recipe, Scope, StepRef, path_accesses
 
@@ -226,6 +227,137 @@ def test_status_slurm_reports_unknown_for_missing_job(monkeypatch):
         lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout="", stderr=""),
     )
     assert status_slurm({"step": "42"}) == {"step": "UNKNOWN"}
+
+
+def _scheduler(monkeypatch, *, sacct=None, squeue=None):
+    """Fake sacct/squeue. Each is (returncode, stdout), an exception to
+    raise, or None to fail the test if that command runs.
+    """
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        answer = {"sacct": sacct, "squeue": squeue}[argv[0]]
+        if answer is None:
+            raise AssertionError(f"{argv[0]} must not run")
+        if isinstance(answer, BaseException):
+            raise answer
+        code, out = answer
+        return subprocess.CompletedProcess(argv, code, stdout=out, stderr="" if code == 0 else f"{argv[0]} broke")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return calls
+
+
+def test_query_job_states_asks_sacct_once_for_every_job(monkeypatch):
+    calls = _scheduler(monkeypatch, sacct=(0, "1|COMPLETED\n1.batch|COMPLETED\n2.extern|RUNNING\n2|RUNNING\n3|CANCELLED by 1000\n"))
+    assert query_job_states({"a": "1", "b": "2", "c": "3", "again": "1"}) == {"a": "COMPLETED", "b": "RUNNING", "c": "CANCELLED by 1000", "again": "COMPLETED"}
+    assert calls == [["sacct", "-j", "1,2,3", "--format=JobID,State", "--noheader", "--parsable2"]]
+
+
+def test_query_job_states_asks_squeue_only_for_jobs_accounting_lacks(monkeypatch):
+    calls = _scheduler(monkeypatch, sacct=(0, "1|COMPLETED\n"), squeue=(0, "2|PENDING\n"))
+    assert query_job_states({"a": "1", "b": "2", "c": "3"}) == {"a": "COMPLETED", "b": "PENDING", "c": "UNKNOWN"}
+    assert calls[1] == ["squeue", "--jobs", "2,3", "--noheader", "--format=%i|%T"]
+
+
+def test_query_job_states_reads_an_array_task_row_as_the_job_being_queued(monkeypatch):
+    _scheduler(monkeypatch, sacct=(0, ""), squeue=(0, "70_1|RUNNING\n71_[2-4]|PENDING\n"))
+    assert query_job_states({"a": "70", "b": "71", "c": "7"}) == {"a": "RUNNING", "b": "PENDING", "c": "UNKNOWN"}
+
+
+def test_query_job_states_falls_back_to_squeue_when_sacct_fails(monkeypatch):
+    calls = _scheduler(monkeypatch, sacct=(1, ""), squeue=(0, "5|RUNNING\n"))
+    assert query_job_states({"a": "5", "b": "6"}) == {"a": "RUNNING", "b": "UNKNOWN"}
+    assert calls[1][:3] == ["squeue", "--jobs", "5,6"]
+    _scheduler(monkeypatch, sacct=FileNotFoundError("sacct"), squeue=(0, "5|RUNNING\n"))
+    assert query_job_states({"a": "5"}) == {"a": "RUNNING"}
+
+
+def test_query_job_states_leaves_unknown_when_only_squeue_fails(monkeypatch):
+    _scheduler(monkeypatch, sacct=(0, "1|COMPLETED\n"), squeue=(1, ""))
+    assert query_job_states({"a": "1", "b": "2"}) == {"a": "COMPLETED", "b": "UNKNOWN"}
+
+
+def test_query_job_states_uses_rows_squeue_printed_before_failing(monkeypatch):
+    _scheduler(monkeypatch, sacct=(0, "1|COMPLETED\n"), squeue=(1, "2|RUNNING\n"))
+    assert query_job_states({"a": "1", "b": "2", "c": "3"}) == {"a": "COMPLETED", "b": "RUNNING", "c": "UNKNOWN"}
+    _scheduler(monkeypatch, sacct=(1, ""), squeue=(1, "2|RUNNING\n"))
+    assert query_job_states({"b": "2", "c": "3"}) == {"b": "RUNNING", "c": "UNKNOWN"}
+
+
+@pytest.mark.parametrize("squeue", [(1, ""), (1, "99|RUNNING\n"), FileNotFoundError("squeue")])
+def test_query_job_states_raises_when_neither_command_answers(monkeypatch, squeue):
+    _scheduler(monkeypatch, sacct=(1, ""), squeue=squeue)
+    with pytest.raises(BackendError, match="could not query Slurm"):
+        query_job_states({"a": "1"})
+
+
+@pytest.mark.parametrize("job_id", ["", "1,2", "-j", "1 ", "1\n", "x", "1.batch", "1_2", 7, None])
+def test_query_job_states_refuses_a_bad_id_before_any_command(monkeypatch, job_id):
+    _scheduler(monkeypatch)
+    with pytest.raises(ValueError, match="not Slurm job ids"):
+        query_job_states({"ok": "1", "bad": job_id})
+
+
+def test_query_job_states_of_nothing_runs_nothing(monkeypatch):
+    _scheduler(monkeypatch)
+    assert query_job_states({}) == {}
+
+
+# Terminality is what finalization and ownership release depend on; moving
+# the state vocabulary into one shared module must not change it for any state.
+_TERMINALITY = {
+    "PENDING": False,
+    "RUNNING": False,
+    "CONFIGURING": False,
+    "COMPLETING": False,
+    "REQUEUED": False,
+    "REQUEUED+": False,
+    "RESIZING": False,
+    "SUSPENDED": False,
+    "STOPPED": False,
+    "REQUEUE_HOLD": False,
+    "REQUEUE_FED": False,
+    "RESV_DEL_HOLD": False,
+    "SIGNALING": False,
+    "STAGE_OUT": False,
+    "UNKNOWN": False,
+    "": False,
+    "SOMETHING_NEW": False,
+    "COMPLETED": True,
+    "CANCELLED": True,
+    "CANCELLED by 1000": True,
+    "cancelled+": True,
+    "FAILED": True,
+    "TIMEOUT": True,
+    "NODE_FAIL": True,
+    "OUT_OF_MEMORY": True,
+    "PREEMPTED": True,
+    "BOOT_FAIL": True,
+    "DEADLINE": True,
+    "REVOKED": True,
+    "SPECIAL_EXIT": True,
+}
+
+
+@pytest.mark.parametrize(("state", "terminal"), sorted(_TERMINALITY.items()))
+def test_scheduler_attempt_state_terminality_is_unchanged(state, terminal):
+    from shinobi.offload.worker import _scheduler_attempt_state
+
+    outcome, is_terminal = _scheduler_attempt_state(state)
+    assert is_terminal is terminal
+    if not terminal:
+        # Squeue-only states are now recognised as running; only unrecognised text stays unknown.
+        expected = "unknown" if state in ("UNKNOWN", "", "SOMETHING_NEW") else "running"
+        assert outcome == expected
+
+
+def test_slurm_state_name_normalises_like_the_worker_always_did():
+    assert slurm_state_name(" cancelled by 1000 ") == "CANCELLED"
+    assert slurm_state_name("REQUEUED+") == "REQUEUED"
+    assert slurm_state_name("") == "UNKNOWN"
+    assert slurm_state_name("+") == "UNKNOWN"
 
 
 def _find_script_dir(workdir: Path) -> Path | None:

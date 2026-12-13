@@ -10,6 +10,7 @@ finished.
 from __future__ import annotations
 
 import json
+import os
 import threading
 
 from click.testing import CliRunner
@@ -439,3 +440,242 @@ def test_ambiguity_listing_escapes_handle_names(tmp_path):
     result = CliRunner().invoke(main, ["logs", "abcd", "--workdir", str(tmp_path)])
     assert result.exit_code == 1
     _assert_no_controls(result.output, "\\x1b[31mred\\x9b2J")
+
+
+# --- worker submissions and plain Slurm handles ----------------------------
+
+
+_WORKER_WF = "4444dddd-0000-4000-8000-000000000000"
+
+
+def _write_worker_pointer(base, **extra):
+    path = base / ".shinobi" / _WORKER_WF / "handle.json"
+    path.parent.mkdir(parents=True)
+    record = {
+        "schema_version": 1,
+        "engine": "slurm-worker",
+        "workflow_id": _WORKER_WF,
+        "recipe": "worker-pipe",
+        "submission": f"/shared/submissions/{_WORKER_WF}",
+        "launched_at": 1_650_000_000,
+        "jobs": {},
+    }
+    path.write_text(json.dumps({**record, **extra}))
+    return path
+
+
+def _worker_status(monkeypatch, state):
+    seen = []
+
+    def status(handle, *, workflow_id=None):
+        seen.append(workflow_id)
+        return state
+
+    monkeypatch.setattr("shinobi.offload.worker.worker_status", status)
+    return seen
+
+
+def test_runs_lists_a_worker_submission_by_its_workflow_id(monkeypatch, tmp_path):
+    seen = _worker_status(monkeypatch, tracking.RunState(tracking.RUNNING, detail="write=RUNNING"))
+    path = _write_worker_pointer(tmp_path)
+    table = CliRunner().invoke(main, ["runs", "--workdir", str(tmp_path)])
+    assert table.exit_code == 0, table.output
+    row = next(line for line in table.output.splitlines() if "worker-pipe" in line).split()
+    assert row[:4] == ["wf:4444dddd", "worker-pipe", "(slurm-worker)", "RUNNING"]
+    as_json = CliRunner().invoke(main, ["runs", "--workdir", str(tmp_path), "--json"])
+    (record,) = json.loads(as_json.output)
+    assert record["id"] is None
+    assert record["workflow_id"] == _WORKER_WF
+    assert record["engine"] == "slurm-worker"
+    assert record["handle"] == str(path)
+    assert record["state"] == "RUNNING" and record["detail"] == "write=RUNNING"
+    assert seen == [_WORKER_WF, _WORKER_WF]
+
+
+def test_status_of_a_worker_prints_the_state_and_escaped_detail(monkeypatch, tmp_path):
+    seen = _worker_status(monkeypatch, tracking.RunState(tracking.UNKNOWN, detail="write=\x1b[2JCOMPLETED; run: env x"))
+    _write_worker_pointer(tmp_path)
+    result = CliRunner().invoke(main, ["status", "wf:4444dddd", "--workdir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == ["UNKNOWN", "write=\\x1b[2JCOMPLETED; run: env x"]
+    _assert_no_controls(result.output)
+    assert seen == [_WORKER_WF]
+
+
+def test_status_of_a_submission_from_before_pointers_by_its_directory(monkeypatch, tmp_path):
+    seen = _worker_status(monkeypatch, tracking.RunState(tracking.FINISHED, exit_code=0, detail="write=succeeded"))
+    submission = tmp_path / "submissions" / _WORKER_WF
+    submission.mkdir(parents=True)
+    (submission / "handle.json").write_text(
+        json.dumps({"schema_version": 1, "engine": "slurm-worker", "recipe": "worker-pipe", "submission": str(submission), "jobs": {"write": "1"}})
+    )
+    for ref in (str(submission), str(submission / "handle.json")):
+        result = CliRunner().invoke(main, ["status", ref])
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines() == ["FINISHED (success)", "write=succeeded"]
+    assert seen == [_WORKER_WF, _WORKER_WF]
+
+
+def test_plain_slurm_status_reports_each_job(monkeypatch, tmp_path):
+    monkeypatch.setattr("shinobi.offload.slurm.query_job_states", lambda jobs: dict.fromkeys(jobs, "PENDING"))
+    _write_handle(tmp_path, "pipe", engine="slurm", jobs={"make": "101", "use": "102"})
+    result = CliRunner().invoke(main, ["status", "pipe", "--workdir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == ["make: PENDING", "use: PENDING"]
+
+
+def test_plain_slurm_status_with_a_malformed_handle_is_an_error_not_a_traceback(monkeypatch, tmp_path):
+    def refuse(*args, **kwargs):
+        raise AssertionError("no scheduler command for a malformed handle")
+
+    monkeypatch.setattr("subprocess.run", refuse)
+    for jobs in ({"make": "-j"}, ["101"], {}, None):
+        path = _write_handle(tmp_path, "pipe", engine="slurm", jobs=jobs)
+        result = CliRunner().invoke(main, ["status", str(path)])
+        assert result.exit_code == 1, (jobs, result.output)
+        assert "cannot read handle" in result.output
+        assert "Traceback" not in result.output
+        assert isinstance(result.exception, SystemExit)  # a ClickException, not an escaped error
+
+
+def test_logs_of_a_worker_print_lines_prefixed_with_their_file(monkeypatch, tmp_path):
+    _worker_status(monkeypatch, tracking.RunState(tracking.RUNNING))
+    seen = []
+
+    def follow_worker(handle, *, workflow_id=None, lines=40, wait=True, stop=None):
+        seen.append((workflow_id, wait))
+        yield "[write.out] hello"
+        yield "[finalize.err] done"
+
+    monkeypatch.setattr("shinobi.offload.worker.follow_worker", follow_worker)
+    _write_worker_pointer(tmp_path)
+    result = CliRunner().invoke(main, ["logs", "wf:4444", "--workdir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert "[write.out] hello" in result.output
+    assert "[finalize.err] done" in result.output
+    assert seen == [(_WORKER_WF, False)]
+
+
+def test_logs_follow_of_a_worker_ends_itself_without_a_second_watcher(monkeypatch, tmp_path):
+    """The follower checks the run, so the CLI must not poll it as well, and
+    lines written as the run ends must still be shown.
+    """
+    from shinobi.offload import worker
+
+    log = tmp_path / "write.out"
+    log.write_text("one\n")
+    probes = []
+
+    def status(handle, *, workflow_id=None):
+        probes.append(threading.current_thread())
+        if len(probes) < 3:
+            return tracking.RunState(tracking.RUNNING)
+        if len(probes) == 3:
+            with log.open("a") as stream:
+                stream.write("last\n")
+        return tracking.RunState(tracking.FINISHED, exit_code=0)
+
+    passes = []
+
+    def paths():
+        passes.append(1)
+        assert len(passes) < 1000, "the follow never noticed that the run ended"
+        return [log]
+
+    def follow_worker(handle, *, workflow_id=None, lines=40, wait=True, stop=None):
+        return tracking.follow_files(paths, root=tmp_path, lines=lines, wait=wait, stop=stop, state=lambda: worker.worker_status(handle), poll=0.01, recheck=0.05)
+
+    monkeypatch.setattr(worker, "worker_status", status)
+    monkeypatch.setattr(worker, "follow_worker", follow_worker)
+    started = []
+    thread = threading.Thread
+    monkeypatch.setattr(threading, "Thread", lambda *args, **kwargs: started.append(kwargs) or thread(*args, **kwargs))
+    _write_worker_pointer(tmp_path)
+    result = CliRunner().invoke(main, ["logs", "wf:4444", "--follow", "--workdir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert "[write.out] one" in result.output and "[write.out] last" in result.output
+    assert "FINISHED (0)" in result.output
+    assert started == []
+    # Header, two checks while following, and the final state.
+    assert len(probes) == 4
+
+
+def test_status_follows_a_symlink_the_operator_made_to_a_handle(monkeypatch, tmp_path):
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", lambda *a, **k: _FakeProc(stdout="RUNNING\n"))
+    link = tmp_path / "my-run.json"
+    link.symlink_to(_write_handle(tmp_path, "pipe"))
+    result = CliRunner().invoke(main, ["status", str(link)])
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == "RUNNING"
+
+
+def test_status_of_a_planted_fifo_is_an_error_not_a_hang(tmp_path):
+    from tests._bounded import bounded
+
+    (tmp_path / "planted").mkdir()
+    fifo = tmp_path / "planted" / "handle.json"
+    os.mkfifo(fifo)
+    for ref in (fifo, fifo.parent):
+        result = bounded(lambda ref=ref: CliRunner().invoke(main, ["status", str(ref), "--workdir", str(tmp_path)]))
+        assert result.exit_code == 1
+        assert "cannot read handle" in result.output
+
+
+def test_runs_lists_every_launch_beside_hostile_handles(monkeypatch, tmp_path):
+    """Each of these once ended the whole listing with a traceback."""
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", lambda *a, **k: _FakeProc(stdout="RUNNING\n"))
+    _write_handle(tmp_path, "good")
+    hostile = {
+        "path": '{"engine": "ssh", "host": "h", "path": 5, "pid": "1", "exit_file": "e"}',
+        "huge-time": '{"engine": "ssh", "host": "h", "path": "/p", "pid": "1", "exit_file": "e", "launched_at": %s}' % ("9" * 400),
+        "infinite": '{"engine": "ssh", "host": "h", "path": "/p", "pid": "1", "exit_file": "e", "launched_at": -1e999}',
+        "surrogate": '{"engine": "slurm-worker", "recipe": "\\ud800"}',
+    }
+    for name, text in hostile.items():
+        (tmp_path / ".shinobi" / name).mkdir()
+        (tmp_path / ".shinobi" / name / "handle.json").write_text(text)
+    for extra in ([], ["--no-probe"], ["--json"]):
+        result = CliRunner().invoke(main, ["runs", "--workdir", str(tmp_path), *extra])
+        assert result.exit_code == 0, (extra, result.exception)
+        assert "good" in result.output
+    table = CliRunner().invoke(main, ["runs", "--workdir", str(tmp_path)]).output
+    assert "5 launches" in table
+    assert "\\ud800" in table
+
+
+def test_status_of_a_malformed_ssh_handle_says_so(tmp_path):
+    path = tmp_path / "handle.json"
+    path.write_text('{"engine": "ssh", "host": "h"}')
+    result = CliRunner().invoke(main, ["status", str(path)])
+    assert result.exit_code == 0, result.exception
+    assert "UNKNOWN" in result.output and "malformed handle" in result.output
+
+
+def test_logs_follow_of_an_unknown_run_does_not_claim_it_finished(monkeypatch, tmp_path):
+    _worker_status(monkeypatch, tracking.RunState(tracking.UNKNOWN, detail="incomplete"))
+    monkeypatch.setattr("shinobi.offload.worker.follow_worker", lambda *args, **kwargs: (line for line in ["[write.out] hi"]))
+    _write_worker_pointer(tmp_path)
+    result = CliRunner().invoke(main, ["logs", "wf:4444", "--follow", "--workdir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert "finished" not in result.output
+    assert "state is unknown" in result.output
+
+
+def test_logs_follow_reports_an_unreachable_scheduler_at_the_end_without_a_traceback(monkeypatch, tmp_path):
+    from shinobi.exceptions import BackendError
+
+    answers = [tracking.RunState(tracking.RUNNING)]
+
+    def status(handle, *, workflow_id=None):
+        if answers:
+            return answers.pop()
+        raise BackendError("could not query Slurm: down")
+
+    monkeypatch.setattr("shinobi.offload.worker.worker_status", status)
+    monkeypatch.setattr("shinobi.offload.worker.follow_worker", lambda *args, **kwargs: (line for line in ["[write.out] hi"]))
+    _write_worker_pointer(tmp_path)
+    result = CliRunner().invoke(main, ["logs", "wf:4444", "--follow", "--workdir", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "[write.out] hi" in result.output
+    assert "could not query Slurm" in result.output
+    assert isinstance(result.exception, SystemExit)

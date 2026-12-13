@@ -431,6 +431,12 @@ the plan. Tool backends come from the frozen recipe and AppConfig; this route
 supports native and Apptainer execution. See :doc:`offloading` for the complete
 noise-comparison example and current monitoring limits.
 
+``--worker --submit`` stages an immutable worker submission and publishes a
+pointer to it at ``.shinobi/<workflow-id>/handle.json`` before the first
+``sbatch``, so ``ninja runs`` lists it (as ``wf:<first eight>``) even if the
+submitting process dies part-way. The command ends with a ``track:`` line
+giving the ``ninja status wf:...`` to type.
+
 .. _ninja-clean:
 
 ``ninja clean`` -- remove runtime artifacts
@@ -454,6 +460,10 @@ reusable dataset states are never a ``ninja clean`` target. ``--launches`` also
 skips, with a message, any launch dir that holds a staged submission record
 (``bundle.json``, ``submission.json``, ``execution.json``, ``mixed.json``,
 ``submission-claim.json``, ``launch.json`` or ``jobs/``) rather than delete it.
+A mixed or worker submission's pointer directory holds only its handle, so
+``--launches`` removes the pointer -- the submission then drops out of
+``ninja runs`` -- but never the submission it points to, which stays readable
+by path.
 
 Cache cleanup resets the manifest and mutation journal while holding their
 exclusive transaction locks, removes snapshot payloads, and deliberately keeps
@@ -487,6 +497,30 @@ than the current directory:
     $ ninja status /scratch/.shinobi/0b7c2f1e-5d8a-4c1b-9e3f-2a6d4b8c1e07/handle.json
     $ ninja status pipe          # the newest launch named pipe
     $ ninja status 0b7c2f1e      # one launch, by id prefix
+    $ ninja status wf:9d41a7c3   # a mixed or worker submission
+
+What it prints depends on the route:
+
+- ``--remote``: one line, ``RUNNING``, ``FINISHED (success)``,
+  ``FINISHED (exit N)`` or ``UNKNOWN``.
+- plain ``compile --submit``: one ``step: STATE`` line per job, as Slurm
+  reports it.
+- mixed and worker submissions: the aggregate state on one line and the
+  per-job or per-step detail on the next. A worker submission is
+  ``FINISHED`` only once its finalizer has published ``finalization.json``,
+  and then it needs no scheduler query; until then it is ``RUNNING`` while any
+  job (or the finalizer) is queued or running, and otherwise ``UNKNOWN`` with
+  a hint saying what is missing: jobs the submitter never recorded, a job for
+  which Slurm reports no recognised terminal state, or the exact finalize
+  command to run. Another user's worker submission is ``UNKNOWN`` because its
+  records are readable only by their owner.
+
+``ninja status`` only observes: it never finalizes a submission, releases
+workspace ownership or writes anything. A worker submission from before
+pointers existed is read by giving its submission directory (or its
+``handle.json``) as RUN. Handle fields are validated before use: a malformed
+plain Slurm handle is reported as an error, and any other as ``UNKNOWN`` with
+the reason, without contacting a host or the scheduler.
 
 .. _cli-runs:
 
@@ -496,7 +530,8 @@ than the current directory:
 The plural form of ``ninja status``. Every launch writes its own handle to
 ``.shinobi/<launch-id>/handle.json``; this reads all of them, including
 handles written by older releases under ``.shinobi/<name>/``, and asks each
-engine what became of its run:
+engine what became of its run. That includes mixed and worker submissions,
+through their pointers:
 
 .. code-block:: console
 
@@ -512,24 +547,30 @@ engine what became of its run:
 
 Every relaunch keeps its own row. ``ID`` is the first eight characters of the
 launch id, which ``ninja status`` and ``ninja logs`` accept; ``-`` marks a
-handle from before launch ids existed. A mixed submission has no launch id and
-shows ``wf:`` and the start of its workflow id instead, which both commands
-accept as shown (``wf:`` matches workflow ids only) or without the ``wf:``. A
-name typed to either command means its newest launch.
+handle from before launch ids existed. A mixed or worker submission has no
+launch id and shows ``wf:`` and the start of its workflow id instead, which
+both commands accept as shown (``wf:`` matches workflow ids only) or without
+the ``wf:``. A name typed to either command means its newest launch.
 
 ``ELAPSED`` measures a running job to now and a finished one to when it
 finished, so the number for a completed run stops growing.
 
 Nothing is cached and nothing runs in the background: the states are
-reconstructed on every invocation, one ssh round trip per launch, issued
-concurrently. A listing from a laptop that has been asleep for two days is as
-accurate as one issued a second after launch. A host that cannot be reached
-becomes an ``UNKNOWN`` row carrying the reason rather than emptying the table.
+reconstructed on every invocation, one round trip per launch, issued
+concurrently -- an ssh round trip for a ``--remote`` launch, and a local
+``sacct``/``squeue`` query (one of each at most) for a Slurm one, so Slurm
+rows need ``ninja runs`` to be run where the scheduler commands work. A
+listing from a laptop that has been asleep for two days is as accurate as one
+issued a second after launch. A Slurm job that neither ``sacct`` nor
+``squeue`` accounts for makes its row ``UNKNOWN``, never ``FINISHED``. A
+host or scheduler that cannot be reached, or a handle whose fields are
+malformed, becomes an ``UNKNOWN`` row carrying the reason rather than
+emptying the table.
 
 ``--no-probe`` lists the handles without contacting anything, for when there
 is no route to the cluster. ``--json`` emits the same listing as structured
 records, including the full launch ``id`` (``null`` for an older handle or a
-mixed submission), a mixed submission's ``workflow_id`` (otherwise ``null``), the
+mixed or worker submission), a submission's ``workflow_id`` (otherwise ``null``), the
 ``detail`` behind an ``UNKNOWN`` and the per-job Slurm states behind an
 aggregated row. ``--workdir`` looks somewhere other than the
 current directory.
@@ -559,16 +600,26 @@ what ``tail -f`` gives you: a finished run's log does not close, it simply
 goes quiet, which is indistinguishable from a slow step -- so ``--follow``
 polls the run's completion separately and ends the stream itself.
 ``--follow`` on a run that has *already* finished prints its tail and returns
-rather than waiting on a file nobody will write to again. ``Ctrl-C`` detaches;
-the remote run keeps going.
+rather than waiting on a file nobody will write to again, and so does one on
+a run whose state is ``UNKNOWN``, which it says. ``Ctrl-C`` detaches; the
+run keeps going.
 
 ``-n/--lines`` (default 40) sets how much existing log to show before
 following, so joining a run in progress gives you context rather than an
 empty screen.
 
-Slurm-submitted workflows have no single log to follow -- their output is
-per-job, wherever the batch script put it -- so ``ninja logs`` reports that
-rather than guessing. ``ninja runs`` still tracks them.
+Mixed and worker submissions keep their logs on the shared filesystem under
+the submission directory, and ``ninja logs`` reads them there rather than over
+ssh, prefixing each line with the file it came from (``[write.out] ...``). A
+worker submission's files are exactly ``logs/<step>.out``/``.err`` for each
+planned step and ``logs/finalize.out``/``.err``; a mixed submission's are
+everything under its ``logs/``. Files that appear while following are shown
+from their first line. Because a brief scheduler outage or slow accounting
+also reads as ``UNKNOWN``, following one of these submissions ends on that
+state only once it has lasted about half a minute, and goes on for as long as
+the scheduler cannot be reached at all. A plain ``compile --submit`` workflow has no single log to follow
+-- its output is per-job, under its launch directory -- so ``ninja logs``
+reports that rather than guessing. ``ninja runs`` still tracks it.
 
 ``ninja version`` -- print the version
 --------------------------------------

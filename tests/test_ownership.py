@@ -457,6 +457,11 @@ def test_slurm_reconcile_refuses_uncertain_and_live_then_releases_terminal(tmp_p
     with pytest.raises(WorkspaceOwnershipError, match="ownership is live"):
         reconcile_ownership(tmp_path)
 
+    # A held requeue is queued work, not an unknown: the shared Slurm state
+    # vocabulary makes it live rather than merely uncertain.
+    monkeypatch.setattr("shinobi.offload.slurm.status_slurm", lambda jobs: dict.fromkeys(jobs, "REQUEUE_HOLD"))
+    assert inspect_ownership(tmp_path).liveness == "live"
+
     monkeypatch.setattr("shinobi.offload.slurm.status_slurm", lambda jobs: dict.fromkeys(jobs, "CANCELLED"))
     assert inspect_ownership(tmp_path).liveness == "uncertain"
     with pytest.raises(WorkspaceOwnershipError, match="ownership is uncertain"):

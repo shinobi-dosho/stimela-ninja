@@ -15,16 +15,21 @@ import importlib
 import logging
 import os
 import platform
+import shlex
 import sys
+import threading
+import time
 import traceback
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid5
 
 from pydantic import Field, model_serializer, model_validator
 
 from shinobi import __version__
+from shinobi.backends.slurm_script import SLURM_ACTIVE_STATES, SLURM_FAILED_STATES, is_slurm_job_id, safe_slurm_name, slurm_state_name
 from shinobi.cache import ExecutionIdentity, get_cache_manifest, resolve_input_keys
 from shinobi.config import AppConfig
 from shinobi.dataset_access import DatasetFallback, ResolvedDatasetAccess
@@ -46,11 +51,14 @@ from shinobi.ownership import WorkspaceAccess
 from shinobi.provenance import RunManifest, build_manifest
 from shinobi.results import StepResult
 from shinobi.snapshots import faults, mutation_paths, reconcile
-from shinobi.storage import SharedFileLock
+from shinobi.storage import SharedFileLock, read_regular_file
 from shinobi.steps.dispatch import _dispatch, _prepare_inputs
 from shinobi.steps.loops import passthrough_result, should_skip
 from shinobi.steps.pyfunc import PystepCallable, _make_adapter
 from shinobi.steps.schema import InputRef, OutputRef, Scope, StepRef, declared_output_dirs
+
+if TYPE_CHECKING:
+    from shinobi.offload.tracking import RunState
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +263,69 @@ class WorkerHandleRecord(WireModel):
     submission: str
     jobs: dict[str, str]
     finalizer: str | None = None
+
+
+class WorkerPointer(WireModel):
+    """The discoverable pointer to a worker submission, published at
+    `tracking.pointer_path(<workspace>, workflow_id)` before the first
+    `sbatch`, so `ninja runs` lists the submission even if the submitter
+    dies part-way.
+
+    It names the submission and nothing more: state always comes from the
+    submission's own records (`worker_status`). `jobs` is always empty; it
+    is present only so an older `ninja status <pointer>`, which indexes
+    `jobs` for every `slurm-worker` handle, does not fail on it.
+    """
+
+    schema_version: Literal[1] = 1
+    engine: Literal["slurm-worker"] = "slurm-worker"
+    workflow_id: UUID
+    recipe: str
+    submission: str
+    launched_at: float = Field(default_factory=time.time)
+    jobs: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _checked(self) -> "WorkerPointer":
+        if not Path(self.submission).is_absolute():
+            raise ValueError("a worker pointer's submission must be an absolute path")
+        if self.jobs:
+            raise ValueError("a worker pointer records no jobs; they live in the submission")
+        return self
+
+
+def finalizer_argv(worker: WorkerEnvironment, submission_dir: Path) -> list[str]:
+    """The exec-form argv that finalizes `submission_dir` with its staged
+    worker: the command the detached finalizer job runs, and the one
+    `worker_status` suggests when no finalization has been published. One
+    definition, so the two cannot drift.
+    """
+    return ["env", f"PYTHONPATH={worker.source}", worker.python, "-m", "shinobi.offload.worker", "finalize", "--submission", str(submission_dir)]
+
+
+def checked_job_records(jobs: Iterable[SubmittedJob], *, workflow_id: UUID, bundle_digest: str, attempts: Iterable[PlannedAttempt]) -> dict[str, SubmittedJob]:
+    """Accepted-job records keyed by planned step, after checking each one
+    belongs to this workflow: its identity, at most one record per step, no
+    unplanned step, the planned attempt id, and a plain numeric Slurm job
+    id. Raises `ValueError` on the first record that fails.
+
+    Shared by ownership reconciliation and `worker_status`, which read the
+    same `jobs/*.json` evidence and must reject the same forgeries.
+    """
+    jobs = list(jobs)
+    planned = {attempt.step_path: attempt for attempt in attempts}
+    if any(job.workflow_id != workflow_id or job.bundle_digest != bundle_digest for job in jobs):
+        raise ValueError(f"a submitted-job record does not belong to workflow {workflow_id}")
+    recorded = {job.step_path: job for job in jobs}
+    if len(recorded) != len(jobs):
+        raise ValueError("submission has duplicate scheduler records for one planned step")
+    if recorded.keys() - planned.keys():
+        raise ValueError("submission has scheduler records for an unplanned step")
+    if any(job.attempt_id != planned[name].attempt_id for name, job in recorded.items()):
+        raise ValueError("a submitted-job record has the wrong planned attempt identity")
+    if any(not is_slurm_job_id(job.job_id) for job in jobs):
+        raise ValueError("a submitted-job record does not hold a Slurm job id")
+    return recorded
 
 
 class FinalizedStep(WireModel):
@@ -1170,25 +1241,15 @@ def _write_or_read(
 
 def _scheduler_attempt_state(state: str) -> tuple[str, bool]:
     """Map volatile Slurm text to a typed observation and terminality."""
-    normalized = (state.strip().upper().split() or ["UNKNOWN"])[0].split("+")[0]
+    normalized = slurm_state_name(state)
     if normalized.startswith("CANCELLED"):
         return "cancelled", True
-    if normalized in {
-        "FAILED",
-        "TIMEOUT",
-        "NODE_FAIL",
-        "OUT_OF_MEMORY",
-        "PREEMPTED",
-        "BOOT_FAIL",
-        "DEADLINE",
-        "REVOKED",
-        "SPECIAL_EXIT",
-    }:
+    if normalized in SLURM_FAILED_STATES:
         return "failed", True
     if normalized == "COMPLETED":
         # Scheduler success is never a Shinobi commit.
         return "unknown", True
-    if normalized in {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "REQUEUED", "RESIZING", "SUSPENDED", "STOPPED"}:
+    if normalized in SLURM_ACTIVE_STATES:
         return "running", False
     return "unknown", False
 
@@ -1495,6 +1556,207 @@ def finalize_submission(submission_dir: Path) -> Finalization:
                 logger.warning("not releasing workspace ownership held by newer workflow %s", owner.workflow_id)
         _write_or_read(finalization_path, finalization)
     return finalization
+
+
+# The largest submission record status will read. `execution.json` is the big
+# one: it lists every planned attempt and every declared path access, at a few
+# hundred bytes each, so this allows a plan with well over a hundred thousand
+# entries. Exceeding it only makes the status `UNKNOWN`; the run is unaffected.
+MAX_STATUS_RECORD_BYTES = 64 * 1024**2
+
+
+def _status_record(path: Path) -> tuple[bytes, os.stat_result]:
+    """One submission record as status reads it, and the stat of that file.
+
+    Records are published as regular files by a hard link, so a symlink is
+    refused along with a FIFO, a device or an oversized file: none can hang
+    or redirect a listing. A missing record stays `FileNotFoundError`.
+    """
+    return read_regular_file(path, limit=MAX_STATUS_RECORD_BYTES)
+
+
+def _job_record_paths(directory: Path) -> list[Path]:
+    """The `jobs/*.json` records, empty only if `jobs/` does not exist. Not
+    `glob`, which reports a directory it may not list as an empty one, and
+    so would turn missing permission into a missing submission.
+    """
+    try:
+        return sorted(path for path in (directory / "jobs").iterdir() if path.suffix == ".json")
+    except FileNotFoundError:
+        return []
+
+
+def _status_identity(handle: Mapping[str, Any], workflow_id: str | None) -> tuple[Path, Submission, ExecutionPlan]:
+    """The submission a worker handle points at, after checking it is the
+    one the handle claims: an absolute directory named by a canonical
+    workflow UUID that agrees with the pointer's recorded `workflow_id`,
+    the caller's `workflow_id`, `submission.json` and `execution.json`.
+
+    Raises `ValueError` (or `OSError` for an unreadable record). Reads only
+    `submission.json` and `execution.json`, never the bundle.
+    """
+    from shinobi.offload.tracking import is_launch_id
+
+    raw = handle.get("submission")
+    if not isinstance(raw, str) or not Path(raw).is_absolute():
+        raise ValueError(f"malformed handle: 'submission' must be an absolute path, got {raw!r}")
+    directory = Path(raw)
+    name = directory.name
+    if not is_launch_id(name):
+        raise ValueError(f"malformed handle: submission directory {name!r} is not a workflow id")
+    for label, claimed in (("the handle", handle.get("workflow_id")), ("the run reference", workflow_id)):
+        if claimed is not None and claimed != name:
+            raise ValueError(f"{label} names workflow {claimed!r}, but the submission is {name}")
+    submission = Submission.model_validate_json(_status_record(directory / "submission.json")[0])
+    if str(submission.workflow_id) != name:
+        raise ValueError(f"submission.json records workflow {submission.workflow_id}, not {name}")
+    plan = ExecutionPlan.model_validate_json(_status_record(directory / "execution.json")[0])
+    if (plan.workflow_id, plan.bundle_digest) != (submission.workflow_id, submission.bundle_digest):
+        raise ValueError("execution.json does not belong to the submission's workflow")
+    return directory, submission, plan
+
+
+def worker_status(handle: Mapping[str, Any], *, workflow_id: str | None = None) -> RunState:
+    """What became of a worker submission, observed and never acted on.
+
+    `handle` is a worker pointer or a submission's own `handle.json`;
+    `workflow_id` is the identity the handle was found under, if any. The
+    published `finalization.json` is the only source of `FINISHED`: with it
+    the answer needs no scheduler. Without it, the accepted-job and
+    finalizer records are queried once (`query_job_states`): any job still
+    active is `RUNNING`, and otherwise the state is `UNKNOWN` with a hint
+    saying what is missing -- a part-way submission, a job with no terminal
+    state in accounting, or a finalization nobody has published.
+
+    Reads only `submission.json`, `execution.json`, `jobs/*.json`,
+    `finalizer-job.json` and `finalization.json`; never the bundle, and
+    never finalizes, releases ownership or writes anything. A record that
+    does not belong to this workflow, will not parse, is not a regular file
+    or may not be read by this user is `UNKNOWN` with the reason. Only an
+    unreachable scheduler raises (`BackendError`).
+    """
+    from shinobi.offload.slurm import query_job_states
+    from shinobi.offload.tracking import FINISHED, RUNNING, UNKNOWN, RunState
+
+    try:
+        directory, submission, plan = _status_identity(handle, workflow_id)
+        identity = (submission.workflow_id, submission.bundle_digest)
+        try:
+            published = _status_record(directory / "finalization.json")
+        except FileNotFoundError:
+            published = None
+        if published is not None:
+            payload, info = published
+            final = Finalization.model_validate_json(payload)
+            if (final.workflow_id, final.bundle_digest) != identity:
+                return RunState(UNKNOWN, detail=f"finalization.json does not belong to workflow {submission.workflow_id}")
+            return RunState(
+                FINISHED,
+                exit_code=0 if final.complete else 1,
+                detail=", ".join(f"{step.step_path}={step.state}" for step in final.steps),
+                finished_at=info.st_mtime,
+            )
+        jobs = checked_job_records(
+            (SubmittedJob.model_validate_json(_status_record(path)[0]) for path in _job_record_paths(directory)),
+            workflow_id=submission.workflow_id,
+            bundle_digest=submission.bundle_digest,
+            attempts=plan.attempts,
+        )
+        finalizer = None
+        try:
+            finalizer = SubmittedFinalizer.model_validate_json(_status_record(directory / "finalizer-job.json")[0])
+        except FileNotFoundError:
+            pass
+        if finalizer is not None:
+            if (finalizer.workflow_id, finalizer.bundle_digest) != identity:
+                raise ValueError(f"finalizer-job.json does not belong to workflow {submission.workflow_id}")
+            if not is_slurm_job_id(finalizer.job_id):
+                raise ValueError("finalizer-job.json does not hold a Slurm job id")
+    except PermissionError as exc:
+        # The pointer is readable by others, the records are not.
+        return RunState(UNKNOWN, detail=f"the submission's records are not readable by this user, so its state cannot be shown: {exc}")
+    except (OSError, ValueError) as exc:
+        return RunState(UNKNOWN, detail=str(exc))
+
+    queried = {f"step {name}": job.job_id for name, job in jobs.items()}
+    if finalizer is not None:
+        queried["finalizer"] = finalizer.job_id
+    states = query_job_states(queried) if queried else {}
+    step_states = {attempt.step_path: states.get(f"step {attempt.step_path}") for attempt in plan.attempts}
+    finalizer_state = states.get("finalizer")
+    shown = [f"{name}={state if state is not None else 'no job record'}" for name, state in step_states.items()]
+    shown.append(f"finalize={finalizer_state if finalizer_state is not None else 'no job record'}")
+    detail = ", ".join(shown)
+    observed = [state for state in (*step_states.values(), finalizer_state) if state is not None]
+    if any(slurm_state_name(state) in SLURM_ACTIVE_STATES for state in observed):
+        return RunState(RUNNING, detail=detail)
+    missing = [name for name, state in step_states.items() if state is None]
+    # Finalization settles a step on the same terminality rule, so a state it
+    # would not accept -- unreported or simply unfamiliar -- must not be
+    # answered with "run finalize".
+    unsettled = [f"{name} ({state})" for name, state in step_states.items() if state is not None and not _scheduler_attempt_state(state)[1]]
+    if missing:
+        hint = (
+            f"incomplete submission: {len(missing)} of {len(plan.attempts)} planned job(s) have no durable scheduler record; the submitter may "
+            "still be submitting them, so check that first. If it stopped part-way, look for the workflow's jobs, named after its steps, with "
+            "squeue/sacct and cancel any that remain"
+        )
+        if plan.ownership_required:
+            workdir = shlex.quote(plan.ownership_workspace or str(directory))
+            hint += (
+                f", then `ninja workspace inspect --workdir {workdir} --workflow-id {submission.workflow_id}` and, once nothing is left running, "
+                f"`ninja workspace release --workdir {workdir} --workflow-id {submission.workflow_id} --force`"
+            )
+    elif unsettled:
+        hint = f"Slurm reports no recognised terminal state for {', '.join(unsettled)}; accounting must report one for every step before finalizing"
+    else:
+        hint = f"finalization.json not published; run: {shlex.join(finalizer_argv(plan.worker, directory))}"
+    return RunState(UNKNOWN, detail=f"{detail}; {hint}")
+
+
+def follow_worker(
+    handle: Mapping[str, Any],
+    *,
+    workflow_id: str | None = None,
+    lines: int = 40,
+    wait: bool = True,
+    stop: threading.Event | None = None,
+) -> Iterator[str]:
+    """Stream a worker submission's Slurm logs from the shared filesystem.
+
+    The files are exactly `logs/<step>.out` and `logs/<step>.err` for each
+    planned step, then `logs/finalize.out` and `logs/finalize.err` -- the
+    paths the compiled scripts write. Nothing is globbed, and a step whose
+    recorded name is not a safe Slurm name is skipped, never opened. Ends
+    as `tracking.follow_files` does, with `worker_status` as its liveness
+    check. Raises `BackendError` when the handle does not identify a
+    submission.
+    """
+    from shinobi.exceptions import BackendError
+    from shinobi.offload.tracking import follow_files
+
+    try:
+        directory, _submission, plan = _status_identity(handle, workflow_id)
+    except (OSError, ValueError) as exc:
+        raise BackendError(f"cannot follow worker submission: {exc}") from None
+    logs = directory / "logs"
+    names: list[str] = []
+    for attempt in plan.attempts:
+        try:
+            safe_slurm_name(attempt.step_path, "step name")
+        except ValueError:
+            continue
+        if "\n" not in attempt.step_path:  # `$` in the shared pattern also matches before a final newline
+            names.append(attempt.step_path)
+    paths = list(dict.fromkeys(logs / f"{name}{suffix}" for name in (*names, "finalize") for suffix in (".out", ".err")))
+    yield from follow_files(
+        lambda: paths,
+        root=logs,
+        lines=lines,
+        wait=wait,
+        stop=stop,
+        state=lambda: worker_status(handle, workflow_id=workflow_id),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -557,10 +557,24 @@ active owner before every allocation touches data. A missing marker and an old
 queued job after operator release both fail closed. This
 storage ownership is separate from cache/snapshot metadata synchronization.
 
-Submission writes one immutable job-id record immediately after every
-successful ``sbatch`` call and writes ``handle.json`` even when a later
-submission fails. This makes accepted jobs recoverable and discoverable after
-a partial handoff. Scientific jobs use ``afterok`` dependencies and ask
+Before its first ``sbatch`` call, and before it takes workspace ownership,
+submission publishes a pointer at ``<workspace>/.shinobi/<workflow-id>/handle.json``
+(engine ``slurm-worker``, recording the workflow id, recipe and absolute
+submission directory), so ``ninja runs`` lists the submission even if the
+submitting process dies part-way. If the pointer cannot be published, or
+ownership cannot be acquired, the one-shot submission claim and the pointer
+are withdrawn and nothing is submitted. A later failure before any ``sbatch``
+ran, including one because the host has no ``sbatch``, withdraws both too, so
+the workflow can be submitted again, unless workspace ownership is held: that
+lease is not released automatically, and the pointer stays because its status
+names the owning workspace and the release command. Once an ``sbatch`` has run
+both always stay. A submission root of
+``<workspace>/.shinobi`` itself is refused, since the submission's own
+``handle.json`` would then be the pointer. Submission then writes one
+immutable job-id record immediately after every successful ``sbatch`` call
+and writes the submission's ``handle.json`` even when a later submission
+fails. This makes accepted jobs recoverable and discoverable after a partial
+handoff. Scientific jobs use ``afterok`` dependencies and ask
 Slurm to terminate impossible dependencies. An ``afterany`` finalizer reads
 the durable job/attempt records, queries accounting, and writes steps in
 declaration order. A missing final worker record is ``unknown`` even when
@@ -615,8 +629,32 @@ Then compile and detach from a shared checkout, for example::
       --code-root /data/src
 
 The resulting handle is sufficient after the submitting shell exits. Use
-``ninja status HANDLE`` for a fresh scheduler view. The detached ``afterany``
-finalizer writes ``finalization.json`` and, only when every immutable attempt
+``ninja status wf:<first eight>`` (the ``track:`` line the command prints),
+the pointer or the submission directory for a fresh view, and
+``ninja logs`` to read the jobs' logs from ``logs/`` in the submission
+directory. Status is observational: it reads ``submission.json``,
+``execution.json``, the job and finalizer records and ``finalization.json``,
+checks that each belongs to the workflow, and never finalizes, releases
+ownership or writes anything. The workflow is ``FINISHED`` only once
+``finalization.json`` is published, which needs no scheduler query; until
+then it is ``RUNNING`` while any job or the finalizer is queued or running,
+and otherwise ``UNKNOWN`` with a hint: an incomplete submission to inspect
+with ``squeue``/``sacct`` and ``ninja workspace inspect``, a job for which
+Slurm reports no recognised terminal state, or the exact staged finalize
+command to run. A record that does not belong to the workflow, is not a
+regular file (a symlink included) or is implausibly large makes the state
+``UNKNOWN``.
+
+The pointer is readable under the submitter's umask, as launch handles are,
+so other users of a shared workspace see the run in ``ninja runs``. The
+submission's own records stay readable by their owner only, so for anyone
+else the run is listed as ``UNKNOWN``, with a detail saying that the records
+are not readable, and ``ninja logs`` cannot follow it.
+
+Submissions made before pointers existed have no ``wf:`` row; give their
+submission directory or its ``handle.json`` to ``ninja status`` instead.
+
+The detached ``afterany`` finalizer writes ``finalization.json`` and, only when every immutable attempt
 record committed, ``manifest.json``. Re-running finalization is idempotent. A
 missing result remains ``unknown`` even if Slurm reports ``COMPLETED``.
 
@@ -970,10 +1008,17 @@ a prefix of it) or the recipe name:
 
     $ ninja status pipe
 
-``ninja runs`` does the same for *every* launch this workspace has made, in
-one table, and ``ninja logs <name-or-id> --follow`` streams a ``--remote``
-run's output until it finishes. Both reconstruct state the same way and keep
-nothing running locally. See :ref:`cli-runs` and :ref:`cli-logs`.
+For a plain submission it prints each job's Slurm state, from one batched
+``sacct`` query plus one ``squeue`` for jobs accounting does not list yet; a
+job neither command knows is ``UNKNOWN``, never finished. The commands run
+locally, so check from a host where ``sacct`` and ``squeue`` work.
+
+``ninja runs`` does the same for *every* launch this workspace has made,
+including mixed and worker submissions, in one table, and
+``ninja logs <name-or-id> --follow`` streams a ``--remote`` run's output, or a
+mixed or worker submission's shared-filesystem logs, until it finishes. Both
+reconstruct state the same way and keep nothing running locally. See
+:ref:`cli-runs` and :ref:`cli-logs`.
 
 .. _run-handles:
 
@@ -1015,15 +1060,16 @@ older ``ninja status <path>`` still reads them:
 ``ninja status`` and ``ninja logs`` resolve a run reference -- typically
 something ``ninja runs`` listed -- in this order:
 
-1. the path of an existing handle file or launch directory;
+1. the path of an existing handle file or launch directory (including a worker
+   submission directory, whose own ``handle.json`` is read);
 2. an exact launch id;
-3. an exact mixed-submission workflow id;
+3. an exact mixed- or worker-submission workflow id;
 4. an exact name, choosing the newest launch;
 5. a prefix of at least four characters that matches exactly one launch id or
    workflow id.
 
 An exact name therefore wins over an id prefix that happens to spell it.
-``wf:<id>``, the form ``ninja runs`` shows for a mixed submission, is matched
+``wf:<id>``, the form ``ninja runs`` shows for a mixed or worker submission, is matched
 against workflow ids only, exactly or by a prefix of at least four characters.
 A prefix matching several launches is refused with the candidates listed as
 ``ninja runs`` shows them: a launch id by its first eight characters, a
@@ -1040,13 +1086,16 @@ them. A handle has a launch id only if it records one equal to its directory.
 Handles written by older releases at ``.shinobi/<name>/handle.json`` are still
 listed and resolved by that name, with no launch id (``-`` in ``ninja runs``),
 and compete with newer launches of the same name on launch time. They are
-never rewritten or moved. A mixed submission's pointer at
+never rewritten or moved. A mixed or worker submission's pointer at
 ``.shinobi/<workflow-id>/handle.json`` has a workflow id and no launch id: it
 is listed under its recipe name, shown as ``wf:<first eight>`` in the ``ID``
 column and as ``workflow_id`` (with ``id`` null) in ``ninja runs --json``.
-A handle whose recorded ``launch_id`` disagrees with its directory is skipped
-by the listing; given by path, it is read under its recorded name with no
-launch id.
+The workflow id is the pointer's directory, never a launch id. A handle whose
+recorded ``launch_id`` disagrees with its directory is skipped by the listing,
+and so is a pointer whose recorded ``workflow_id`` is not its directory (or
+not a canonical UUID); given by path, either is read under its recorded name
+with no launch or workflow id. ``ninja clean --launches`` removes a pointer
+but never the submission it points to.
 
 A plain ``--submit`` creates ``.shinobi/<launch-id>/`` for its job logs before
 submitting, so a submission that fails part-way may leave that directory with

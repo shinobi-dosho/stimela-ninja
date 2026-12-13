@@ -1123,7 +1123,7 @@ def inspect_ownership(workspace: Path, workflow_id: str | None = None) -> Owners
     submission = Path(owner.submission)
     try:
         from shinobi.offload.bundle import RecipeBundle, Submission
-        from shinobi.offload.worker import ExecutionPlan, SubmittedJob
+        from shinobi.offload.worker import ExecutionPlan, SubmittedJob, checked_job_records
 
         submitted = Submission.model_validate_json((submission / "submission.json").read_text())
         bundle = RecipeBundle.read(submission / "bundle.json")
@@ -1141,15 +1141,7 @@ def inspect_ownership(workspace: Path, workflow_id: str | None = None) -> Owners
         planned = {attempt.step_path: attempt for attempt in execution.attempts}
         job_files = sorted((submission / "jobs").glob("*.json"))
         jobs = [SubmittedJob.model_validate_json(path.read_text()) for path in job_files]
-        if any(job.workflow_id != submitted.workflow_id or job.bundle_digest != bundle.digest for job in jobs):
-            raise ValueError("a submitted-job record does not belong to the recorded owner")
-        recorded = {job.step_path: job for job in jobs}
-        if len(recorded) != len(jobs):
-            raise ValueError("submission has duplicate scheduler records for one planned step")
-        if recorded.keys() - planned.keys():
-            raise ValueError("submission has scheduler records for an unplanned step")
-        if any(job.attempt_id != planned[name].attempt_id for name, job in recorded.items()):
-            raise ValueError("a submitted-job record has the wrong planned attempt identity")
+        recorded = checked_job_records(jobs, workflow_id=submitted.workflow_id, bundle_digest=bundle.digest, attempts=execution.attempts)
         missing = planned.keys() - recorded.keys()
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         return OwnershipInspection(owner, "uncertain", f"submission evidence cannot be read: {exc}")
