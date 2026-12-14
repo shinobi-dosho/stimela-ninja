@@ -89,6 +89,8 @@ MIN_ID_PREFIX = 4
 # refused as a launch id before it can become part of a path.
 _LAUNCH_ID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 
+_EXIT_STATUS = re.compile(r"\A[0-9]{1,3}\Z")
+
 RUNNING = "RUNNING"
 FINISHED = "FINISHED"
 UNKNOWN = "UNKNOWN"
@@ -96,7 +98,7 @@ UNKNOWN = "UNKNOWN"
 # `cancel` outcomes, beside `FINISHED`. These are not run states: a run that
 # was signalled is `FINISHED` with its exit status like any other.
 STOPPED = "STOPPED"
-SIGNALLED = "SIGNALLED"
+REQUESTED = "REQUESTED"
 
 
 @dataclass
@@ -148,9 +150,10 @@ class CancelResult:
     Attributes:
         outcome: `STOPPED` when the run ended after it was signalled, by this
             request or an earlier one, `FINISHED` when it ended without being
-            signalled, or `SIGNALLED` when it was signalled and had recorded no
-            exit status within the wait.
-        exit_code: The recorded exit status; `None` for `SIGNALLED`.
+            signalled, or `REQUESTED` when it was asked to stop and had recorded
+            no exit status within the wait. The run signals itself on that
+            request, so `REQUESTED` does not say that it already has.
+        exit_code: The recorded exit status; `None` for `REQUESTED`.
             `STOPPED` alone does not mean an orderly stop: `ninja run` exits
             130 when interrupted and 1 when a step could not be stopped.
     """
@@ -646,12 +649,36 @@ def probe_all(launches: list[Launch], *, max_workers: int = 8) -> list[Launch]:
     return launches
 
 
+def _recorded_status(line: str, handle: Mapping[str, Any]) -> int | None:
+    """The exit status in `line`, the first of an exit file, or None if it is
+    not one of `handle`'s launch.
+
+    A launch with a `wrapper_version` records `<status> <launch id>[ signalled]`
+    and only its own full id will do. An older one records only the status.
+    """
+    status, _, owner = line.partition(" ")
+    if not _EXIT_STATUS.match(status):
+        return None
+    owner = owner.removesuffix(" signalled")
+    launch_id = handle.get("launch_id")
+    if handle.get("wrapper_version", 0) == 0:
+        if not owner:
+            return int(status)
+        # A caller may keep only the fields a probe needs, and then there is no
+        # id to compare with.
+        launch_id = launch_id or owner
+    return int(status) if is_launch_id(owner) and owner == launch_id else None
+
+
 def probe_ssh(handle: dict[str, Any]) -> RunState:
     """Structured form of `offload.ssh.status_ssh`: same single round trip
     and the same shell test, returning the state rather than a sentence
     about it, so a table can align on it and a follower can wait for it. A
-    handle with a missing or mistyped field is `UNKNOWN` without any ssh, and
-    so is a run whose exit file names another launch.
+    handle with a missing or mistyped field is `UNKNOWN` without any ssh.
+
+    An exit file that does not hold an exit status of this launch says nothing
+    about it, so the run is then `RUNNING` if its process is there, as it is
+    with no exit file, and otherwise `UNKNOWN`.
     """
     from shinobi.offload.ssh import _ssh
 
@@ -667,22 +694,22 @@ def probe_ssh(handle: dict[str, Any]) -> RunState:
     # the same round trip as the exit code, and tolerant of failure: `-c` is
     # GNU stat and `-f` is BSD's, and a host with neither still gets a
     # perfectly good state, just no end time.
-    check = f"if [ -f {quoted} ]; then cat {quoted}; stat -c %Y {quoted} 2>/dev/null || stat -f %m {quoted} 2>/dev/null; else kill -0 {shlex.quote(pid)} 2>/dev/null && echo RUNNING || echo UNKNOWN; fi"
+    check = (
+        f"if [ -f {quoted} ]; then head -n 1 {quoted}; stat -c %Y {quoted} 2>/dev/null || stat -f %m {quoted} 2>/dev/null || :; fi; "
+        f"kill -0 {shlex.quote(pid)} 2>/dev/null && echo RUNNING || echo UNKNOWN"
+    )
     proc = _ssh(host, check)
     if proc.returncode != 0:
         raise BackendError(f"could not query status on {host}: {proc.stderr.strip()}")
-    fields = proc.stdout.split()
-    result = fields[0] if fields else ""
-    if result == RUNNING:
+    lines = proc.stdout.splitlines()
+    exit_code = _recorded_status(lines[0], handle) if lines else None
+    if exit_code is not None:
+        stamp = lines[1] if len(lines) > 1 and lines[1].isdigit() else None
+        return RunState(FINISHED, exit_code=exit_code, finished_at=_timestamp(float(stamp)) if stamp else None)
+    if lines and lines[-1] == RUNNING:
         return RunState(RUNNING)
-    if result.isdigit():
-        # `<status> <launch id>[ signalled]`, or only the status from a launch
-        # before `wrapper_version`, and then the end time if there was one.
-        recorded = fields[1] if len(fields) > 1 and is_launch_id(fields[1]) else None
-        if recorded and handle.get("launch_id") and recorded != handle["launch_id"]:
-            return RunState(UNKNOWN, detail=f"exit file {exit_path} belongs to another launch, {recorded}")
-        stamp = fields[-1] if len(fields) > 1 and fields[-1].isdigit() else None
-        return RunState(FINISHED, exit_code=int(result), finished_at=_timestamp(float(stamp)) if stamp else None)
+    if len(lines) > 1:
+        return RunState(UNKNOWN, detail=f"exit file {exit_path} does not hold an exit status of this launch, and there is no live process")
     # No exit file and no live process. The usual cause is a run killed
     # outright -- OOM, node reboot, `scancel` -- which writes no exit code
     # because the shell that would have written it died too.

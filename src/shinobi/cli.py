@@ -1638,7 +1638,9 @@ def show_status(handle_file: str, workdir: str | None) -> None:
 @main.command("cancel")
 @click.argument("run")
 @click.option("--latest", is_flag=True, help="If several launches share the name RUN, cancel the newest instead of refusing.")
-@click.option("--wait", "wait", type=click.IntRange(0, MAX_CANCEL_WAIT), default=30, show_default=True, help="Seconds to wait for the run to stop; 0 returns once it is signalled.")
+@click.option(
+    "--wait", "wait", type=click.IntRange(0, MAX_CANCEL_WAIT), default=30, show_default=True, help="Seconds to wait for the run to stop; 0 returns once it has been asked to."
+)
 @click.option("--workdir", "workdir", default=None, help="Directory to look for launch dirs under (default: cwd).")
 @click.pass_context
 def cancel_run(ctx: click.Context, run: str, latest: bool, wait: int, workdir: str | None) -> None:
@@ -1652,14 +1654,14 @@ def cancel_run(ctx: click.Context, run: str, latest: bool, wait: int, workdir: s
     makes ninja stop its steps and exit, as Ctrl-C does. Cancelling again
     while it is still stopping skips the steps' grace periods.
 
-    Exits 0 if the run stopped, had already finished, or was signalled with
+    Exits 0 if the run stopped, had already finished, or was asked to stop with
     `--wait 0`, and 1 if it could not be cancelled, was not confirmed to have
     stopped in time, or ended in a way that may have left a step running. A
     run that exits 143 counts as stopped, with a warning. Cancelling a run
     that an earlier cancel stopped reports how it ended again. Interrupting
     this command does not undo the cancel, and exits 130.
     """
-    from shinobi.offload.tracking import FINISHED, SIGNALLED, cancel
+    from shinobi.offload.tracking import FINISHED, REQUESTED, cancel
 
     launch = _resolve_run(run, workdir, unique=True, latest=latest)
     what = f"{_printable(launch.name)} ({launch.launch_id}) on {_printable(launch.host)}"
@@ -1678,13 +1680,13 @@ def cancel_run(ctx: click.Context, run: str, latest: bool, wait: int, workdir: s
 
     if result.outcome == FINISHED:
         click.echo(f"{what} had already finished (exit {result.exit_code}); nothing to cancel")
-    elif result.outcome == SIGNALLED:
+    elif result.outcome == REQUESTED:
         if wait:
             raise click.ClickException(
-                f"sent SIGTERM to {what}, but it had recorded no exit status after {wait} s: it may still be stopping, or may have missed the signal. "
-                f"Check `ninja status {same}`. Cancelling again sends the signal again; if ninja is already stopping, it then kills its steps without further grace"
+                f"asked {what} to stop, but it had recorded no exit status after {wait} s: it may still be stopping, or may have missed the signal. "
+                f"Check `ninja status {same}`. Cancelling again repeats the signal; if ninja is already stopping, it then kills its steps without further grace"
             )
-        click.echo(f"sent SIGTERM to {what}; not waiting for it to stop")
+        click.echo(f"asked {what} to stop; not waiting for it")
     elif result.exit_code == 130:
         click.echo(f"stopped {what}: exit 130")
     elif result.exit_code == 143:

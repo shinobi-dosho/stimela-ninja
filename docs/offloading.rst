@@ -1065,8 +1065,10 @@ launched in a way ``ninja cancel`` can verify. A handle without it, or with 0,
 is refused by ``ninja cancel`` and otherwise read as before, so
 ``schema_version`` stays 2. Such a run's exit file holds one line,
 ``<exit status> <launch id>``, followed by ``signalled`` if the run was sent
-SIGTERM before it ended. An exit file naming another launch is not taken for
-this run's: ``ninja cancel`` refuses it, and ``ninja status`` says ``UNKNOWN``.
+SIGTERM before it ended. An exit file that holds anything else is not taken for
+this run's. ``ninja cancel`` refuses it; ``ninja status``, ``ninja runs`` and
+``ninja logs`` ignore it, so the run is ``RUNNING`` if its process is there and
+``UNKNOWN`` if not.
 An older ``ninja`` still reads the status, but not when the run ended.
 
 ``ninja status`` and ``ninja logs`` resolve a run reference -- typically

@@ -563,9 +563,40 @@ def test_probe_ssh_reads_an_exit_status_that_names_its_launch(monkeypatch, signa
     assert probe_ssh({**_SSH_HANDLE, "launch_id": launch_id}) == RunState(FINISHED, exit_code=130, finished_at=finished_at)
     # A caller may keep only the fields a probe needs.
     assert probe_ssh(_SSH_HANDLE) == RunState(FINISHED, exit_code=130, finished_at=finished_at)
-    other = {**_SSH_HANDLE, "launch_id": "11111111-2222-4333-8444-555555555555"}
-    assert probe_ssh(other).state == UNKNOWN
-    assert status_ssh(other) == f"UNKNOWN -- exit file /remote/path/e.exit belongs to another launch, {launch_id}"
+
+
+_ID = "0b7c2f1e-5d8a-4c1b-9e3f-2a6d4b8c1e07"
+_OTHER = "11111111-2222-4333-8444-555555555555"
+
+
+@pytest.mark.parametrize("live, state", [("RUNNING", RUNNING), ("UNKNOWN", UNKNOWN)])
+@pytest.mark.parametrize(
+    "extra, line",
+    [
+        *(
+            ({"launch_id": _ID, "wrapper_version": 1}, line)
+            for line in ("0", f"0 {_OTHER}", f"0 {_ID[:8]}", f"0 {_ID} later", f"1234 {_ID}", f"x {_ID}", f"0  {_ID}", _ID, "RUNNING")
+        ),
+        ({"launch_id": None, "wrapper_version": 1}, "0"),
+        ({"launch_id": "", "wrapper_version": 1}, "0"),
+        ({"launch_id": _ID}, f"0 {_OTHER}"),
+        ({"launch_id": _ID}, "1700000000"),
+        ({}, "3 updates pending"),
+        ({}, "0 signalled"),
+    ],
+)
+def test_probe_ssh_ignores_an_exit_file_that_is_not_the_launchs(monkeypatch, extra, line, live, state):
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", lambda *a, **k: _FakeProc(stdout=f"{line}\n1700000000\n{live}\n"))
+    handle = {**_SSH_HANDLE, **extra}
+    assert probe_ssh(handle).state == state
+    reason = "UNKNOWN -- exit file /remote/path/e.exit does not hold an exit status of this launch, and there is no live process"
+    assert status_ssh(handle) == ("RUNNING" if state == RUNNING else reason)
+
+
+def test_probe_ssh_still_reads_a_bare_status_from_an_older_launch(monkeypatch):
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", lambda *a, **k: _FakeProc(stdout="7\n1700000000\nUNKNOWN\n"))
+    for extra in ({}, {"launch_id": _ID}, {"launch_id": "", "wrapper_version": 0}):
+        assert probe_ssh({**_SSH_HANDLE, **extra}) == RunState(FINISHED, exit_code=7, finished_at=1700000000)
 
 
 def test_probe_ssh_tolerates_a_host_whose_stat_said_nothing(monkeypatch):

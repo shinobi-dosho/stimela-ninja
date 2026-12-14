@@ -79,7 +79,7 @@ import yaml
 from shinobi.exceptions import BackendError
 from shinobi.offload import remote_venv as rv
 from shinobi.offload.remote_venv import VENV_OFF, resolve_venv_mode
-from shinobi.offload.tracking import SIGNALLED, CancelResult, is_launch_id, new_launch_id
+from shinobi.offload.tracking import REQUESTED, CancelResult, is_launch_id, new_launch_id
 
 
 @dataclass
@@ -123,7 +123,7 @@ _LISTENER = f"exec {_CANCEL_FD}> >(trap '' TERM; while read -r request; do [ \"$
 # profile may print lines of its own around it.
 _CANCEL_MARK = "shinobi-cancel:"
 _CANCEL_LINE = re.compile(
-    rf"{_CANCEL_MARK} (?:(STOPPED|FINISHED) ([0-9]{{1,3}})|(SIGNALLED|GONE|ORPHANED|UNSUPPORTED|UNHEARD|MISMATCH (?:owner|argv|leader|trap)|(?:SIGNALLED )?(?:CONFLICT|MISRECORD)))"
+    rf"{_CANCEL_MARK} (?:(STOPPED|FINISHED) ([0-9]{{1,3}})|(REQUESTED|GONE|ORPHANED|UNSUPPORTED|UNHEARD|MISMATCH (?:owner|argv|leader|trap)|(?:REQUESTED )?(?:CONFLICT|MISRECORD)))"
 )
 
 _CANCEL_PID = re.compile(r"[1-9][0-9]{0,9}")
@@ -889,13 +889,17 @@ def cancel_command(pid: str, launch_id: str, exit_path: str, wait: int) -> str:
     An exit status counts only if the record names this launch and the
     launch's process has exited, which it gets a few seconds to do. A run
     with one is reported and not asked to stop. After asking, this waits up
-    to `wait` seconds for one.
+    to `wait` seconds for one. It cannot tell when the listener has acted on
+    the request, only that the request was delivered to it.
+
+    It runs in a login shell, whose profile may have set options, an ERR trap
+    or `IFS`.
 
     `pid` is interpolated unquoted and must have been validated.
     """
     m = _CANCEL_MARK
     return (
-        f"trap '' PIPE; x={shlex.quote(exit_path)}; p={int(pid)}; want={shlex.quote(_launch_token(launch_id))}; t={int(wait)}; asked=; "
+        f"set +eu; trap - ERR; unset IFS; trap '' PIPE; x={shlex.quote(exit_path)}; p={int(pid)}; want={shlex.quote(_launch_token(launch_id))}; t={int(wait)}; asked=; "
         # `x` is read from inside /proc/<pid>, so it must not be relative.
         "case $x in /*) ;; *) x=$PWD/$x ;; esac; "
         f"form='^[0-9]{{1,3}} {launch_id}( signalled)?$'; "
@@ -920,9 +924,9 @@ def cancel_command(pid: str, launch_id: str, exit_path: str, wait: int) -> str:
         'g=; while read -r k v; do [ "$k" = SigCgt: ] && g=$v; done 2>/dev/null < status; '
         '{ [ -n "$g" ] && [ $(( 0x${g: -4} & 0x4000 )) -ne 0 ]; } || no MISMATCH trap; '
         f"echo cancel 2>/dev/null > fd/{_CANCEL_FD} || {{ running && no UNHEARD; gone; }}; "
-        "asked='SIGNALLED '; "
+        "asked='REQUESTED '; "
         'i=0; until [ "$i" -ge "$t" ] || recorded; do sleep 1; i=$((i+1)); done; '
-        "no SIGNALLED"
+        "no REQUESTED"
     )
 
 
@@ -940,8 +944,8 @@ def _cancel_refusal(marker: str, host: str, pid: str, exit_path: str) -> str:
         "MISMATCH leader": f"process {pid} there could not be confirmed to lead its own process group and session, as a launch's own process does",
         "MISMATCH trap": f"process {pid} there could not be confirmed to handle SIGTERM: if the run was launched only a moment ago it may still be starting, so try again",
     }
-    if marker.startswith("SIGNALLED "):
-        return f"sent SIGTERM on {host}, but whether the run stopped is not known: {reasons[marker.removeprefix('SIGNALLED ')]}"
+    if marker.startswith("REQUESTED "):
+        return f"asked the run on {host} to stop, but whether it did is not known: {reasons[marker.removeprefix('REQUESTED ')]}"
     return f"not cancelled on {host}: {reasons[marker]}. Nothing was signalled"
 
 
@@ -952,9 +956,11 @@ def cancel_ssh(handle: dict[str, Any], *, launch_id: str, wait: int = 30) -> Can
     This is one ssh round trip that verifies the process before asking it to
     stop (see `cancel_command`). The outcome is `STOPPED` when the run ended
     after it was signalled, by this call or an earlier one, `FINISHED` when it
-    ended without being signalled, and `SIGNALLED` when it had not ended in
-    time. `STOPPED` says the launcher exited, not that everything it started
-    did: judge that by the exit status, which repeating the call reports again.
+    ended without being signalled, and `REQUESTED` when it had not ended in
+    time. The run signals itself when it reads the request, so `REQUESTED` does
+    not say that it already has. `STOPPED` says the launcher exited, not that
+    everything it started did: judge that by the exit status, which repeating
+    the call reports again.
 
     Only the launcher is signalled, so it must tear its own work down on
     SIGTERM, as `ninja run` does; a launcher that does not leaves the tools it
@@ -963,7 +969,7 @@ def cancel_ssh(handle: dict[str, Any], *, launch_id: str, wait: int = 30) -> Can
 
     Raises:
         BackendError: The run cannot be cancelled, in which case nothing was
-            signalled and the message says so; or it was signalled but the
+            signalled and the message says so; or it was asked to stop but the
             evidence of what became of it is contradictory; or the host gave no
             usable answer, and it may or may not have been signalled.
         ValueError: `wait` is not an integer from 0 to `MAX_CANCEL_WAIT`.
@@ -1012,6 +1018,6 @@ def cancel_ssh(handle: dict[str, Any], *, launch_id: str, wait: int = 30) -> Can
     outcome, code, other = answers[-1].groups()
     if outcome:
         return CancelResult(outcome, int(code))
-    if other == "SIGNALLED":
-        return CancelResult(SIGNALLED)
+    if other == "REQUESTED":
+        return CancelResult(REQUESTED)
     raise BackendError(_cancel_refusal(other, host, pid, exit_path))

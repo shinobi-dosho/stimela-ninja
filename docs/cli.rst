@@ -659,13 +659,14 @@ to cancel the newest launch of a shared name. A name that also spells the
 start of another launch's id is refused even with ``--latest``.
 
 ``--wait SECONDS`` (default 30, at most 3600) is how long to wait for the run
-to record its exit status; ``--wait 0`` returns once it is signalled. A run
-with no exit status when the wait ends is reported as an error: it may still
-be stopping, or may have missed the signal, which happens if it arrives in the
+to record its exit status. ``--wait 0`` returns once the run has been asked to
+stop, which can be just before its listener sends the signal. A run with no
+exit status when the wait ends is reported as an error: it may still be
+stopping, or may have missed the signal, which happens if it arrives in the
 instant before the run starts, if the launcher ignores SIGTERM, or if the host's
 ``ninja`` is older than this command and was just starting a step. A recipe that
 was still preparing a step when the signal came also runs that step to its end.
-Cancelling it again sends the signal again; if ninja is already stopping, it
+Cancelling it again repeats the signal; if ninja is already stopping, it
 then kills its steps without waiting out their grace periods. Nothing is ever
 sent SIGKILL directly, because only the remote ninja can stop steps running in
 sessions of their own.
@@ -693,7 +694,7 @@ What it says and its own exit status depend on what became of the run:
    * - finished without being signalled, with any exit status
      - says so; nothing is signalled
      - 0
-   * - is signalled with ``--wait 0``
+   * - is asked to stop with ``--wait 0``
      - says so
      - 0
    * - records no exit status within the wait
@@ -709,8 +710,8 @@ outcome. After ``--wait 0``, or a wait that ran out, that is how to learn whethe
 it stopped cleanly.
 
 An exit status counts only if it names this launch and the run's process has
-exited. If the exit file belongs to another launch, or holds a status although
-the run's process is still going, the command says so and exits 1.
+exited. If the exit file holds anything else, or holds a status although the
+run's process is still going, the command says so and exits 1.
 
 130 is an interrupted ``ninja run``, even one still importing its target; 143
 is one cancelled before ninja had started, or a launcher that does not handle

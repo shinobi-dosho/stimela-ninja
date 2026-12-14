@@ -27,7 +27,7 @@ from shinobi.cli import main
 from shinobi.exceptions import BackendError
 from shinobi.offload import ssh, tracking
 from shinobi.offload.ssh import WRAPPER_VERSION, RemoteSpec, cancel_command, cancel_ssh, launch_remote
-from shinobi.offload.tracking import FINISHED, SIGNALLED, STOPPED, CancelResult, Launch
+from shinobi.offload.tracking import FINISHED, REQUESTED, STOPPED, CancelResult, Launch
 
 ID = "0b7c2f1e-5d8a-4c1b-9e3f-2a6d4b8c1e07"
 OTHER = "11111111-2222-4333-8444-555555555555"
@@ -252,7 +252,7 @@ def test_cancelling_a_run_still_importing_its_target_is_a_clean_stop(local_host,
 @real_processes
 def test_a_second_cancel_cuts_short_the_grace_of_a_tool_that_ignores_sigterm(local_host, tmp_path):
     handle, tool = _launch_ninja(tmp_path, local_host, tool="trap '' TERM\necho \"tool-pid=$$\"\nexec sleep 600")
-    assert cancel_ssh(handle, launch_id=ID, wait=0) == CancelResult(SIGNALLED)
+    assert cancel_ssh(handle, launch_id=ID, wait=0) == CancelResult(REQUESTED)
     _wait_for(lambda: "received SIGTERM" in (tmp_path / "ninja.log").read_text(), "ninja to begin its teardown")
     assert _alive(tool)
 
@@ -294,11 +294,11 @@ def _recorded(work: Path, handle: dict) -> str:
 
 
 @real_processes
-def test_cancel_reports_signalled_until_the_run_records_an_exit_status(local_host, tmp_path):
+def test_cancel_reports_a_request_until_the_run_records_an_exit_status(local_host, tmp_path):
     handle, release = _launch_lingering(tmp_path, 130)
-    assert cancel_ssh(handle, launch_id=ID, wait=0) == CancelResult(SIGNALLED)
+    assert cancel_ssh(handle, launch_id=ID, wait=0) == CancelResult(REQUESTED)
     _wait_for((tmp_path / "signals").exists, "the launcher to be signalled")
-    assert cancel_ssh(handle, launch_id=ID, wait=1) == CancelResult(SIGNALLED)
+    assert cancel_ssh(handle, launch_id=ID, wait=1) == CancelResult(REQUESTED)
     release.touch()
     assert _recorded(tmp_path, handle) == f"130 {ID} signalled\n"
     assert cancel_ssh(handle, launch_id=ID) == CancelResult(STOPPED, 130)
@@ -498,16 +498,37 @@ def test_a_wrapper_that_exits_after_it_was_verified_is_not_signalled_by_number(m
     assert _alive(child)
 
 
+def _listener(processes: _Processes, handle: dict) -> int:
+    """The pid of the wrapper's child that reads cancel requests."""
+    wrapper = int(handle["pid"])
+    (listener,) = [pid for pid, name in processes.live().items() if name == "bash" and pid != wrapper and int(_stat(pid)[1]) == wrapper]
+    return listener
+
+
 @real_processes
 def test_a_run_whose_listener_is_gone_is_reported_not_signalled(monkeypatch, local_host, tmp_path):
     handle, _ = _launch_lingering(tmp_path, 0)
-    wrapper = int(handle["pid"])
-    (listener,) = [pid for pid, name in local_host.live().items() if name == "bash" and pid != wrapper and int(_stat(pid)[1]) == wrapper]
+    listener = _listener(local_host, handle)
     os.kill(listener, signal.SIGKILL)
     _wait_for(lambda: not _alive(listener), "the listener to die")
-    with pytest.raises(BackendError, match=f"did not take the request to stop.*kill -- -{wrapper}.*Nothing was signalled"):
+    with pytest.raises(BackendError, match=f"did not take the request to stop.*kill -- -{handle['pid']}.*Nothing was signalled"):
         cancel_ssh(handle, launch_id=ID)
     assert not (tmp_path / "signals").exists()
+
+
+@real_processes
+def test_a_request_the_listener_has_not_read_is_not_called_a_signal(local_host, tmp_path):
+    handle, _ = _launch_lingering(tmp_path, 130)
+    tracking.publish_handle(tmp_path, {**handle, "engine": "ssh", "name": "pipe"})
+    listener = _listener(local_host, handle)
+    os.kill(listener, signal.SIGSTOP)
+    _wait_for(lambda: _stat(listener)[0] == "T", "the listener to pause")
+    result = CliRunner().invoke(main, ["cancel", ID, "--workdir", str(tmp_path), "--wait", "0"])
+    assert result.exit_code == 0
+    assert result.output == f"asked pipe ({ID}) on host to stop; not waiting for it\n"
+    assert not (tmp_path / "signals").exists()
+    os.kill(listener, signal.SIGCONT)
+    _wait_for((tmp_path / "signals").exists, "the launcher to be signalled")
 
 
 @real_processes
@@ -544,9 +565,11 @@ def test_a_wrapper_that_has_yet_to_exit_after_recording_is_waited_for(local_host
 def test_an_exit_file_that_is_not_this_launchs_is_an_error(local_host, tmp_path, recorded):
     handle, _ = _launch_lingering(tmp_path, 0)
     (tmp_path / handle["exit_file"]).write_text(recorded)
-    for pid in (handle["pid"], str(2**31 - 1)):
+    for pid, state in ((handle["pid"], tracking.RUNNING), (str(2**31 - 1), tracking.UNKNOWN)):
         with pytest.raises(BackendError, match="does not hold an exit status of this launch.*Nothing was signalled"):
             cancel_ssh({**handle, "pid": pid}, launch_id=ID)
+        # To `ninja status` it is no record at all, so a live run is followed on.
+        assert tracking.probe_ssh({**handle, "pid": pid}).state == state
     assert not (tmp_path / "signals").exists()
 
 
@@ -561,7 +584,7 @@ def test_bad_evidence_after_the_signal_does_not_claim_nothing_was_signalled(loca
 
     with ThreadPoolExecutor(1) as pool:
         writing = pool.submit(write)
-        with pytest.raises(BackendError, match=f"sent SIGTERM on host, but whether the run stopped is not known.*{said}") as caught:
+        with pytest.raises(BackendError, match=f"asked the run on host to stop, but whether it did is not known.*{said}") as caught:
             cancel_ssh(handle, launch_id=ID, wait=20)
         writing.result(timeout=30)
     assert "othing was signalled" not in str(caught.value)
@@ -595,20 +618,59 @@ def test_handle_paths_are_data_not_shell(local_host, tmp_path):
     assert not marker.exists()
 
 
-@real_processes
-def test_cancel_through_a_login_shell_with_a_noisy_profile(monkeypatch, processes, tmp_path):
-    """The whole `_ssh` route, with an `ssh` that hands its last argument to
-    the login shell the way sshd does.
+def _login_shell(monkeypatch, tmp_path: Path, profile: str) -> None:
+    """Have the whole `_ssh` route run, with an `ssh` that hands its last
+    argument to the login shell the way sshd does.
     """
     home, bin_dir = tmp_path / "home", tmp_path / "bin"
     home.mkdir()
     bin_dir.mkdir()
-    (home / ".bash_profile").write_text("echo 'Welcome to shinobi-cancel: GONE'\n")
+    (home / ".bash_profile").write_text(profile)
     (home / ".bash_logout").write_text("echo bye\n")
     _script(bin_dir / "ssh", '[ "$#" = 3 ] && [ "$1 $2" = "-- host" ] && exec sh -c "$3"')
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
 
+
+@real_processes
+@pytest.mark.parametrize("profile", ["set -e\n", "set -eE\ntrap 'exit 3' ERR\n", "set -o pipefail -e -u -f -C\nIFS=:\n"])
+def test_a_login_profile_that_changes_the_shell_does_not_change_the_answers(monkeypatch, processes, tmp_path, profile):
+    _login_shell(monkeypatch, tmp_path, profile)
+    handle, release = _launch_lingering(tmp_path, 130)
+    assert tracking.probe_ssh(handle) == tracking.RunState(tracking.RUNNING)
+    for pid, reason in ((str(2**31 - 1), "no process"), (str(_listener(processes, handle)), "to lead its own process group"), (str(os.getpid()), "as this launch")):
+        with pytest.raises(BackendError, match=f"not cancelled on host: .*{reason}"):
+            cancel_ssh({**handle, "pid": pid}, launch_id=ID)
+    assert cancel_ssh(handle, launch_id=ID, wait=1) == CancelResult(REQUESTED)
+    _wait_for((tmp_path / "signals").exists, "the launcher to be signalled")
+    release.touch()
+    _recorded(tmp_path, handle)
+    assert cancel_ssh(handle, launch_id=ID) == CancelResult(STOPPED, 130)
+    state = tracking.probe_ssh(handle)
+    assert (state.state, state.exit_code) == (tracking.FINISHED, 130) and state.finished_at
+
+
+@real_processes
+def test_a_host_without_a_usable_stat_still_reports_a_state(monkeypatch, processes, tmp_path):
+    _login_shell(monkeypatch, tmp_path, "set -e\n")
+    _script(tmp_path / "bin" / "stat", "exit 1")
+    handle = _launch(tmp_path, [_script(tmp_path / "tool", "exit 3")])
+    _recorded(tmp_path, handle)
+    assert tracking.probe_ssh(handle) == tracking.RunState(tracking.FINISHED, exit_code=3)
+
+
+@real_processes
+def test_an_exit_file_the_wrapper_could_not_write_is_no_exit_status(local_host, tmp_path):
+    (tmp_path / "e.exit").touch()
+    handle = _handle(2**31 - 1, tmp_path)
+    assert "does not hold an exit status" in tracking.probe_ssh(handle).detail
+    with pytest.raises(BackendError, match="no process 2147483647 was found"):
+        cancel_ssh(handle, launch_id=ID)
+
+
+@real_processes
+def test_cancel_through_a_login_shell_with_a_noisy_profile(monkeypatch, processes, tmp_path):
+    _login_shell(monkeypatch, tmp_path, "echo 'Welcome to shinobi-cancel: GONE'\n")
     wrapper = processes.spawn(["bash", "-c", _wrapper_text(monkeypatch, tmp_path, [_script(tmp_path / "tool", "exec sleep 600")])], start_new_session=True)
     _wait_for(processes.sleeper, "the launcher to start")
     exit_file = re.search(r"tool-run-\S+\.exit", wrapper.args[2]).group()
@@ -723,7 +785,7 @@ def _answer(monkeypatch, stdout="", returncode=0, stderr=""):
     [
         ("shinobi-cancel: STOPPED 130\n", CancelResult(STOPPED, 130)),
         ("shinobi-cancel: FINISHED 0\n", CancelResult(FINISHED, 0)),
-        ("shinobi-cancel: SIGNALLED\n", CancelResult(SIGNALLED)),
+        ("shinobi-cancel: REQUESTED\n", CancelResult(REQUESTED)),
         ("Welcome\nshinobi-cancel: STOPPED 130\nbye\n", CancelResult(STOPPED, 130)),
         ("see shinobi-cancel: GONE\nshinobi-cancel: STOPPED 130\n", CancelResult(STOPPED, 130)),
     ],
