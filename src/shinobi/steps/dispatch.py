@@ -28,7 +28,7 @@ from typing import Any, Callable, Sequence
 
 from pydantic import BaseModel, Field, ValidationError, create_model
 from shinobi._input_schema import validate_input_model, validate_scope_input_models
-from shinobi.backends._stream import display_label, terminate_all
+from shinobi.backends._stream import INTERRUPT_POLL_SECONDS, display_label, terminate_all
 from shinobi.cache import (
     ExecutionIdentity,
     ProvenanceKey,
@@ -3113,7 +3113,9 @@ def _run_recipe(
         # that gate the queue would never empty and this would hang.
         while futures or (not stop and (pending or ready)):
             if futures:
-                done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                done: set[Future] = set()
+                while not done:
+                    done, _ = wait(futures, timeout=INTERRUPT_POLL_SECONDS, return_when=FIRST_COMPLETED)
                 for fut in done:
                     i, slice_idx = futures.pop(fut)
                     demand, was_backfill = held.pop(fut, (_NO_RESOURCES, False))

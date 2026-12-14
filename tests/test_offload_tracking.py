@@ -21,6 +21,7 @@ import pytest
 
 from shinobi.exceptions import BackendError
 from shinobi.offload import tracking
+from shinobi.offload.ssh import status_ssh
 from shinobi.offload.tracking import (
     FINISHED,
     RUNNING,
@@ -253,6 +254,33 @@ def test_find_unique_refuses_a_shared_name(tmp_path):
 def test_find_unique_accepts_a_name_launched_once(tmp_path):
     path = _publish(tmp_path)
     assert find("my.recipe", tmp_path, unique=True).handle_path == path
+
+
+def test_find_unique_refuses_a_name_that_spells_the_start_of_another_launchs_id(tmp_path):
+    """Otherwise a launch named after part of another's id would be the one
+    acted on when that id is typed.
+    """
+    target = _publish(tmp_path, launch_id="beef0000-0000-4000-8000-000000000000", launched_at=100.0)
+    planted = _publish(tmp_path, name="beef0000", launched_at=200.0)
+    with pytest.raises(AmbiguousLaunchError) as caught:
+        find("beef0000", tmp_path, unique=True)
+    assert [launch.handle_path for launch in caught.value.candidates] == [target, planted]
+    assert find("beef0000", tmp_path).handle_path == planted
+    assert find("beef0000-", tmp_path, unique=True).handle_path == target
+    assert find("beef0000-0000-4000-8000-000000000000", tmp_path, unique=True).handle_path == target
+
+
+def test_find_unique_refuses_a_name_that_spells_the_start_of_a_workflow_id(tmp_path):
+    _write_handle(tmp_path, "cafe2222-0000-4000-8000-000000000000", _MIXED)
+    _publish(tmp_path, name="cafe")
+    with pytest.raises(AmbiguousLaunchError):
+        find("cafe", tmp_path, unique=True)
+
+
+def test_find_unique_ignores_an_id_that_starts_with_a_name_too_short_to_be_a_prefix(tmp_path):
+    _publish(tmp_path, launch_id="bee00000-0000-4000-8000-000000000000")
+    named = _publish(tmp_path, name="bee")
+    assert find("bee", tmp_path, unique=True).handle_path == named
 
 
 def test_find_resolves_an_exact_launch_id(tmp_path):
@@ -525,6 +553,50 @@ def test_probe_ssh_reports_the_exit_code_and_the_finish_time(monkeypatch):
     assert state.exit_code == 137
     assert state.finished_at == 1700000000
     assert state.failed
+
+
+@pytest.mark.parametrize("signalled", ["", " signalled"])
+@pytest.mark.parametrize("stamp, finished_at", [("1700000000\n", 1700000000), ("", None)])
+def test_probe_ssh_reads_an_exit_status_that_names_its_launch(monkeypatch, signalled, stamp, finished_at):
+    launch_id = "0b7c2f1e-5d8a-4c1b-9e3f-2a6d4b8c1e07"
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", lambda *a, **k: _FakeProc(stdout=f"130 {launch_id}{signalled}\n{stamp}"))
+    assert probe_ssh({**_SSH_HANDLE, "launch_id": launch_id}) == RunState(FINISHED, exit_code=130, finished_at=finished_at)
+    # A caller may keep only the fields a probe needs.
+    assert probe_ssh(_SSH_HANDLE) == RunState(FINISHED, exit_code=130, finished_at=finished_at)
+
+
+_ID = "0b7c2f1e-5d8a-4c1b-9e3f-2a6d4b8c1e07"
+_OTHER = "11111111-2222-4333-8444-555555555555"
+
+
+@pytest.mark.parametrize("live, state", [("RUNNING", RUNNING), ("UNKNOWN", UNKNOWN)])
+@pytest.mark.parametrize(
+    "extra, line",
+    [
+        *(
+            ({"launch_id": _ID, "wrapper_version": 1}, line)
+            for line in ("0", f"0 {_OTHER}", f"0 {_ID[:8]}", f"0 {_ID} later", f"1234 {_ID}", f"x {_ID}", f"0  {_ID}", _ID, "RUNNING")
+        ),
+        ({"launch_id": None, "wrapper_version": 1}, "0"),
+        ({"launch_id": "", "wrapper_version": 1}, "0"),
+        ({"launch_id": _ID}, f"0 {_OTHER}"),
+        ({"launch_id": _ID}, "1700000000"),
+        ({}, "3 updates pending"),
+        ({}, "0 signalled"),
+    ],
+)
+def test_probe_ssh_ignores_an_exit_file_that_is_not_the_launchs(monkeypatch, extra, line, live, state):
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", lambda *a, **k: _FakeProc(stdout=f"{line}\n1700000000\n{live}\n"))
+    handle = {**_SSH_HANDLE, **extra}
+    assert probe_ssh(handle).state == state
+    reason = "UNKNOWN -- exit file /remote/path/e.exit does not hold an exit status of this launch, and there is no live process"
+    assert status_ssh(handle) == ("RUNNING" if state == RUNNING else reason)
+
+
+def test_probe_ssh_still_reads_a_bare_status_from_an_older_launch(monkeypatch):
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", lambda *a, **k: _FakeProc(stdout="7\n1700000000\nUNKNOWN\n"))
+    for extra in ({}, {"launch_id": _ID}, {"launch_id": "", "wrapper_version": 0}):
+        assert probe_ssh({**_SSH_HANDLE, **extra}) == RunState(FINISHED, exit_code=7, finished_at=1700000000)
 
 
 def test_probe_ssh_tolerates_a_host_whose_stat_said_nothing(monkeypatch):

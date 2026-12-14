@@ -20,9 +20,11 @@ import threading
 import time
 
 import pytest
+from click.testing import CliRunner
 
 from shinobi.backends import _stream
 from shinobi.backends._stream import run_streaming, terminate_all
+from shinobi.cli import main
 
 # A payload that ignores the polite signals, standing in for a tool sitting in
 # a long C-level call (casacore does exactly this for the duration of an
@@ -39,9 +41,11 @@ def _fast_ladder(monkeypatch):
     monkeypatch.setattr(_stream, "KILL_GRACE_SECONDS", 2.0)
     _stream._IMPATIENT.clear()
     _stream._TERMINATE_CALLS = 0
+    _stream.forget_unconfirmed()
     yield
     _stream._IMPATIENT.clear()
     _stream._TERMINATE_CALLS = 0
+    _stream.forget_unconfirmed()
 
 
 def _alive(pid: int) -> bool:
@@ -219,6 +223,34 @@ def test_run_streaming_raises_teardown_incomplete_when_it_cannot_stop_the_child(
     assert isinstance(caught.value.__cause__, KeyboardInterrupt), "the original interrupt was lost"
 
 
+def test_a_further_interrupt_does_not_abandon_the_child_being_torn_down(monkeypatch):
+    """Only the sleeps inside `_teardown` absorb an interrupt. One landing
+    elsewhere in it -- asking docker whether the container is gone, say --
+    used to escape with the child still up."""
+    attempts = []
+    real_teardown = _stream._teardown
+
+    def _interrupted_twice(child):
+        attempts.append(child.proc.pid)
+        if len(attempts) < 3:
+            raise KeyboardInterrupt
+        return real_teardown(child)
+
+    def _interrupt(self, *a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(threading.Thread, "join", _interrupt)
+    monkeypatch.setattr(_stream, "_teardown", _interrupted_twice)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            run_streaming([sys.executable, "-c", STUBBORN], label="t", stream=False)
+        assert len(attempts) == 3
+        assert not _alive(attempts[0])
+    finally:
+        if attempts and _alive(attempts[0]):
+            os.kill(attempts[0], signal.SIGKILL)
+
+
 def test_second_interrupt_skips_the_grace_periods():
     """A user leaning on Ctrl-C is asking for escalation. The flag has to be
     set when teardown is *asked for*, not when it finishes -- set at the end
@@ -291,6 +323,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from shinobi import SlurmPlacement
 from shinobi.steps import Cab, Recipe, StepRef
 
 
@@ -300,6 +333,7 @@ class Nothing(BaseModel):
 
 tool = Cab(name="tool", command=str(Path(__file__).with_name("tool.sh")), inputs_model=Nothing, outputs_model=Nothing)
 pipe = Recipe(name="pipe", inputs_model=Nothing, outputs_model=Nothing, steps=[StepRef(name="tool", step=tool)])
+mixed = Recipe(name="mixed", inputs_model=Nothing, outputs_model=Nothing, steps=[StepRef(name="pipe", step=pipe, placement=SlurmPlacement())])
 """
 
 # SIGINT is reset because a shell starts background jobs with it ignored, and
@@ -348,6 +382,250 @@ def test_interrupted_ninja_run_exits_130(tmp_path, target, signum):
             ninja.wait()
         if tool_pid is not None and _alive(tool_pid):
             os.kill(tool_pid, signal.SIGKILL)
+
+
+# `ninja`, sent SIGTERM once `tool.pid` appears, but on a thread that is not the
+# one waiting for the step. Python then has a signal to act on and nothing has
+# broken the main thread's wait: the state a signal leaves when it arrives just
+# before that wait begins, without having to hit the instant.
+MISSED_SIGNAL_NINJA = (
+    """
+import os, signal, threading, time
+
+def send():
+    while not os.path.exists("tool.pid"):
+        time.sleep(0.02)
+    time.sleep(0.5)  # for the main thread to settle in its wait
+    signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+
+threading.Thread(target=send, daemon=True).start()
+"""
+    + NINJA
+)
+
+
+@pytest.mark.parametrize(
+    "target, output",
+    [("tool", ""), ("tool", " >/dev/null 2>&1"), ("pipe", ""), ("mixed", "")],
+    ids=["tool", "tool-without-output", "pipe", "mixed"],
+)
+def test_an_interrupt_that_did_not_break_the_wait_is_acted_on(tmp_path, target, output):
+    """Each case waits somewhere else: for a step's output, for its process
+    once it has closed that, and in the two recipe schedulers."""
+    (tmp_path / "targets.py").write_text(INTERRUPT_TARGETS)
+    tool = tmp_path / "tool.sh"
+    tool.write_text(f'#!/bin/sh\necho $$ > "{tmp_path}/pid" && mv "{tmp_path}/pid" "{tmp_path}/tool.pid"\nexec sleep 600{output}\n')
+    tool.chmod(0o755)
+    ninja = subprocess.Popen(
+        [sys.executable, "-c", MISSED_SIGNAL_NINJA, "run", f"{tmp_path / 'targets.py'}:{target}"], cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    try:
+        said, _ = ninja.communicate(timeout=60)
+        assert ninja.returncode == 130, said
+        assert "could not" not in said and "did NOT stop" not in said
+        assert not _alive(int((tmp_path / "tool.pid").read_text()))
+    finally:
+        if ninja.poll() is None:
+            ninja.kill()
+            ninja.wait()
+        if (tmp_path / "tool.pid").exists() and _alive(tool_pid := int((tmp_path / "tool.pid").read_text())):
+            os.kill(tool_pid, signal.SIGKILL)
+
+
+SLOW_IMPORT = """
+import time
+
+print("importing", flush=True)
+time.sleep(600)
+"""
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_ninja_run_interrupted_while_importing_its_target_exits_130(tmp_path, signum):
+    """Nothing has started, so exit 1 -- "a step may still be running" to
+    `ninja cancel` -- would be a false alarm."""
+    target = f"{tmp_path / 'targets.py'}:tool"
+    (tmp_path / "targets.py").write_text(SLOW_IMPORT)
+    ninja = subprocess.Popen([sys.executable, "-c", NINJA, "run", target], cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        assert ninja.stdout.readline() == "importing\n"
+        ninja.send_signal(signum)
+        output, _ = ninja.communicate(timeout=60)
+        assert (ninja.returncode, output) == (130, f"'{target}' interrupted\n")
+    finally:
+        if ninja.poll() is None:
+            ninja.kill()
+            ninja.wait()
+
+
+def _run_tool(monkeypatch, tmp_path, dispatch):
+    """`ninja run` of a target in this process, with `dispatch` for `_dispatch`."""
+    (tmp_path / "targets.py").write_text(INTERRUPT_TARGETS)
+    monkeypatch.setattr("shinobi.cli._dispatch", dispatch)
+    return CliRunner().invoke(main, ["run", f"{tmp_path / 'targets.py'}:tool"])
+
+
+def _interrupt(*args, **kwargs):
+    raise KeyboardInterrupt
+
+
+def test_an_interrupt_before_dispatch_exits_130(monkeypatch, tmp_path):
+    monkeypatch.setattr("shinobi.cli.resolve_inputs", _interrupt)
+    result = _run_tool(monkeypatch, tmp_path, lambda *a, **k: pytest.fail("dispatched"))
+    assert result.exit_code == 130 and "interrupted" in result.output and "Aborted" not in result.output
+
+
+def test_an_interrupt_after_dispatch_exits_130(monkeypatch, tmp_path):
+    class Result:
+        cached = property(_interrupt)
+
+    result = _run_tool(monkeypatch, tmp_path, lambda *a, **k: Result())
+    assert result.exit_code == 130 and "interrupted" in result.output and "Aborted" not in result.output
+
+
+def test_end_of_input_is_not_an_interrupt(monkeypatch, tmp_path):
+    def end_of_input(*args, **kwargs):
+        raise EOFError
+
+    result = _run_tool(monkeypatch, tmp_path, end_of_input)
+    assert result.exit_code == 1 and "Aborted!" in result.output
+
+
+def test_interrupting_a_remote_launch_says_it_may_have_been_launched(monkeypatch):
+    monkeypatch.setattr("shinobi.cli._run_remote", _interrupt)
+    result = CliRunner().invoke(main, ["run", "r.py:t", "--remote", "host:/p"])
+    assert result.exit_code == 130
+    assert "'r.py:t' interrupted; it may already have been launched on host:/p" in result.output
+
+
+def _still_up() -> BaseException:
+    return _stream.TeardownIncomplete("'tool' could not be stopped (pid 7)")
+
+
+def test_a_further_interrupt_while_an_incomplete_teardown_unwinds_still_exits_1(monkeypatch, tmp_path):
+    """130 would tell `ninja cancel` that the stop was clean."""
+
+    def dispatch(*args, **kwargs):
+        try:
+            raise _still_up() from KeyboardInterrupt()
+        finally:
+            _interrupt()
+
+    result = _run_tool(monkeypatch, tmp_path, dispatch)
+    assert result.exit_code == 1 and "'tool' could not be stopped (pid 7)" in result.output
+
+
+def test_a_further_interrupt_while_an_incomplete_teardown_is_reported_still_exits_1(monkeypatch, tmp_path):
+    reported = []
+
+    class InterruptedReport(_stream.TeardownIncomplete):
+        def __str__(self):
+            reported.append(self)
+            if len(reported) == 1:
+                raise KeyboardInterrupt
+            return super().__str__()
+
+    def dispatch(*args, **kwargs):
+        raise InterruptedReport("'tool' could not be stopped (pid 7)")
+
+    result = _run_tool(monkeypatch, tmp_path, dispatch)
+    assert len(reported) == 2
+    assert result.exit_code == 1 and "'tool' could not be stopped (pid 7)" in result.output
+
+
+# `ninja`, with every step's client paired with a container the runtime reports
+# as still running, or as gone, whatever becomes of the client.
+CONTAINERISED_NINJA = (
+    """
+import sys
+from shinobi.backends import _stream, native
+
+running = sys.argv.pop(1) == "running"
+real = native.run_streaming
+stop = _stream.RuntimeStop(stop=lambda: None, running=lambda: running)
+native.run_streaming = lambda *args, **kwargs: real(*args, **{**kwargs, "stop": stop})
+_stream.TERM_GRACE_SECONDS = _stream.KILL_GRACE_SECONDS = 0.5
+"""
+    + NINJA
+)
+
+
+@pytest.mark.parametrize(
+    "container, code, said",
+    [("running", 1, "Error: 'pipe' interrupted, but tool could not be stopped; see the log\n"), ("gone", 130, "'pipe' interrupted\n")],
+    ids=["running", "gone"],
+)
+def test_an_interrupted_recipe_exits_130_only_if_its_steps_container_is_gone(tmp_path, container, code, said):
+    """The step is on a worker thread, where killing the client looks like the
+    step ending: nothing is raised for a container that outlived it."""
+    (tmp_path / "targets.py").write_text(INTERRUPT_TARGETS)
+    tool = tmp_path / "tool.sh"
+    tool.write_text('#!/bin/sh\necho "tool-pid=$$"\nexec sleep 600\n')
+    tool.chmod(0o755)
+    ninja = subprocess.Popen(
+        [sys.executable, "-c", CONTAINERISED_NINJA, container, "run", f"{tmp_path / 'targets.py'}:pipe"],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    tool_pid = None
+    try:
+        line = ninja.stdout.readline()
+        assert "tool-pid=" in line, line + ninja.communicate(timeout=60)[0]
+        tool_pid = int(line.rpartition("=")[2])
+        ninja.send_signal(signal.SIGTERM)
+        output, _ = ninja.communicate(timeout=60)
+        assert not _alive(tool_pid)
+        assert ninja.returncode == code, output
+        assert output.endswith(said)
+    finally:
+        if ninja.poll() is None:
+            ninja.kill()
+            ninja.wait()
+        if tool_pid is not None and _alive(tool_pid):
+            os.kill(tool_pid, signal.SIGKILL)
+
+
+def _container_outliving_its_client(running) -> _stream._Child:
+    client = subprocess.Popen([sys.executable, "-c", ""], start_new_session=True)
+    client.wait(timeout=30)
+    return _stream._Child(proc=client, label="stuck", runtime_stop=_stream.RuntimeStop(stop=lambda: None, running=running))
+
+
+def test_a_child_is_reported_until_it_is_found_stopped():
+    state = {"running": True}
+    child = _container_outliving_its_client(lambda: state["running"])
+    assert _stream._teardown(child) is False
+    assert _stream.still_running() == ["stuck"]
+    state["running"] = False
+    assert _stream.still_running() == []
+
+
+def test_an_interrupted_teardown_leaves_every_child_unconfirmed(monkeypatch):
+    """The workers drop their children from `_LIVE` whether or not the
+    interrupted call got to them."""
+
+    def asked():
+        if not interrupts:
+            interrupts.append(True)
+            raise KeyboardInterrupt
+        return True
+
+    interrupts = []
+    for _ in range(2):
+        child = _container_outliving_its_client(asked)
+        monkeypatch.setitem(_stream._LIVE, child.proc.pid, child)
+    with pytest.raises(KeyboardInterrupt):
+        terminate_all(reason="test")
+    _stream._LIVE.clear()
+    assert _stream.still_running() == ["stuck", "stuck"]
+
+
+def test_a_child_left_by_an_earlier_run_is_not_blamed_on_this_one(monkeypatch, tmp_path):
+    assert _stream._teardown(_container_outliving_its_client(lambda: True)) is False
+    result = _run_tool(monkeypatch, tmp_path, _interrupt)
+    assert result.exit_code == 130 and "'tool' interrupted" in result.output
 
 
 # ---- live: does the container actually stop? --------------------------------

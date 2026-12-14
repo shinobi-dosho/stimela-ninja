@@ -23,6 +23,7 @@ from shinobi.offload.remote_venv import (
 )
 from shinobi.offload.ssh import (
     _venv_activation,
+    RemoteHandle,
     RemoteSpec,
     resolve_remote_venv,
     find_cab_deps,
@@ -167,7 +168,7 @@ def test_launch_remote_captures_pid_from_echoed_output(monkeypatch):
     assert len(args) == 4  # single trailing arg after `-- host` -- see _ssh()'s docstring on why
     remote_cmd = args[-1]
     assert remote_cmd.startswith("bash -lc ")
-    assert "setsid bash -c" in remote_cmd
+    assert "setsid env -u POSIXLY_CORRECT bash -c" in remote_cmd
     assert ". venv/bin/activate" in remote_cmd
     assert "recipe.py:tool" in remote_cmd
     assert "/remote/path/ninja-run-" in remote_cmd  # log/exit paths are absolute, not cwd-relative
@@ -307,6 +308,30 @@ def test_launch_remote_mints_an_id_and_names_its_files_after_it(monkeypatch):
     assert first.exit_file != second.exit_file
 
 
+def test_launch_remote_wraps_the_run_so_it_can_be_cancelled(monkeypatch):
+    commands = []
+
+    def fake_run(args, **kwargs):
+        commands.append(args[-1])
+        return _FakeProc(returncode=0, stdout="7\n")
+
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", fake_run)
+    handle = launch_remote(RemoteSpec("host", "/p"), "recipe.py:tool", ["--text", "hi"], venv="off")
+
+    *detach, wrapped = shlex.split(shlex.split(commands[0])[2])[:7]
+    assert detach == ["setsid", "env", "-u", "POSIXLY_CORRECT", "bash", "-c"]
+    assert wrapped == (
+        f": shinobi-launch={handle.launch_id}; shinobi_signalled=; "
+        "exec 9> >(trap '' TERM; while read -r request; do [ \"$request\" = cancel ] && kill -s TERM 0; done); trap shinobi_signalled=1 TERM; "
+        f'(cd /p; exec -- ninja run recipe.py:tool --text hi) 9>&-; echo "$? {handle.launch_id}${{shinobi_signalled:+ signalled}}" > /p/{handle.exit_file}'
+    )
+    assert handle.wrapper_version == 1
+
+
+def test_remote_handle_defaults_to_one_that_cannot_be_cancelled():
+    assert RemoteHandle("host", "/p", "7", "l.log", "e.exit").wrapper_version == 0
+
+
 def test_launch_remote_uses_a_supplied_launch_id(monkeypatch):
     monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", lambda *a, **k: _FakeProc(returncode=0, stdout="1\n"))
     launch_id = "0123abcd-0000-4000-8000-000000000000"
@@ -372,10 +397,10 @@ def test_launch_remote_quotes_env_values(monkeypatch):
     )
 
     # Two layers of quoting sit between here and the export -- `bash -lc
-    # <inner>` and `setsid bash -c <wrapped>` -- so unwrap them the way the
+    # <inner>` and `setsid env ... bash -c <wrapped>` -- so unwrap them the way the
     # remote shells will, rather than matching the doubly-escaped text.
     inner = shlex.split(captured["args"][-1])[2]
-    wrapped = shlex.split(inner)[3]
+    wrapped = shlex.split(inner)[6]
     assert "export EVIL='x; rm -rf /'" in wrapped  # one word, not a command separator
 
 

@@ -1020,6 +1020,9 @@ mixed or worker submission's shared-filesystem logs, until it finishes. Both
 reconstruct state the same way and keep nothing running locally. See
 :ref:`cli-runs` and :ref:`cli-logs`.
 
+``ninja cancel <id>`` stops a ``--remote`` run; see :ref:`cli-cancel`. It does
+not cancel Slurm jobs: use ``scancel`` for those.
+
 .. _run-handles:
 
 Run handles
@@ -1057,6 +1060,17 @@ older ``ninja status <path>`` still reads them:
      "name": "pipe", "launched_at": 1765360000.1, "recipe": "pipe",
      "jobs": {"make": "101", "use": "102"}, "workdir": "/scratch"}
 
+A ``--remote`` handle also records ``wrapper_version``, which says the run was
+launched in a way ``ninja cancel`` can verify. A handle without it, or with 0,
+is refused by ``ninja cancel`` and otherwise read as before, so
+``schema_version`` stays 2. Such a run's exit file holds one line,
+``<exit status> <launch id>``, followed by ``signalled`` if the run was sent
+SIGTERM before it ended. An exit file that holds anything else is not taken for
+this run's. ``ninja cancel`` refuses it; ``ninja status``, ``ninja runs`` and
+``ninja logs`` ignore it, so the run is ``RUNNING`` if its process is there and
+``UNKNOWN`` if not.
+An older ``ninja`` still reads the status, but not when the run ended.
+
 ``ninja status`` and ``ninja logs`` resolve a run reference -- typically
 something ``ninja runs`` listed -- in this order:
 
@@ -1077,6 +1091,10 @@ workflow id as ``wf:<first eight>``. "Newest" is the latest
 recorded launch time, which has sub-second precision; equal launch times fall
 back to publication order (the handle file's modification time), then to the
 id.
+
+``ninja cancel`` resolves references in the same order but refuses a name that
+several launches share, or that also spells the start of another launch's id
+(see :ref:`cli-cancel`).
 
 The launch id identifies the hand-off and nothing else. It is not the dispatch
 run id recorded in a run manifest, not a worker attempt id, not a mixed

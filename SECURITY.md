@@ -163,6 +163,37 @@ YAML would otherwise be able to smuggle in an extra `#SBATCH` directive. The
 non-`"binary"` flavour guard is inherited via `build_argv()`, so an offloaded
 recipe gets the same guarantee as a locally-run one.
 
+### Cancel never signals on a handle's word
+
+A `--remote` launch handle is a file on storage other people may be able to
+write, so `ninja cancel` treats its process id as a claim to check, never as
+something to signal. The fields that reach the remote command are validated
+first: the host is a plain `[user@]hostname`, the pid a decimal integer from 2
+(`kill -- -1` would signal everything the user runs), and the exit file a bare
+file name.
+
+The remote command then requires that the process belongs to the connecting
+user, that its argv is `bash -c` with text starting with this launch's id, that
+it leads its own process group and session, and that it already handles SIGTERM.
+It makes these checks from inside `/proc/<pid>` and sends the request to a pipe
+that process holds, through the same directory, which stops working when the
+process exits. The run's own listener then signals its own process group. No
+process id is signalled, so one reused after the checks is not hit either.
+
+An exit status is believed only if it names this launch and the launch's
+process has exited. The exit file is in the workspace, so this guards against a
+wrong or stale file, not against someone who can write there.
+
+A reference matching several launches is refused. `--latest` settles only a
+name that several launches share: an ambiguous id prefix, or a name that also
+spells the start of another launch's id, is refused even then.
+
+The launch id is not a secret. Someone who can write the workspace and read
+`/proc` on the host can plant a handle for another genuine launch of yours, and
+a name or `--latest` may then resolve to that launch. They cannot make
+cancel signal a process that is not one of your launches. Give the full launch
+id when the workspace is shared with people you do not trust.
+
 If you find a way around any of these guarantees, it's a security issue — please
 report it as above.
 
