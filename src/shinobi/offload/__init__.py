@@ -32,8 +32,10 @@ from shinobi.offload.slurm import (
 )
 from shinobi.offload.tracking import (
     AmbiguousLaunchError,
+    CancelResult,
     Launch,
     RunState,
+    cancel,
     discover,
     find,
     follow,
@@ -46,6 +48,7 @@ from shinobi.offload.tracking import (
 from shinobi.offload.ssh import (
     RemoteHandle,
     RemoteSpec,
+    cancel_ssh,
     find_cab_deps,
     launch_remote,
     parse_remote,
@@ -55,6 +58,7 @@ from shinobi.offload.ssh import (
 
 __all__ = [
     "AmbiguousLaunchError",
+    "CancelResult",
     "Launch",
     "OffloadCompileError",
     "RemoteHandle",
@@ -65,6 +69,8 @@ __all__ = [
     "WorkerSlurmHandle",
     "WorkerSlurmWorkflow",
     "WorkerSubmissionError",
+    "cancel",
+    "cancel_ssh",
     "compile_slurm",
     "discover",
     "find",

@@ -153,6 +153,8 @@ An unrecognized backend name is rejected with the available alternatives.
 A ``@pystep`` with an ``image`` runs in a container only when the resolved
 backend is a container runtime; otherwise it runs in the calling process.
 
+.. _interrupting-a-run:
+
 Interrupting a run
 ------------------
 
@@ -173,9 +175,12 @@ signals stopped it, so a script or batch job never mistakes it for a finished
 run. If something could not be stopped, it exits 1 and says what is still
 running.
 
+``ninja cancel`` sends the same SIGTERM to a detached ``--remote`` run, so the
+teardown and the exit statuses are the same (see :ref:`cli-cancel`).
+
 The blocking ``slurm`` backend is **not** covered: it hands work to a
 scheduler and polls it, so what would need stopping is a job on a cluster
-rather than a child of this process. Interrupting a run that has
+rather than a child of this process. Interrupting or cancelling a run that has
 submitted one leaves the job running, exactly as it did before any of this
 existed; cancel it with ``scancel`` yourself.
 

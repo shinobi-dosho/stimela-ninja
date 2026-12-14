@@ -1005,6 +1005,7 @@ def run_local_mixed(
     dispatch and one shared budget. Threads never change cwd or environment.
     """
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+    from shinobi.backends._stream import INTERRUPT_POLL_SECONDS
     from shinobi.resources import Budget
     from shinobi.steps.dispatch import _resolve_wiring, _admission_demand
     from contextlib import ExitStack
@@ -1121,7 +1122,7 @@ def run_local_mixed(
             # A nested scheduler may release budget before its composite
             # future finishes. Retry admission then instead of waiting for
             # that whole subtree while holding this scheduler's FIFO ticket.
-            done, _ = wait(running, timeout=0.05 if parked else None, return_when=FIRST_COMPLETED)
+            done, _ = wait(running, timeout=0.05 if parked else INTERRUPT_POLL_SECONDS, return_when=FIRST_COMPLETED)
             for future in done:
                 index, number = running.pop(future)
                 budget.release(held.pop(future))

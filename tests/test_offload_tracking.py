@@ -255,6 +255,33 @@ def test_find_unique_accepts_a_name_launched_once(tmp_path):
     assert find("my.recipe", tmp_path, unique=True).handle_path == path
 
 
+def test_find_unique_refuses_a_name_that_spells_the_start_of_another_launchs_id(tmp_path):
+    """Otherwise a launch named after part of another's id would be the one
+    acted on when that id is typed.
+    """
+    target = _publish(tmp_path, launch_id="beef0000-0000-4000-8000-000000000000", launched_at=100.0)
+    planted = _publish(tmp_path, name="beef0000", launched_at=200.0)
+    with pytest.raises(AmbiguousLaunchError) as caught:
+        find("beef0000", tmp_path, unique=True)
+    assert [launch.handle_path for launch in caught.value.candidates] == [target, planted]
+    assert find("beef0000", tmp_path).handle_path == planted
+    assert find("beef0000-", tmp_path, unique=True).handle_path == target
+    assert find("beef0000-0000-4000-8000-000000000000", tmp_path, unique=True).handle_path == target
+
+
+def test_find_unique_refuses_a_name_that_spells_the_start_of_a_workflow_id(tmp_path):
+    _write_handle(tmp_path, "cafe2222-0000-4000-8000-000000000000", _MIXED)
+    _publish(tmp_path, name="cafe")
+    with pytest.raises(AmbiguousLaunchError):
+        find("cafe", tmp_path, unique=True)
+
+
+def test_find_unique_ignores_an_id_that_starts_with_a_name_too_short_to_be_a_prefix(tmp_path):
+    _publish(tmp_path, launch_id="bee00000-0000-4000-8000-000000000000")
+    named = _publish(tmp_path, name="bee")
+    assert find("bee", tmp_path, unique=True).handle_path == named
+
+
 def test_find_resolves_an_exact_launch_id(tmp_path):
     launch_id = new_launch_id()
     _publish(tmp_path, launch_id=launch_id, launched_at=100.0)

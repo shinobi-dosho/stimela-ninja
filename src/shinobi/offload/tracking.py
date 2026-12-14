@@ -37,7 +37,8 @@ Every handle lives on storage other people may be able to write, so each
 field is validated before it reaches a path, a scheduler argv or the
 terminal, and a malformed handle becomes an `UNKNOWN` state rather than a
 crash. Probing is observational: it reads records and asks the scheduler,
-and never finalizes, releases or rewrites anything.
+and never finalizes, releases or rewrites anything. `cancel` acts on the
+run itself, but it does not rewrite the handle either.
 
 The contract `shinobi.offload` established for status holds throughout:
 state is reconstructed *fresh* on every call, from the handle plus one
@@ -92,6 +93,11 @@ RUNNING = "RUNNING"
 FINISHED = "FINISHED"
 UNKNOWN = "UNKNOWN"
 
+# `cancel` outcomes, beside `FINISHED`. These are not run states: nothing
+# records that a run was cancelled.
+STOPPED = "STOPPED"
+SIGNALLED = "SIGNALLED"
+
 
 @dataclass
 class RunState:
@@ -133,6 +139,24 @@ class RunState:
         if self.state == FINISHED:
             return "FINISHED (success)" if self.exit_code == 0 else f"FINISHED (exit {self.exit_code})"
         return UNKNOWN
+
+
+@dataclass
+class CancelResult:
+    """What became of a `cancel` request.
+
+    Attributes:
+        outcome: `STOPPED` when the run recorded an exit status after it was
+            signalled, `FINISHED` when it already had one and nothing was
+            signalled, or `SIGNALLED` when it was signalled and recorded
+            none within the wait.
+        exit_code: The recorded exit status; `None` for `SIGNALLED`.
+            `STOPPED` alone does not mean an orderly stop: `ninja run` exits
+            130 when interrupted and 1 when a step could not be stopped.
+    """
+
+    outcome: str
+    exit_code: int | None = None
 
 
 @dataclass
@@ -492,8 +516,9 @@ def find(name_or_path: str, base: Path | str | None = None, *, unique: bool = Fa
 
     Raises `AmbiguousLaunchError` (a `LookupError`) when a prefix matches
     several launches, or with `unique=True` when several launches share
-    the name -- for a caller about to act on one rather than read it --
-    and `LookupError` when nothing matches, including a handle path whose
+    the name, or the name also spells the start of another launch's id --
+    for a caller about to act on one rather than read it -- and
+    `LookupError` when nothing matches, including a handle path whose
     contents are not text, not valid JSON or not a JSON object.
     """
     candidate = Path(name_or_path)
@@ -532,8 +557,13 @@ def find(name_or_path: str, base: Path | str | None = None, *, unique: bool = Fa
             return launch
     named = [launch for launch in launches if launch.name == name_or_path]
     if named:
-        if unique and len(named) > 1:
-            raise AmbiguousLaunchError(name_or_path, named)
+        if unique:
+            # Anyone who can write the workspace can name a launch after the
+            # start of another's id, so here the name must not win over it.
+            prefixed = len(name_or_path) >= MIN_ID_PREFIX
+            matches = [launch for launch in launches if launch.name == name_or_path or (prefixed and (launch.launch_id or launch.workflow_id or "").startswith(name_or_path))]
+            if len(matches) > 1:
+                raise AmbiguousLaunchError(name_or_path, matches)
         return named[-1]
     match = _match_ids(name_or_path, launches, lambda launch: launch.launch_id or launch.workflow_id)
     if match is None:
@@ -556,6 +586,32 @@ def probe(launch: Launch) -> RunState:
 
         return worker_status(launch.handle, workflow_id=launch.workflow_id)
     return RunState(UNKNOWN, detail=f"unknown engine {launch.engine!r}")
+
+
+def cancel(launch: Launch, *, wait: int = 30) -> CancelResult:
+    """Ask `launch`'s run to stop, waiting up to `wait` seconds for it to
+    record an exit status.
+
+    Only a `--remote` (ssh) launch with a launch id can be cancelled; see
+    `offload.ssh.cancel_ssh` for how its process is verified first. Raises
+    `BackendError` for any other launch, for a run that cannot be verified
+    and for a host that gives no usable answer.
+    """
+    if launch.engine != "ssh":
+        hint = "; cancel its jobs with `scancel`" if launch.engine in ("slurm", "slurm-worker") else ""
+        raise BackendError(f"only `ninja run --remote` launches can be cancelled, and this one's engine is {launch.engine!r}{hint}. Nothing was signalled")
+    if launch.launch_id is None:
+        recorded = launch.handle.get("launch_id")
+        if recorded is None:
+            raise BackendError(
+                "this handle records no launch id (it was launched before handles carried one), so its process cannot be verified; stop it on the host yourself. Nothing was signalled"
+            )
+        raise BackendError(
+            f"this handle records launch id {recorded!r} but was not read from a directory of that name, as a copied or moved handle is not; use the launch id from `ninja runs`. Nothing was signalled"
+        )
+    from shinobi.offload.ssh import cancel_ssh
+
+    return cancel_ssh(launch.handle, launch_id=launch.launch_id, wait=wait)
 
 
 def probe_all(launches: list[Launch], *, max_workers: int = 8) -> list[Launch]:

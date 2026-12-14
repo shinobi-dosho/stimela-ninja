@@ -163,6 +163,31 @@ YAML would otherwise be able to smuggle in an extra `#SBATCH` directive. The
 non-`"binary"` flavour guard is inherited via `build_argv()`, so an offloaded
 recipe gets the same guarantee as a locally-run one.
 
+### Cancel never signals on a handle's word
+
+A `--remote` launch handle is a file on storage other people may be able to
+write, so `ninja cancel` treats its process id as a claim to check, never as
+something to signal. The fields that reach the remote command are validated
+first: the host is a plain `[user@]hostname`, the pid a decimal integer from 2
+(`kill -- -1` would signal everything the user runs), and the exit file a bare
+file name.
+
+The remote command then signals the process group only if, in that same
+command, the process belongs to the connecting user, its argv is `bash -c`
+with text starting with this launch's id, it leads its own process group and
+session, and it already handles SIGTERM. A process id reused by anything else
+fails these checks.
+
+A reference matching several launches is refused. `--latest` settles only a
+name that several launches share: an ambiguous id prefix, or a name that also
+spells the start of a differently named launch's id, is refused even then.
+
+The launch id is not a secret. Someone who can write the workspace and read
+`/proc` on the host can plant a handle for another genuine launch of yours, and
+a name or `--latest` may then resolve to that launch. They cannot make
+cancel signal a process that is not one of your launches. Give the full launch
+id when the workspace is shared with people you do not trust.
+
 If you find a way around any of these guarantees, it's a security issue — please
 report it as above.
 

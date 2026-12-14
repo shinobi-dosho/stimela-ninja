@@ -62,6 +62,12 @@ logger = logging.getLogger(__name__)
 TERM_GRACE_SECONDS = 10.0
 KILL_GRACE_SECONDS = 5.0
 
+# The longest a run waits on its steps before looking up. Python acts on a
+# signal only between bytecodes, and relies on the signal breaking the wait to
+# get there. One that arrives just before the wait begins breaks nothing, so an
+# untimed wait would sit on it until the step ended by itself.
+INTERRUPT_POLL_SECONDS = 0.5
+
 # Defaults for how much of a stream to keep. Deliberately generous: the
 # point is to survive a tool that emits a progress line per millisecond,
 # not to be frugal about a tool that emits a few thousand lines total. At
@@ -154,6 +160,14 @@ class _Child:
 
 _LIVE: dict[int, _Child] = {}
 _LIVE_LOCK = threading.Lock()
+# Children a teardown was asked for and has not confirmed stopped, by `id`.
+# Not the same as `_LIVE`: a container can outlive its killed client, and the
+# worker waiting on that client then returns and drops the child from `_LIVE`.
+# Entered before the teardown rather than when it fails, so an interrupt that
+# cuts one short leaves the child here. Touched only by single dict operations
+# and never under a lock, because the signal handler runs on the main thread
+# and would wait forever for a lock that thread already holds.
+_UNCONFIRMED: dict[int, _Child] = {}
 # Set the moment teardown is *asked for*, not when it finishes: a second
 # Ctrl-C arrives while the first teardown is still working through its grace
 # periods, and that is precisely when the user wants the escalation. Setting
@@ -305,8 +319,10 @@ def _teardown(child: _Child) -> bool:
         under a process still writing them is the failure this whole path
         exists to prevent -- so a `False` here must suppress that cleanup.
     """
+    _UNCONFIRMED[id(child)] = child
     _try_runtime_stop(child)
     if _wait_stopped(child, 0.5):
+        _UNCONFIRMED.pop(id(child), None)
         return True
 
     for sig, grace in ((signal.SIGTERM, TERM_GRACE_SECONDS), (getattr(signal, "SIGKILL", signal.SIGTERM), KILL_GRACE_SECONDS)):
@@ -317,6 +333,7 @@ def _teardown(child: _Child) -> bool:
         _try_runtime_stop(child)
         _signal_group(_pgid_of(child.proc), child.proc, sig)
         if _wait_stopped(child, 0.0 if _IMPATIENT.is_set() else grace):
+            _UNCONFIRMED.pop(id(child), None)
             return True
 
     logger.error(
@@ -361,6 +378,8 @@ def terminate_all(*, reason: str = "interrupted") -> int:
             _IMPATIENT.set()
     if not children:
         return 0
+    # All of them now: an interrupt during one's teardown skips the rest.
+    _UNCONFIRMED.update({id(child): child for child in children})
     logger.warning("%s -- stopping %d running step(s)", reason, len(children))
     for child in children:
         _try_runtime_stop(child)
@@ -368,6 +387,28 @@ def terminate_all(*, reason: str = "interrupted") -> int:
     for child in children:
         _teardown(child)
     return len(children)
+
+
+def still_running() -> list[str]:
+    """Labels of the children not confirmed stopped since `forget_unconfirmed`.
+
+    For the caller of `terminate_all` that has to say whether an interrupt
+    worked: a recipe's steps run on worker threads, so one that could not be
+    stopped raises nothing on the main thread. Each child is asked about
+    again, and gets a moment because one just killed takes one to be reaped.
+    """
+    children = {**_UNCONFIRMED, **{id(child): child for child in list(_LIVE.values())}}
+    return [child.label for child in children.values() if not _wait_stopped(child, 0.5)]
+
+
+def forget_unconfirmed() -> None:
+    """Start a run's `still_running` afresh, so that a child an earlier run in
+    this process left running is not reported as this one's.
+
+    Called by the CLI at the start of a run. Not done when `_LIVE` empties, as
+    `_IMPATIENT` is: that also happens between the steps of one run.
+    """
+    _UNCONFIRMED.clear()
 
 
 def install_signal_handlers() -> None:
@@ -652,8 +693,17 @@ def run_streaming(
         for t in threads:
             t.start()
         for t in threads:
-            t.join()
-        returncode = proc.wait()
+            while t.is_alive():
+                t.join(INTERRUPT_POLL_SECONDS)
+        # Timed for a second reason: an untimed `wait` holds the lock `poll`
+        # needs, so a teardown run by the signal handler meanwhile would never
+        # see the child stop.
+        returncode = None
+        while returncode is None:
+            try:
+                returncode = proc.wait(INTERRUPT_POLL_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
         return BackendRun(
             returncode=returncode,
             stdout=out_buf.text(),
@@ -665,7 +715,15 @@ def run_streaming(
     except BaseException as exc:
         # BaseException, not Exception: KeyboardInterrupt is the case this
         # exists for, and it is not an Exception.
-        if not _teardown(child):
+        while True:
+            try:
+                stopped = _teardown(child)
+                break
+            except KeyboardInterrupt:
+                # A further interrupt, outside the sleeps that absorb one. It
+                # must not abandon the child half torn down, so start over.
+                continue
+        if not stopped:
             raise TeardownIncomplete(f"'{label}' could not be stopped (pid {proc.pid}); leaving its workspace untouched. See the log above.") from exc
         raise
     finally:

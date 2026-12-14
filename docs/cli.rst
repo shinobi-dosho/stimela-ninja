@@ -232,7 +232,8 @@ See :doc:`concepts/provenance`.
 Add ``--remote user@host:/path`` to launch on a remote host instead of
 locally: the target file and its statically-discoverable cab deps are synced
 over, then the run happens detached -- track it with ``ninja runs`` and
-``ninja logs`` (below), or check one handle with ``ninja status``.
+``ninja logs`` (below), check one handle with ``ninja status``, or stop it with
+``ninja cancel`` (:ref:`cli-cancel`).
 Explicit global ``--backend``, ``--log-file``, ``--log-dir`` and
 ``--log-level`` options are forwarded to the remote ``ninja`` invocation;
 when they are absent, the remote host's own configuration applies. A global
@@ -620,6 +621,103 @@ state only once it has lasted about half a minute, and goes on for as long as
 the scheduler cannot be reached at all. A plain ``compile --submit`` workflow has no single log to follow
 -- its output is per-job, under its launch directory -- so ``ninja logs``
 reports that rather than guessing. ``ninja runs`` still tracks it.
+
+.. _cli-cancel:
+
+``ninja cancel`` -- stop a detached run
+---------------------------------------
+
+``ninja cancel`` stops a run launched with ``ninja run --remote``:
+
+.. code-block:: console
+
+    $ ninja cancel b41d07a9
+    stopped myrecipe.selfcal (b41d07a9-5d8a-4c1b-9e3f-2a6d4b8c1e07) on cluster: exit 130
+
+It sends SIGTERM to the run on its host, so ninja there stops its steps and
+releases the workspace as it does for Ctrl-C (see
+:ref:`interrupting-a-run`). Before signalling, the same remote command verifies
+that the recorded process is that launch; if it cannot, nothing is signalled.
+
+A stopped run may still have work on a cluster: jobs its steps submitted through
+the blocking ``slurm`` backend keep running, and need ``scancel`` (also in
+:ref:`interrupting-a-run`).
+
+Killing the pid that ``ninja run --remote`` prints does not stop the run. It is
+the pid of a wrapper that ignores a plain ``kill`` so that it can record the
+run's exit status; use ``ninja cancel``.
+
+RUN is a launch id, a prefix of one, a name or a handle path. A reference that
+could mean more than one launch is refused and the candidates listed,
+including a name several launches share, for which ``ninja status`` and
+``ninja logs`` take the newest. Give the full launch id, or add ``--latest``
+to cancel the newest launch of a shared name. A name that also spells the
+start of a differently named launch's id is refused even with ``--latest``.
+
+``--wait SECONDS`` (default 30, at most 3600) is how long to wait for the run
+to record its exit status; ``--wait 0`` returns once it is signalled. A run
+with no exit status when the wait ends is reported as an error: it may still
+be stopping, or may have missed the signal, which happens if it arrives in the
+instant before the run starts, if the launcher ignores SIGTERM, or if the host's
+``ninja`` is older than this command and was just starting a step. A recipe that
+was still preparing a step when the signal came also runs that step to its end.
+Cancelling it again sends the signal again; if ninja is already stopping, it
+then kills its steps without waiting out their grace periods. Nothing is ever
+sent SIGKILL directly, because only the remote ninja can stop steps running in
+sessions of their own.
+
+What it says and its own exit status depend on what became of the run:
+
+.. list-table::
+   :header-rows: 1
+
+   * - The run
+     - ``ninja cancel``
+     - Exit
+   * - exits 130 after the signal
+     - says it stopped
+     - 0
+   * - exits 143 after the signal
+     - says it stopped, and that steps may have been left running
+     - 0
+   * - exits 0 after the signal
+     - says it exited 0 after it was signalled
+     - 0
+   * - exits with anything else after the signal
+     - says a step may still be running; read ``ninja logs``
+     - 1
+   * - had already finished, with any exit status
+     - says so; nothing is signalled
+     - 0
+   * - is signalled with ``--wait 0``
+     - says so
+     - 0
+   * - records no exit status within the wait
+     - says so; it may still be stopping or may have missed the signal
+     - 1
+   * - cannot be verified or cancelled
+     - says why; nothing is signalled
+     - 1
+
+130 is an interrupted ``ninja run``, even one still importing its target; 143
+is one cancelled before ninja had started, or a launcher that does not handle
+SIGTERM, whose own steps may then still be running. A ``ninja`` on the host that
+is older than this command can also exit 130 with a container still running, so
+check the container runtime there if that matters. If the host gives no
+usable answer, for example because the connection was lost while waiting, the
+run may or may not have been signalled: the command says so and exits 1, and
+``ninja status`` shows what became of it. The same is true if you interrupt
+``ninja cancel`` itself while it waits, which exits 130 and does not undo the
+cancel. A usage error exits 2.
+
+Nothing records that a run was cancelled: it shows as ``RUNNING`` until it has
+stopped and as ``FINISHED (exit 130)`` afterwards.
+
+A launch from before ``ninja cancel`` existed cannot be verified and is
+refused; stop it on the host yourself. So is a copied or moved handle, and a
+run launched so recently that it is still starting, for which trying again is
+enough. Slurm launches, including mixed and worker submissions, are refused
+too: use ``scancel``. The host needs a Linux ``/proc``.
 
 ``ninja version`` -- print the version
 --------------------------------------

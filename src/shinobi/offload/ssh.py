@@ -12,7 +12,7 @@ Detaching over SSH without leaving a zombie session or losing the real
 pid is a known-fiddly corner, so it's worth spelling out the mechanism
 `launch_remote` uses:
 
-    setsid bash -c '(<cmd>); echo $? > <exit_file>' </dev/null ><log_file> 2>&1 &
+    setsid bash -c ': shinobi-launch=<launch_id>; trap : TERM; (<setup>; exec -- <cmd>); echo $? > <exit_file>' </dev/null ><log_file> 2>&1 &
     echo $!
 
 - `ssh host <cmd>` runs non-interactively, so the remote shell never
@@ -25,7 +25,7 @@ pid is a known-fiddly corner, so it's worth spelling out the mechanism
   *before* anything runs, so the ssh connection can close as soon as the
   remote shell returns `$!` -- it isn't left waiting on any fd the
   background process still holds open.
-- The `(<cmd>); echo $? > <exit_file>` wrapping (inside the same
+- The `(...); echo $? > <exit_file>` wrapping (inside the same
   backgrounded subshell) is what lets `status_ssh` report real
   success/failure rather than just alive/dead. `ninja run TARGET
   --remote ...` never validates the target's inputs locally (see
@@ -33,6 +33,14 @@ pid is a known-fiddly corner, so it's worth spelling out the mechanism
   since the whole point is running on a host that may have dependencies
   the local machine doesn't), so a bad-input run must surface its failure
   through the handle, not just look "FINISHED".
+- `: shinobi-launch=<launch_id>` does nothing but put the launch id at the
+  front of the wrapper's argv, which is how `cancel_ssh` recognises the
+  process before signalling it.
+- `cancel_ssh` sends SIGTERM to the whole process group. `trap : TERM`
+  keeps the wrapper alive through it so the exit status is still recorded.
+  It must not be `trap '' TERM`: an ignored signal stays ignored across
+  `exec`, and `<cmd>` would never see the cancel. A *caught* one is reset
+  to its default in the subshell, and `exec` leaves no second shell there.
 
 The cab-dependency scan (`find_cab_deps`) is deliberately best-effort: it
 statically walks the target file's AST for `load_file(...)` calls whose
@@ -62,7 +70,7 @@ import yaml
 from shinobi.exceptions import BackendError
 from shinobi.offload import remote_venv as rv
 from shinobi.offload.remote_venv import VENV_OFF, resolve_venv_mode
-from shinobi.offload.tracking import is_launch_id, new_launch_id
+from shinobi.offload.tracking import SIGNALLED, CancelResult, is_launch_id, new_launch_id
 
 
 @dataclass
@@ -91,6 +99,19 @@ _SAFE_HOST = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(@[A-Za-z0-9_][A-Za-z0-9._
 # are quoted and so need no such check; a name is not quotable -- `export
 # 'A B'=x` is a syntax error and `export A=1; rm -rf /` is not.
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# The `launch_remote` wrapper a handle was launched under, recorded as its
+# `wrapper_version`. Bump it when `cancel_command` would no longer recognise
+# or correctly signal a run launched under an earlier one.
+WRAPPER_VERSION = 1
+
+# What `cancel_command` prints. Matched against whole lines, because a login
+# profile may print lines of its own around it.
+_CANCEL_MARK = "shinobi-cancel:"
+_CANCEL_LINE = re.compile(rf"{_CANCEL_MARK} (?:(STOPPED|FINISHED) ([0-9]{{1,3}})|(SIGNALLED|GONE|ORPHANED|UNSUPPORTED|MISMATCH (?:owner|argv|leader|trap)))")
+
+_CANCEL_PID = re.compile(r"[1-9][0-9]{0,9}")
+MAX_CANCEL_WAIT = 3600
 
 
 def parse_remote(spec: str) -> RemoteSpec:
@@ -326,6 +347,8 @@ class RemoteHandle:
         launch_id: UUID of this hand-off, also embedded (first eight
             characters) in the log and exit filenames. It identifies the
             launch only; it is not the remote run's dispatch run id.
+        wrapper_version: The `WRAPPER_VERSION` the run was launched under,
+            or 0 for one that cannot be cancelled.
     """
 
     host: str
@@ -343,6 +366,8 @@ class RemoteHandle:
     # Trailing and defaulted so an existing caller constructing one without
     # it, positionally or by keyword, keeps working.
     launch_id: str = ""
+    # 0 is a run whose wrapper `cancel_ssh` cannot identify.
+    wrapper_version: int = 0
 
 
 @dataclass
@@ -664,6 +689,13 @@ def _venv_activation(remote_path: str, resolved: str | None = None) -> str:
     return f"{first}if [ -f venv/bin/activate ]; then . venv/bin/activate; elif [ -f .venv/bin/activate ]; then . .venv/bin/activate; else echo {shlex.quote(not_found)} >&2; fi; "
 
 
+def _launch_token(launch_id: str) -> str:
+    """How the detached wrapper's `bash -c` text starts. `cancel_command`
+    signals only a process whose argv starts with it.
+    """
+    return f": shinobi-launch={launch_id}; "
+
+
 def launch_remote(
     remote: RemoteSpec,
     remote_target: str,
@@ -709,7 +741,10 @@ def launch_remote(
     log/exit redirects, and `_venv_activation`'s branch order are each
     load-bearing and have each been a bug, so a second copy of them is a
     second place to fix. It is `shlex.join`ed like any other argv, so a
-    multi-word launcher stays one word per element.
+    multi-word launcher stays one word per element. It is `exec`ed, so its
+    first element must be an executable, not a shell builtin, function or
+    `NAME=value` assignment (use `env` for that). For `cancel_ssh` to stop
+    its work, it must tear that work down on SIGTERM.
 
     The log and exit filenames follow the launcher's first element, so a
     caracal run leaves `caracal-run-<ts>-<id8>.log` beside a `ninja run`'s
@@ -767,8 +802,8 @@ def launch_remote(
             raise ValueError(f"{name!r} is not a valid environment variable name -- it is emitted into an `export`, so anything else would be shell syntax rather than a setting")
         env_snippet += f"export {name}={shlex.quote(value)}; "
 
-    inner = f"cd {shlex.quote(remote.path)}; {venv_snippet}{env_snippet}{shlex.join(launcher)} {shlex.quote(remote_target)} {shlex.join(argv)}"
-    wrapped = f"({inner}); echo $? > {shlex.quote(exit_path)}"
+    inner = f"cd {shlex.quote(remote.path)}; {venv_snippet}{env_snippet}exec -- {shlex.join(launcher)} {shlex.quote(remote_target)} {shlex.join(argv)}"
+    wrapped = f"{_launch_token(launch_id)}trap : TERM; ({inner}); echo $? > {shlex.quote(exit_path)}"
     remote_cmd = f"setsid bash -c {shlex.quote(wrapped)} </dev/null >{shlex.quote(log_path)} 2>&1 & echo $!"
 
     proc = _ssh(remote.host, remote_cmd)
@@ -778,7 +813,16 @@ def launch_remote(
     if not pid.isdigit():
         raise BackendError(f"unexpected launch output from {remote.host}: {proc.stdout!r} {proc.stderr!r}")
 
-    return RemoteHandle(host=remote.host, path=remote.path, pid=pid, log_file=log_file, exit_file=exit_file, launched_at=launched_at, launch_id=launch_id)
+    return RemoteHandle(
+        host=remote.host,
+        path=remote.path,
+        pid=pid,
+        log_file=log_file,
+        exit_file=exit_file,
+        launched_at=launched_at,
+        launch_id=launch_id,
+        wrapper_version=WRAPPER_VERSION,
+    )
 
 
 def status_ssh(handle: dict[str, Any]) -> str:
@@ -803,3 +847,126 @@ def status_ssh(handle: dict[str, Any]) -> str:
     if state.state == "FINISHED":
         return "FINISHED (success)" if state.exit_code == 0 else f"FINISHED (exit {state.exit_code}) -- {see}"
     return f"UNKNOWN -- {see}"
+
+
+def cancel_command(pid: str, launch_id: str, exit_path: str, wait: int) -> str:
+    """The remote shell text that verifies one launch and then SIGTERMs its
+    process group, printing one `_CANCEL_LINE`.
+
+    Verifying and signalling are one command so nothing can change in the
+    time an extra round trip would take. A run that recorded an exit status
+    is reported, never signalled. Otherwise process `pid` must belong to this
+    user, be `bash -c '<launch token>...'` exactly, lead its own process
+    group and session (a forked subshell has the same argv but does not), and
+    already catch SIGTERM: signalled any earlier, the wrapper would die
+    without recording an exit status. After signalling it waits up to `wait`
+    seconds for that status.
+
+    `pid` is interpolated unquoted and must have been validated.
+    """
+    m = _CANCEL_MARK
+    return (
+        f"x={shlex.quote(exit_path)}; p={int(pid)}; want={shlex.quote(_launch_token(launch_id))}; t={int(wait)}; "
+        f'said() {{ [ -s "$x" ] && IFS= read -r -n 16 c < "$x" && echo "{m} $1 $c"; }}; '
+        f'no() {{ said FINISHED || echo "{m} $*"; exit 0; }}; '
+        "said FINISHED && exit 0; "
+        "[ -r /proc/self/cmdline ] || no UNSUPPORTED; "
+        '[ -e "/proc/$p" ] || { kill -0 -- "-$p" 2>/dev/null && no ORPHANED; no GONE; }; '
+        '[ -O "/proc/$p" ] || no MISMATCH owner; '
+        "a0=; a1=; a2=; { IFS= read -r -d '' a0 && IFS= read -r -d '' a1 && IFS= read -r -d '' a2; } 2>/dev/null < \"/proc/$p/cmdline\"; "
+        '{ [ "$a0" = bash ] && [ "$a1" = -c ] && [ "${a2:0:${#want}}" = "$want" ]; } || no MISMATCH argv; '
+        # Everything up to the last `) ` is the pid and the command name.
+        'st=; IFS= read -r st 2>/dev/null < "/proc/$p/stat"; st=${st##*) }; set -- $st; '
+        '{ [ "$3" = "$p" ] && [ "$4" = "$p" ]; } || no MISMATCH leader; '
+        # SIGTERM is 15, so bit 14 of the caught-signal mask.
+        'g=; while read -r k v; do [ "$k" = SigCgt: ] && g=$v; done 2>/dev/null < "/proc/$p/status"; '
+        '{ [ -n "$g" ] && [ $(( 0x${g: -4} & 0x4000 )) -ne 0 ]; } || no MISMATCH trap; '
+        'kill -s TERM -- "-$p" 2>/dev/null || no GONE; '
+        'n=0; until [ "$n" -ge "$t" ] || [ -s "$x" ]; do sleep 1; n=$((n+1)); done; '
+        f"said STOPPED || echo '{m} SIGNALLED'"
+    )
+
+
+def _cancel_refusal(marker: str, host: str, pid: str, exit_path: str) -> str:
+    """What a refusal marker from `cancel_command` means, for the operator."""
+    reasons = {
+        "GONE": f"no process {pid} was found there and {exit_path} holds no exit status: the run may have been killed outright, or {host} may not reach the machine it was launched on",
+        "ORPHANED": f"process {pid} is gone without recording an exit status, but processes remain in the process group the run used; look at group {pid} on the host to see whether they are the run's",
+        "UNSUPPORTED": "cancelling needs a readable /proc there to verify the run's process",
+        "MISMATCH owner": f"process {pid} there could not be confirmed to belong to the user you log in as",
+        "MISMATCH argv": f"process {pid} there could not be confirmed as this launch: if the run was launched only a moment ago it may still be starting, so try again; otherwise the pid may have been reused by another process",
+        "MISMATCH leader": f"process {pid} there could not be confirmed to lead its own process group and session, as a launch's own process does",
+        "MISMATCH trap": f"process {pid} there could not be confirmed to handle SIGTERM: if the run was launched only a moment ago it may still be starting, so try again",
+    }
+    return f"not cancelled on {host}: {reasons[marker]}. Nothing was signalled"
+
+
+def cancel_ssh(handle: dict[str, Any], *, launch_id: str, wait: int = 30) -> CancelResult:
+    """Ask the detached run of launch `launch_id` to stop, by SIGTERM to its
+    process group, and wait up to `wait` seconds for its exit status.
+
+    This is one ssh round trip that verifies the process before signalling it
+    (see `cancel_command`). The outcome is `STOPPED` when an exit status
+    appeared after the signal, `FINISHED` when the run had already recorded
+    one and nothing was signalled, and `SIGNALLED` when none appeared in time.
+    `STOPPED` says the launcher exited, not that everything it started did:
+    judge that by the exit status.
+
+    Only the launcher is signalled, so it must tear its own work down on
+    SIGTERM, as `ninja run` does; a launcher that does not leaves the tools it
+    started in sessions of their own running. A downstream CLI that keeps its
+    own handles may call this directly.
+
+    Raises:
+        BackendError: The run cannot be cancelled, in which case nothing was
+            signalled and the message says so, or the host gave no usable
+            answer, in which case the run may or may not have been signalled.
+        ValueError: `wait` is not an integer from 0 to `MAX_CANCEL_WAIT`.
+    """
+    if type(wait) is not int or not 0 <= wait <= MAX_CANCEL_WAIT:
+        raise ValueError(f"wait must be an integer from 0 to {MAX_CANCEL_WAIT}, got {wait!r}")
+
+    def malformed(key: str, expected: str) -> BackendError:
+        return BackendError(f"malformed handle: {key!r} must be {expected}, got {handle.get(key)!r}; nothing was signalled")
+
+    if not is_launch_id(launch_id) or handle.get("launch_id") != launch_id:
+        raise malformed("launch_id", f"the launch id being cancelled ({launch_id!r})")
+    version = handle.get("wrapper_version", 0)
+    if type(version) is not int or version < 0:
+        raise malformed("wrapper_version", "a non-negative integer")
+    if version == 0:
+        raise BackendError("this run was launched without support for being cancelled, so its process cannot be verified; stop it on the host yourself. Nothing was signalled")
+    if version != WRAPPER_VERSION:
+        raise BackendError(f"this run was launched by a newer ninja (wrapper version {version}); cancel it with that version. Nothing was signalled")
+    host, path, pid, exit_file = (handle.get(key) for key in ("host", "path", "pid", "exit_file"))
+    # `fullmatch`, because `$` would accept a trailing newline.
+    if not isinstance(host, str) or not _SAFE_HOST.fullmatch(host):
+        raise malformed("host", "a plain [user@]hostname")
+    # Never 1, nor a number a 32-bit pid would wrap to 1: `kill -- -1` signals
+    # every process the user has.
+    if not isinstance(pid, str) or not _CANCEL_PID.fullmatch(pid) or not 2 <= int(pid) < 2**31:
+        raise malformed("pid", "a process id of at least 2, as a string")
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise malformed("path", "a non-empty path")
+    if not isinstance(exit_file, str) or exit_file in ("", ".", "..") or "/" in exit_file or "\0" in exit_file:
+        raise malformed("exit_file", "a plain file name")
+
+    exit_path = f"{path.rstrip('/')}/{exit_file}"
+    unknown = "the run may or may not have been signalled; `ninja status` shows what became of it"
+    try:
+        proc = _ssh(host, cancel_command(pid, launch_id, exit_path, wait))
+    except UnicodeDecodeError:
+        raise BackendError(f"no usable answer from {host} (its output was not text): {unknown}") from None
+    except (OSError, UnicodeEncodeError) as exc:
+        raise BackendError(f"could not run ssh: {exc}; nothing was signalled") from None
+    answers = [match for match in map(_CANCEL_LINE.fullmatch, proc.stdout.splitlines()) if match]
+    if proc.returncode != 0 or not answers:
+        said = " ".join(proc.stderr.split())
+        raise BackendError(f"no usable answer from {host} (ssh exit status {proc.returncode}{': ' + said if said else ''}): {unknown}")
+    # The markers with an exit status are spelled as the outcomes are.
+    outcome, code, other = answers[-1].groups()
+    if outcome:
+        return CancelResult(outcome, int(code))
+    if other == "SIGNALLED":
+        return CancelResult(SIGNALLED)
+    raise BackendError(_cancel_refusal(other, host, pid, exit_path))

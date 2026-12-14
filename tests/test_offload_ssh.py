@@ -23,6 +23,7 @@ from shinobi.offload.remote_venv import (
 )
 from shinobi.offload.ssh import (
     _venv_activation,
+    RemoteHandle,
     RemoteSpec,
     resolve_remote_venv,
     find_cab_deps,
@@ -305,6 +306,25 @@ def test_launch_remote_mints_an_id_and_names_its_files_after_it(monkeypatch):
     assert first.launch_id != second.launch_id
     assert first.log_file != second.log_file
     assert first.exit_file != second.exit_file
+
+
+def test_launch_remote_wraps_the_run_so_it_can_be_cancelled(monkeypatch):
+    commands = []
+
+    def fake_run(args, **kwargs):
+        commands.append(args[-1])
+        return _FakeProc(returncode=0, stdout="7\n")
+
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", fake_run)
+    handle = launch_remote(RemoteSpec("host", "/p"), "recipe.py:tool", ["--text", "hi"], venv="off")
+
+    wrapped = shlex.split(shlex.split(commands[0])[2])[3]
+    assert wrapped == f": shinobi-launch={handle.launch_id}; trap : TERM; (cd /p; exec -- ninja run recipe.py:tool --text hi); echo $? > /p/{handle.exit_file}"
+    assert handle.wrapper_version == 1
+
+
+def test_remote_handle_defaults_to_one_that_cannot_be_cancelled():
+    assert RemoteHandle("host", "/p", "7", "l.log", "e.exit").wrapper_version == 0
 
 
 def test_launch_remote_uses_a_supplied_launch_id(monkeypatch):

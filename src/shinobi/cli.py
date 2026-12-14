@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import importlib
 import importlib.util
 import json
@@ -12,13 +13,14 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import NoReturn
 
 import click
 
 import shinobi
 from shinobi._state_cli import state
 from shinobi.backends import registered_backend_names
-from shinobi.backends._stream import TeardownIncomplete, install_signal_handlers, terminate_all
+from shinobi.backends._stream import TeardownIncomplete, forget_unconfirmed, install_signal_handlers, still_running, terminate_all
 from shinobi.clickutil import build_options, input_files_argument, resolve_inputs
 from shinobi.config import AppConfig
 from shinobi.dag import graph_nodes, render_dag, render_step
@@ -36,6 +38,7 @@ from shinobi.offload import (
     submit_slurm,
     submit_worker_slurm,
 )
+from shinobi.offload.ssh import MAX_CANCEL_WAIT
 from shinobi.storage import SharedStorageError
 from shinobi.steps.dispatch import _dispatch, _prepare_inputs
 from shinobi.steps.schema import Cab, Recipe, Scope, StepRef, paths_overlap
@@ -526,7 +529,66 @@ def _run_remote(
     click.echo(f"launched on {remote_spec.host} (detached, pid={handle.pid}, id={short_id})")
     click.echo(f"  handle: {handle_path}")
     click.echo(f"  watch:  ninja logs {short_id} --follow")
+    click.echo(f"  stop:   ninja cancel {short_id}")
     click.echo("  list:   ninja runs")
+
+
+def _behind(exc: BaseException, kind: type[BaseException]) -> BaseException | None:
+    """The first `kind` among `exc` and everything that led to it, by cause or
+    by context -- which `raise ... from None` hides but keeps.
+    """
+    pending: list[BaseException | None] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        if isinstance(current, kind):
+            return current
+        seen.add(id(current))
+        pending += [current.__context__, current.__cause__]
+    return None
+
+
+def _exit_interrupted(ctx: click.Context, message: str, exc: BaseException) -> NoReturn:
+    """End an interrupted `ninja run`: exit 130 with `message`, or exit 1 if
+    anything could not be stopped.
+
+    The two must stay distinct: exit 1 is a failure the user has to act on,
+    because something is *still running*. A further interrupt can replace the
+    `TeardownIncomplete` that said so, hence the look behind `exc`.
+    """
+    # A backstop: whoever held the interrupt has normally torn its own child
+    # down on the way out, and this costs nothing when there is none.
+    terminate_all(reason="interrupted")
+    incomplete = _behind(exc, TeardownIncomplete)
+    if incomplete is not None:
+        raise click.ClickException(str(incomplete)) from None
+    if running := still_running():
+        raise click.ClickException(f"{message}, but {', '.join(running)} could not be stopped; see the log") from None
+    click.echo(message, err=True)
+    ctx.exit(130)  # the conventional shell code for death by SIGINT
+
+
+def _exits_130_when_interrupted(command):
+    """Make an interrupt anywhere in `ninja run` exit 130, not only one during
+    dispatch: click turns one it sees itself into `Aborted!` and exit 1.
+    """
+
+    @functools.wraps(command)
+    def wrapped(ctx: click.Context, target: str, **kwargs):
+        forget_unconfirmed()
+        try:
+            return command(ctx, target, **kwargs)
+        except (KeyboardInterrupt, click.Abort) as exc:
+            if _behind(exc, KeyboardInterrupt) is None:
+                raise  # an abort of another kind, such as end of input at a prompt
+            message = f"'{target}' interrupted"
+            if kwargs["remote"]:
+                message += f"; it may already have been launched on {kwargs['remote']}"
+            _exit_interrupted(ctx, message, exc)
+
+    return wrapped
 
 
 @main.command(
@@ -639,6 +701,7 @@ def _run_remote(
 )
 @click.option("--static-target-only", is_flag=True, hidden=True)
 @click.pass_context
+@_exits_130_when_interrupted
 def run(
     ctx: click.Context,
     target: str,
@@ -795,21 +858,10 @@ def run(
         except (ShinobiError, RecipeGraphError) as exc:
             raise click.ClickException(str(exc)) from None
         except TeardownIncomplete as exc:
-            # Distinct from an ordinary interrupt, and must stay distinct: it
-            # means something is *still running*. Exit 1, not 130 -- this is a
-            # failure the user has to act on, not a clean cancellation.
+            # Not an ordinary interrupt: see `_exit_interrupted`.
             raise click.ClickException(str(exc)) from None
-        except KeyboardInterrupt:
-            # By here the step's own process tree is already down: whichever
-            # of `run_streaming` or the recipe scheduler was holding the
-            # interrupt tore it down on the way out. This call is the
-            # backstop for a Ctrl-C that landed anywhere else in dispatch
-            # (resolving wiring, hashing inputs) with a child still live --
-            # it costs nothing when there is none. What the user gets is a
-            # single honest line instead of a traceback through click.
-            terminate_all(reason="interrupted")
-            click.echo(f"'{scope.name}' interrupted", err=True)
-            ctx.exit(130)  # the conventional shell code for death by SIGINT
+        except KeyboardInterrupt as exc:
+            _exit_interrupted(ctx, f"'{scope.name}' interrupted", exc)
         # When streaming happened, every line already printed live as it
         # ran -- dumping the same captured text again here would just
         # repeat it. Only fall back to the old one-shot dump when
@@ -1495,13 +1547,27 @@ def _printable(value: object) -> str:
     return _CONTROL_CHARACTERS.sub(lambda match: f"\\x{ord(match.group()):02x}" if match.group() < "\u0100" else f"\\u{ord(match.group()):04x}", str(value))
 
 
-def _resolve_run(run: str, workdir: str | None):
-    """`tracking.find` with its refusals turned into operator-facing errors."""
+def _resolve_run(run: str, workdir: str | None, *, unique: bool = False, latest: bool = False):
+    """`tracking.find` with its refusals turned into operator-facing errors.
+
+    `unique` is for a command that acts on the run: a name several launches
+    share is refused, unless `latest` asks for the newest of them. A name that
+    also spells the start of a differently named launch's id is refused even
+    then.
+    """
     from shinobi.offload.tracking import AmbiguousLaunchError, find
 
     try:
-        return find(run, workdir)
+        return find(run, workdir, unique=unique)
     except AmbiguousLaunchError as exc:
+        if unique:
+            name_only = all(launch.name == run for launch in exc.candidates)
+            if latest and name_only:
+                return exc.candidates[-1]
+            hint = "give the full launch id" + (", or --latest for the newest" if name_only else "")
+            # In full, because a shortened id may be what was ambiguous.
+            listed = "\n".join(f"  {_printable(launch.launch_id or launch.display_id)}  {_printable(launch.name)}  {_printable(launch.handle_path)}" for launch in exc.candidates)
+            raise click.ClickException(f"{run!r} matches {len(exc.candidates)} launches; {hint}:\n{listed}") from None
         listed = "\n".join(f"  {_printable(launch.display_id)}  {_printable(launch.name)}  {_printable(launch.handle_path)}" for launch in exc.candidates)
         raise click.ClickException(f"{run!r} matches {len(exc.candidates)} launches; use a longer id or a handle path:\n{listed}") from None
     except LookupError as exc:
@@ -1569,6 +1635,69 @@ def show_status(handle_file: str, workdir: str | None) -> None:
             raise click.ClickException(f"unknown engine in handle: {engine!r}")
     except ShinobiError as exc:
         raise click.ClickException(str(exc)) from None
+
+
+@main.command("cancel")
+@click.argument("run")
+@click.option("--latest", is_flag=True, help="If several launches share the name RUN, cancel the newest instead of refusing.")
+@click.option("--wait", "wait", type=click.IntRange(0, MAX_CANCEL_WAIT), default=30, show_default=True, help="Seconds to wait for the run to stop; 0 returns once it is signalled.")
+@click.option("--workdir", "workdir", default=None, help="Directory to look for launch dirs under (default: cwd).")
+@click.pass_context
+def cancel_run(ctx: click.Context, run: str, latest: bool, wait: int, workdir: str | None) -> None:
+    """Stop a detached `ninja run --remote` launch.
+
+    RUN is a name or launch id from `ninja runs`, or a path to a handle
+    file. A reference that could mean more than one launch is refused and the
+    candidates listed.
+
+    The run's process is verified on its host and then sent SIGTERM, which
+    makes ninja stop its steps and exit, as Ctrl-C does. Cancelling again
+    while it is still stopping skips the steps' grace periods.
+
+    Exits 0 if the run stopped, had already finished, or was signalled with
+    `--wait 0`, and 1 if it could not be cancelled, was not confirmed to have
+    stopped in time, or ended in a way that may have left a step running. A
+    run that exits 143 counts as stopped, with a warning. Interrupting this
+    command does not undo the cancel, and exits 130.
+    """
+    from shinobi.offload.tracking import FINISHED, SIGNALLED, cancel
+
+    launch = _resolve_run(run, workdir, unique=True, latest=latest)
+    what = f"{_printable(launch.name)} ({launch.launch_id}) on {_printable(launch.host)}"
+    # How the commands suggested below have to name this launch to find it too.
+    if launch.handle_path in (Path(run), Path(run) / "handle.json"):
+        same = _printable(shlex.quote(run))
+    else:
+        same = str(launch.launch_id) + (f" --workdir {_printable(shlex.quote(workdir))}" if workdir else "")
+    try:
+        result = cancel(launch, wait=wait)
+    except ShinobiError as exc:
+        raise click.ClickException(_printable(exc)) from None
+    except KeyboardInterrupt:
+        click.echo(f"interrupted while cancelling {what}; the run may or may not have been signalled. Check it with `ninja status {same}`", err=True)
+        ctx.exit(130)
+
+    if result.outcome == FINISHED:
+        click.echo(f"{what} had already finished (exit {result.exit_code}); nothing to cancel")
+    elif result.outcome == SIGNALLED:
+        if wait:
+            raise click.ClickException(
+                f"sent SIGTERM to {what}, but it had recorded no exit status after {wait} s: it may still be stopping, or may have missed the signal. "
+                f"Check `ninja status {same}`. Cancelling again sends the signal again; if ninja is already stopping, it then kills its steps without further grace"
+            )
+        click.echo(f"sent SIGTERM to {what}; not waiting for it to stop")
+    elif result.exit_code == 130:
+        click.echo(f"stopped {what}: exit 130")
+    elif result.exit_code == 143:
+        click.echo(
+            f"stopped {what}: exit 143. Either ninja had not started yet, or its launcher does not handle SIGTERM and may have left steps running; `ninja logs {same}` shows how far it got"
+        )
+    elif result.exit_code == 0:
+        click.echo(f"{what} exited 0 after it was signalled")
+    else:
+        raise click.ClickException(
+            f"{what} ended with exit {result.exit_code} after it was signalled, not as an interrupted run does; a step may still be running. Read `ninja logs {same}`"
+        )
 
 
 def _elapsed(launch, state=None) -> str:

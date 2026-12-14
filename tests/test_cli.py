@@ -654,7 +654,9 @@ def test_run_remote_twice_keeps_both_handles(monkeypatch, tmp_path):
         assert data["pid"] == "12345"
         assert data["launch_id"][:8] in data["log_file"]
         assert str(path) in result.output
+        assert data["wrapper_version"] == 1
         assert f"ninja logs {data['launch_id'][:8]} --follow" in result.output
+        assert f"stop:   ninja cancel {data['launch_id'][:8]}" in result.output
 
 
 def test_compile_submit_writes_a_unique_handle_and_per_launch_logs(monkeypatch, tmp_path):
