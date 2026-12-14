@@ -168,7 +168,7 @@ def test_launch_remote_captures_pid_from_echoed_output(monkeypatch):
     assert len(args) == 4  # single trailing arg after `-- host` -- see _ssh()'s docstring on why
     remote_cmd = args[-1]
     assert remote_cmd.startswith("bash -lc ")
-    assert "setsid bash -c" in remote_cmd
+    assert "setsid env -u POSIXLY_CORRECT bash -c" in remote_cmd
     assert ". venv/bin/activate" in remote_cmd
     assert "recipe.py:tool" in remote_cmd
     assert "/remote/path/ninja-run-" in remote_cmd  # log/exit paths are absolute, not cwd-relative
@@ -318,8 +318,13 @@ def test_launch_remote_wraps_the_run_so_it_can_be_cancelled(monkeypatch):
     monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", fake_run)
     handle = launch_remote(RemoteSpec("host", "/p"), "recipe.py:tool", ["--text", "hi"], venv="off")
 
-    wrapped = shlex.split(shlex.split(commands[0])[2])[3]
-    assert wrapped == f": shinobi-launch={handle.launch_id}; trap : TERM; (cd /p; exec -- ninja run recipe.py:tool --text hi); echo $? > /p/{handle.exit_file}"
+    *detach, wrapped = shlex.split(shlex.split(commands[0])[2])[:7]
+    assert detach == ["setsid", "env", "-u", "POSIXLY_CORRECT", "bash", "-c"]
+    assert wrapped == (
+        f": shinobi-launch={handle.launch_id}; shinobi_signalled=; "
+        "exec 9> >(trap '' TERM; while read -r request; do [ \"$request\" = cancel ] && kill -s TERM 0; done); trap shinobi_signalled=1 TERM; "
+        f'(cd /p; exec -- ninja run recipe.py:tool --text hi) 9>&-; echo "$? {handle.launch_id}${{shinobi_signalled:+ signalled}}" > /p/{handle.exit_file}'
+    )
     assert handle.wrapper_version == 1
 
 
@@ -392,10 +397,10 @@ def test_launch_remote_quotes_env_values(monkeypatch):
     )
 
     # Two layers of quoting sit between here and the export -- `bash -lc
-    # <inner>` and `setsid bash -c <wrapped>` -- so unwrap them the way the
+    # <inner>` and `setsid env ... bash -c <wrapped>` -- so unwrap them the way the
     # remote shells will, rather than matching the doubly-escaped text.
     inner = shlex.split(captured["args"][-1])[2]
-    wrapped = shlex.split(inner)[3]
+    wrapped = shlex.split(inner)[6]
     assert "export EVIL='x; rm -rf /'" in wrapped  # one word, not a command separator
 
 

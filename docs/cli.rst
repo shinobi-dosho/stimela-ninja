@@ -636,8 +636,10 @@ reports that rather than guessing. ``ninja runs`` still tracks it.
 
 It sends SIGTERM to the run on its host, so ninja there stops its steps and
 releases the workspace as it does for Ctrl-C (see
-:ref:`interrupting-a-run`). Before signalling, the same remote command verifies
-that the recorded process is that launch; if it cannot, nothing is signalled.
+:ref:`interrupting-a-run`). The same remote command first verifies that the
+recorded process is that launch, and then has that process's own listener send
+the signal, so a process id reused by something else is never signalled. If it
+cannot verify the process, nothing is signalled.
 
 A stopped run may still have work on a cluster: jobs its steps submitted through
 the blocking ``slurm`` backend keep running, and need ``scancel`` (also in
@@ -645,14 +647,16 @@ the blocking ``slurm`` backend keep running, and need ``scancel`` (also in
 
 Killing the pid that ``ninja run --remote`` prints does not stop the run. It is
 the pid of a wrapper that ignores a plain ``kill`` so that it can record the
-run's exit status; use ``ninja cancel``.
+run's exit status; use ``ninja cancel``. Such a ``kill`` still counts as a signal
+in the table below, so if the run later fails by itself ``ninja cancel`` warns
+that a step may still be running.
 
 RUN is a launch id, a prefix of one, a name or a handle path. A reference that
 could mean more than one launch is refused and the candidates listed,
 including a name several launches share, for which ``ninja status`` and
 ``ninja logs`` take the newest. Give the full launch id, or add ``--latest``
 to cancel the newest launch of a shared name. A name that also spells the
-start of a differently named launch's id is refused even with ``--latest``.
+start of another launch's id is refused even with ``--latest``.
 
 ``--wait SECONDS`` (default 30, at most 3600) is how long to wait for the run
 to record its exit status; ``--wait 0`` returns once it is signalled. A run
@@ -674,19 +678,19 @@ What it says and its own exit status depend on what became of the run:
    * - The run
      - ``ninja cancel``
      - Exit
-   * - exits 130 after the signal
+   * - exited 130 after a signal
      - says it stopped
      - 0
-   * - exits 143 after the signal
+   * - exited 143 after a signal
      - says it stopped, and that steps may have been left running
      - 0
-   * - exits 0 after the signal
+   * - exited 0 after a signal
      - says it exited 0 after it was signalled
      - 0
-   * - exits with anything else after the signal
+   * - exited with anything else after a signal
      - says a step may still be running; read ``ninja logs``
      - 1
-   * - had already finished, with any exit status
+   * - finished without being signalled, with any exit status
      - says so; nothing is signalled
      - 0
    * - is signalled with ``--wait 0``
@@ -699,6 +703,15 @@ What it says and its own exit status depend on what became of the run:
      - says why; nothing is signalled
      - 1
 
+The signal may be this command's or an earlier one's: the run records with its
+exit status whether it was signalled, so cancelling it again reports the same
+outcome. After ``--wait 0``, or a wait that ran out, that is how to learn whether
+it stopped cleanly.
+
+An exit status counts only if it names this launch and the run's process has
+exited. If the exit file belongs to another launch, or holds a status although
+the run's process is still going, the command says so and exits 1.
+
 130 is an interrupted ``ninja run``, even one still importing its target; 143
 is one cancelled before ninja had started, or a launcher that does not handle
 SIGTERM, whose own steps may then still be running. A ``ninja`` on the host that
@@ -710,8 +723,8 @@ run may or may not have been signalled: the command says so and exits 1, and
 ``ninja cancel`` itself while it waits, which exits 130 and does not undo the
 cancel. A usage error exits 2.
 
-Nothing records that a run was cancelled: it shows as ``RUNNING`` until it has
-stopped and as ``FINISHED (exit 130)`` afterwards.
+``ninja status`` and ``ninja runs`` have no state for a cancelled run: it shows
+as ``RUNNING`` until it has stopped and as ``FINISHED (exit 130)`` afterwards.
 
 A launch from before ``ninja cancel`` existed cannot be verified and is
 refused; stop it on the host yourself. So is a copied or moved handle, and a

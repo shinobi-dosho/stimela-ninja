@@ -1552,8 +1552,7 @@ def _resolve_run(run: str, workdir: str | None, *, unique: bool = False, latest:
 
     `unique` is for a command that acts on the run: a name several launches
     share is refused, unless `latest` asks for the newest of them. A name that
-    also spells the start of a differently named launch's id is refused even
-    then.
+    also spells the start of another launch's id is refused even then.
     """
     from shinobi.offload.tracking import AmbiguousLaunchError, find
 
@@ -1561,10 +1560,9 @@ def _resolve_run(run: str, workdir: str | None, *, unique: bool = False, latest:
         return find(run, workdir, unique=unique)
     except AmbiguousLaunchError as exc:
         if unique:
-            name_only = all(launch.name == run for launch in exc.candidates)
-            if latest and name_only:
+            if latest and exc.name_only:
                 return exc.candidates[-1]
-            hint = "give the full launch id" + (", or --latest for the newest" if name_only else "")
+            hint = "give the full launch id" + (", or --latest for the newest" if exc.name_only else "")
             # In full, because a shortened id may be what was ambiguous.
             listed = "\n".join(f"  {_printable(launch.launch_id or launch.display_id)}  {_printable(launch.name)}  {_printable(launch.handle_path)}" for launch in exc.candidates)
             raise click.ClickException(f"{run!r} matches {len(exc.candidates)} launches; {hint}:\n{listed}") from None
@@ -1657,8 +1655,9 @@ def cancel_run(ctx: click.Context, run: str, latest: bool, wait: int, workdir: s
     Exits 0 if the run stopped, had already finished, or was signalled with
     `--wait 0`, and 1 if it could not be cancelled, was not confirmed to have
     stopped in time, or ended in a way that may have left a step running. A
-    run that exits 143 counts as stopped, with a warning. Interrupting this
-    command does not undo the cancel, and exits 130.
+    run that exits 143 counts as stopped, with a warning. Cancelling a run
+    that an earlier cancel stopped reports how it ended again. Interrupting
+    this command does not undo the cancel, and exits 130.
     """
     from shinobi.offload.tracking import FINISHED, SIGNALLED, cancel
 

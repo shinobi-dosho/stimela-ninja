@@ -12,7 +12,7 @@ Detaching over SSH without leaving a zombie session or losing the real
 pid is a known-fiddly corner, so it's worth spelling out the mechanism
 `launch_remote` uses:
 
-    setsid bash -c ': shinobi-launch=<launch_id>; trap : TERM; (<setup>; exec -- <cmd>); echo $? > <exit_file>' </dev/null ><log_file> 2>&1 &
+    setsid env -u POSIXLY_CORRECT bash -c ': shinobi-launch=<launch_id>; <listener>; trap <note it> TERM; (<setup>; exec -- <cmd>); echo "$? <launch_id>[ signalled]" > <exit_file>' </dev/null ><log_file> 2>&1 &
     echo $!
 
 - `ssh host <cmd>` runs non-interactively, so the remote shell never
@@ -25,22 +25,31 @@ pid is a known-fiddly corner, so it's worth spelling out the mechanism
   *before* anything runs, so the ssh connection can close as soon as the
   remote shell returns `$!` -- it isn't left waiting on any fd the
   background process still holds open.
-- The `(...); echo $? > <exit_file>` wrapping (inside the same
+- The `(...); echo ... > <exit_file>` wrapping (inside the same
   backgrounded subshell) is what lets `status_ssh` report real
   success/failure rather than just alive/dead. `ninja run TARGET
   --remote ...` never validates the target's inputs locally (see
   `cli.py`'s `run()` -- `--remote` deliberately skips `_resolve_target`,
   since the whole point is running on a host that may have dependencies
   the local machine doesn't), so a bad-input run must surface its failure
-  through the handle, not just look "FINISHED".
+  through the handle, not just look "FINISHED". The record names the launch
+  it belongs to, so a wrong or stale exit file is not taken for this run's,
+  and says whether the run was signalled first, so every later `cancel_ssh`
+  reports what the first one did.
 - `: shinobi-launch=<launch_id>` does nothing but put the launch id at the
   front of the wrapper's argv, which is how `cancel_ssh` recognises the
-  process before signalling it.
-- `cancel_ssh` sends SIGTERM to the whole process group. `trap : TERM`
-  keeps the wrapper alive through it so the exit status is still recorded.
-  It must not be `trap '' TERM`: an ignored signal stays ignored across
-  `exec`, and `<cmd>` would never see the cancel. A *caught* one is reset
-  to its default in the subshell, and `exec` leaves no second shell there.
+  process.
+- `cancel_ssh` never signals a process id: between checking one and
+  signalling it, the process could exit and the number be reused. It writes
+  a request to the pipe the wrapper holds open, through the same `/proc`
+  directory it checked, which stops working when that process exits. The
+  `<listener>` at the other end sends SIGTERM to its own process group, which
+  is the run's and cannot be any other. It ends when the wrapper does.
+- The TERM trap keeps the wrapper alive through that signal to write the
+  record. It must not be `trap '' TERM`: an ignored signal stays ignored
+  across `exec`, and `<cmd>` would never see the cancel. A *caught* one is
+  reset to its default in the subshell, and `exec` leaves no second shell
+  there.
 
 The cab-dependency scan (`find_cab_deps`) is deliberately best-effort: it
 statically walks the target file's AST for `load_file(...)` calls whose
@@ -102,13 +111,20 @@ _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # The `launch_remote` wrapper a handle was launched under, recorded as its
 # `wrapper_version`. Bump it when `cancel_command` would no longer recognise
-# or correctly signal a run launched under an earlier one.
+# or correctly stop a run launched under an earlier one.
 WRAPPER_VERSION = 1
+
+# The wrapper's file descriptor for cancel requests, and the process reading
+# them. That one ignores SIGTERM because it is in the group it signals.
+_CANCEL_FD = 9
+_LISTENER = f"exec {_CANCEL_FD}> >(trap '' TERM; while read -r request; do [ \"$request\" = cancel ] && kill -s TERM 0; done)"
 
 # What `cancel_command` prints. Matched against whole lines, because a login
 # profile may print lines of its own around it.
 _CANCEL_MARK = "shinobi-cancel:"
-_CANCEL_LINE = re.compile(rf"{_CANCEL_MARK} (?:(STOPPED|FINISHED) ([0-9]{{1,3}})|(SIGNALLED|GONE|ORPHANED|UNSUPPORTED|MISMATCH (?:owner|argv|leader|trap)))")
+_CANCEL_LINE = re.compile(
+    rf"{_CANCEL_MARK} (?:(STOPPED|FINISHED) ([0-9]{{1,3}})|(SIGNALLED|GONE|ORPHANED|UNSUPPORTED|UNHEARD|MISMATCH (?:owner|argv|leader|trap)|(?:SIGNALLED )?(?:CONFLICT|MISRECORD)))"
+)
 
 _CANCEL_PID = re.compile(r"[1-9][0-9]{0,9}")
 MAX_CANCEL_WAIT = 3600
@@ -691,7 +707,7 @@ def _venv_activation(remote_path: str, resolved: str | None = None) -> str:
 
 def _launch_token(launch_id: str) -> str:
     """How the detached wrapper's `bash -c` text starts. `cancel_command`
-    signals only a process whose argv starts with it.
+    stops only a process whose argv starts with it.
     """
     return f": shinobi-launch={launch_id}; "
 
@@ -803,8 +819,16 @@ def launch_remote(
         env_snippet += f"export {name}={shlex.quote(value)}; "
 
     inner = f"cd {shlex.quote(remote.path)}; {venv_snippet}{env_snippet}exec -- {shlex.join(launcher)} {shlex.quote(remote_target)} {shlex.join(argv)}"
-    wrapped = f"{_launch_token(launch_id)}trap : TERM; ({inner}); echo $? > {shlex.quote(exit_path)}"
-    remote_cmd = f"setsid bash -c {shlex.quote(wrapped)} </dev/null >{shlex.quote(log_path)} 2>&1 & echo $!"
+    # The listener before the trap: `cancel_command` takes the trap as the sign
+    # that the pipe is there. The launcher must not inherit the pipe, or
+    # whatever it leaves behind would keep the listener waiting.
+    wrapped = (
+        f"{_launch_token(launch_id)}shinobi_signalled=; {_LISTENER}; trap shinobi_signalled=1 TERM; "
+        f'({inner}) {_CANCEL_FD}>&-; echo "$? {launch_id}${{shinobi_signalled:+ signalled}}" > {shlex.quote(exit_path)}'
+    )
+    # POSIX mode before bash 5.1 has no `>(...)`, and the wrapper would not even
+    # parse. `env` execs bash, so the pid and argv are what they were.
+    remote_cmd = f"setsid env -u POSIXLY_CORRECT bash -c {shlex.quote(wrapped)} </dev/null >{shlex.quote(log_path)} 2>&1 & echo $!"
 
     proc = _ssh(remote.host, remote_cmd)
     if proc.returncode != 0:
@@ -841,7 +865,7 @@ def status_ssh(handle: dict[str, Any]) -> str:
     state = probe_ssh(handle)
     if state.state == "RUNNING":
         return "RUNNING"
-    if state.detail.startswith("malformed handle"):
+    if state.detail.startswith(("malformed handle", "exit file")):
         return f"UNKNOWN -- {state.detail}"
     see = f"see {handle['path']}/{handle.get('log_file')}"
     if state.state == "FINISHED":
@@ -850,40 +874,55 @@ def status_ssh(handle: dict[str, Any]) -> str:
 
 
 def cancel_command(pid: str, launch_id: str, exit_path: str, wait: int) -> str:
-    """The remote shell text that verifies one launch and then SIGTERMs its
-    process group, printing one `_CANCEL_LINE`.
+    """The remote shell text that verifies one launch and then asks it to
+    stop, printing one `_CANCEL_LINE`.
 
-    Verifying and signalling are one command so nothing can change in the
-    time an extra round trip would take. A run that recorded an exit status
-    is reported, never signalled. Otherwise process `pid` must belong to this
-    user, be `bash -c '<launch token>...'` exactly, lead its own process
-    group and session (a forked subshell has the same argv but does not), and
-    already catch SIGTERM: signalled any earlier, the wrapper would die
-    without recording an exit status. After signalling it waits up to `wait`
-    seconds for that status.
+    It works from inside `/proc/<pid>`, which stays that process's: once the
+    process has exited everything there fails, even if the pid is reused. The
+    process must belong to this user, be `bash -c '<launch token>...'`
+    exactly, lead its own process group and session (a forked subshell has
+    the same argv but does not), and already catch SIGTERM: signalled any
+    earlier, the wrapper would die without recording an exit status. The
+    request then goes to the pipe that same process holds, and the run's own
+    listener signals its group. Nothing here signals anything.
+
+    An exit status counts only if the record names this launch and the
+    launch's process has exited, which it gets a few seconds to do. A run
+    with one is reported and not asked to stop. After asking, this waits up
+    to `wait` seconds for one.
 
     `pid` is interpolated unquoted and must have been validated.
     """
     m = _CANCEL_MARK
     return (
-        f"x={shlex.quote(exit_path)}; p={int(pid)}; want={shlex.quote(_launch_token(launch_id))}; t={int(wait)}; "
-        f'said() {{ [ -s "$x" ] && IFS= read -r -n 16 c < "$x" && echo "{m} $1 $c"; }}; '
-        f'no() {{ said FINISHED || echo "{m} $*"; exit 0; }}; '
-        "said FINISHED && exit 0; "
-        "[ -r /proc/self/cmdline ] || no UNSUPPORTED; "
-        '[ -e "/proc/$p" ] || { kill -0 -- "-$p" 2>/dev/null && no ORPHANED; no GONE; }; '
-        '[ -O "/proc/$p" ] || no MISMATCH owner; '
-        "a0=; a1=; a2=; { IFS= read -r -d '' a0 && IFS= read -r -d '' a1 && IFS= read -r -d '' a2; } 2>/dev/null < \"/proc/$p/cmdline\"; "
-        '{ [ "$a0" = bash ] && [ "$a1" = -c ] && [ "${a2:0:${#want}}" = "$want" ]; } || no MISMATCH argv; '
+        f"trap '' PIPE; x={shlex.quote(exit_path)}; p={int(pid)}; want={shlex.quote(_launch_token(launch_id))}; t={int(wait)}; asked=; "
+        # `x` is read from inside /proc/<pid>, so it must not be relative.
+        "case $x in /*) ;; *) x=$PWD/$x ;; esac; "
+        f"form='^[0-9]{{1,3}} {launch_id}( signalled)?$'; "
+        f'say() {{ echo "{m} $*"; exit 0; }}; '
+        'recorded() { [ -s "$x" ] || return 1; r=; read -r -n 64 r 2>/dev/null < "$x"; [[ $r =~ $form ]] || say ${asked}MISRECORD; }; '
+        "running() { a0=; a1=; a2=; { IFS= read -r -d '' a0 && IFS= read -r -d '' a1 && IFS= read -r -d '' a2; } 2>/dev/null < cmdline; "
+        '[ "$a0" = bash ] && [ "$a1" = -c ] && [ "${a2:0:${#want}}" = "$want" ]; }; '
+        'ended() { recorded || return 1; n=0; while [ -n "$at" ] && running; do [ "$n" -lt 5 ] || say ${asked}CONFLICT; sleep 1; n=$((n+1)); done; '
+        'case $r in *signalled) say STOPPED "${r%% *}" ;; *) say FINISHED "${r%% *}" ;; esac; }; '
+        'no() { ended; say "$@"; }; '
+        'gone() { kill -0 -- "-$p" 2>/dev/null && no ORPHANED; no GONE; }; '
+        "[ -r /proc/self/cmdline ] || say UNSUPPORTED; "
+        'at=; cd "/proc/$p" 2>/dev/null && at=1; '
+        "ended; "
+        '[ -n "$at" ] || gone; '
+        "[ -O . ] || no MISMATCH owner; "
+        "running || no MISMATCH argv; "
         # Everything up to the last `) ` is the pid and the command name.
-        'st=; IFS= read -r st 2>/dev/null < "/proc/$p/stat"; st=${st##*) }; set -- $st; '
+        "st=; IFS= read -r st 2>/dev/null < stat; st=${st##*) }; set -- $st; "
         '{ [ "$3" = "$p" ] && [ "$4" = "$p" ]; } || no MISMATCH leader; '
         # SIGTERM is 15, so bit 14 of the caught-signal mask.
-        'g=; while read -r k v; do [ "$k" = SigCgt: ] && g=$v; done 2>/dev/null < "/proc/$p/status"; '
+        'g=; while read -r k v; do [ "$k" = SigCgt: ] && g=$v; done 2>/dev/null < status; '
         '{ [ -n "$g" ] && [ $(( 0x${g: -4} & 0x4000 )) -ne 0 ]; } || no MISMATCH trap; '
-        'kill -s TERM -- "-$p" 2>/dev/null || no GONE; '
-        'n=0; until [ "$n" -ge "$t" ] || [ -s "$x" ]; do sleep 1; n=$((n+1)); done; '
-        f"said STOPPED || echo '{m} SIGNALLED'"
+        f"echo cancel 2>/dev/null > fd/{_CANCEL_FD} || {{ running && no UNHEARD; gone; }}; "
+        "asked='SIGNALLED '; "
+        'i=0; until [ "$i" -ge "$t" ] || recorded; do sleep 1; i=$((i+1)); done; '
+        "no SIGNALLED"
     )
 
 
@@ -893,11 +932,16 @@ def _cancel_refusal(marker: str, host: str, pid: str, exit_path: str) -> str:
         "GONE": f"no process {pid} was found there and {exit_path} holds no exit status: the run may have been killed outright, or {host} may not reach the machine it was launched on",
         "ORPHANED": f"process {pid} is gone without recording an exit status, but processes remain in the process group the run used; look at group {pid} on the host to see whether they are the run's",
         "UNSUPPORTED": "cancelling needs a readable /proc there to verify the run's process",
+        "UNHEARD": f"process {pid} there is this launch, but it did not take the request to stop. Stop it on the host yourself: `kill -- -{pid}` signals its process group",
+        "CONFLICT": f"{exit_path} holds this launch's exit status, but its process {pid} is still running; look at both on the host",
+        "MISRECORD": f"{exit_path} does not hold an exit status of this launch, so the handle or that file is wrong",
         "MISMATCH owner": f"process {pid} there could not be confirmed to belong to the user you log in as",
         "MISMATCH argv": f"process {pid} there could not be confirmed as this launch: if the run was launched only a moment ago it may still be starting, so try again; otherwise the pid may have been reused by another process",
         "MISMATCH leader": f"process {pid} there could not be confirmed to lead its own process group and session, as a launch's own process does",
         "MISMATCH trap": f"process {pid} there could not be confirmed to handle SIGTERM: if the run was launched only a moment ago it may still be starting, so try again",
     }
+    if marker.startswith("SIGNALLED "):
+        return f"sent SIGTERM on {host}, but whether the run stopped is not known: {reasons[marker.removeprefix('SIGNALLED ')]}"
     return f"not cancelled on {host}: {reasons[marker]}. Nothing was signalled"
 
 
@@ -905,12 +949,12 @@ def cancel_ssh(handle: dict[str, Any], *, launch_id: str, wait: int = 30) -> Can
     """Ask the detached run of launch `launch_id` to stop, by SIGTERM to its
     process group, and wait up to `wait` seconds for its exit status.
 
-    This is one ssh round trip that verifies the process before signalling it
-    (see `cancel_command`). The outcome is `STOPPED` when an exit status
-    appeared after the signal, `FINISHED` when the run had already recorded
-    one and nothing was signalled, and `SIGNALLED` when none appeared in time.
-    `STOPPED` says the launcher exited, not that everything it started did:
-    judge that by the exit status.
+    This is one ssh round trip that verifies the process before asking it to
+    stop (see `cancel_command`). The outcome is `STOPPED` when the run ended
+    after it was signalled, by this call or an earlier one, `FINISHED` when it
+    ended without being signalled, and `SIGNALLED` when it had not ended in
+    time. `STOPPED` says the launcher exited, not that everything it started
+    did: judge that by the exit status, which repeating the call reports again.
 
     Only the launcher is signalled, so it must tear its own work down on
     SIGTERM, as `ninja run` does; a launcher that does not leaves the tools it
@@ -919,8 +963,9 @@ def cancel_ssh(handle: dict[str, Any], *, launch_id: str, wait: int = 30) -> Can
 
     Raises:
         BackendError: The run cannot be cancelled, in which case nothing was
-            signalled and the message says so, or the host gave no usable
-            answer, in which case the run may or may not have been signalled.
+            signalled and the message says so; or it was signalled but the
+            evidence of what became of it is contradictory; or the host gave no
+            usable answer, and it may or may not have been signalled.
         ValueError: `wait` is not an integer from 0 to `MAX_CANCEL_WAIT`.
     """
     if type(wait) is not int or not 0 <= wait <= MAX_CANCEL_WAIT:

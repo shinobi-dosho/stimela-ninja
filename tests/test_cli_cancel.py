@@ -99,6 +99,25 @@ def test_cancel_refuses_a_name_that_spells_another_launchs_id(host, tmp_path, op
 
 
 @pytest.mark.parametrize("options", [[], ["--latest"]])
+@pytest.mark.parametrize("second", ["1111bbbb-0000-4000-8000-000000000000", SECOND])
+def test_cancel_refuses_a_shared_name_that_spells_one_of_their_own_ids(host, tmp_path, options, second):
+    _publish(tmp_path, FIRST, name="1111", launched_at=100.0)
+    _publish(tmp_path, second, name="1111", launched_at=200.0)
+    result = _cancel(tmp_path, "1111", *options)
+    assert result.exit_code == 1
+    assert FIRST in result.output and second in result.output
+    assert "give the full launch id" in result.output and "--latest" not in result.output
+    assert host.commands == []
+
+
+def test_latest_accepts_a_shared_name_too_short_to_be_an_id_prefix(host, tmp_path):
+    _publish(tmp_path, FIRST, name="111", launched_at=100.0)
+    _publish(tmp_path, SECOND, name="111", launched_at=200.0)
+    assert _cancel(tmp_path, "111", "--latest").exit_code == 0
+    assert host.cancelled() == [SECOND]
+
+
+@pytest.mark.parametrize("options", [[], ["--latest"]])
 def test_cancel_refuses_an_ambiguous_id_prefix(host, tmp_path, options):
     _publish(tmp_path, "abcd1111-0000-4000-8000-000000000000", name="one")
     _publish(tmp_path, "abcd2222-0000-4000-8000-000000000000", name="two")

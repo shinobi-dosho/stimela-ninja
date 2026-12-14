@@ -93,8 +93,8 @@ RUNNING = "RUNNING"
 FINISHED = "FINISHED"
 UNKNOWN = "UNKNOWN"
 
-# `cancel` outcomes, beside `FINISHED`. These are not run states: nothing
-# records that a run was cancelled.
+# `cancel` outcomes, beside `FINISHED`. These are not run states: a run that
+# was signalled is `FINISHED` with its exit status like any other.
 STOPPED = "STOPPED"
 SIGNALLED = "SIGNALLED"
 
@@ -146,10 +146,10 @@ class CancelResult:
     """What became of a `cancel` request.
 
     Attributes:
-        outcome: `STOPPED` when the run recorded an exit status after it was
-            signalled, `FINISHED` when it already had one and nothing was
-            signalled, or `SIGNALLED` when it was signalled and recorded
-            none within the wait.
+        outcome: `STOPPED` when the run ended after it was signalled, by this
+            request or an earlier one, `FINISHED` when it ended without being
+            signalled, or `SIGNALLED` when it was signalled and had recorded no
+            exit status within the wait.
         exit_code: The recorded exit status; `None` for `SIGNALLED`.
             `STOPPED` alone does not mean an orderly stop: `ninja run` exits
             130 when interrupted and 1 when a step could not be stopped.
@@ -469,11 +469,14 @@ class AmbiguousLaunchError(LookupError):
             or `workflow_id` says which identity matched; the message uses
             `Launch.display_id`, which shows a launch id as its first eight
             characters and marks only a workflow id, as `wf:<first eight>`.
+        name_only: Whether `ref` can only mean a name the candidates share,
+            and not also the start of one of their ids.
     """
 
-    def __init__(self, ref: str, candidates: list[Launch]):
+    def __init__(self, ref: str, candidates: list[Launch], *, name_only: bool = False):
         self.ref = ref
         self.candidates = candidates
+        self.name_only = name_only
         super().__init__(f"{ref!r} matches {len(candidates)} launches: {', '.join(launch.display_id for launch in candidates)}")
 
 
@@ -560,10 +563,12 @@ def find(name_or_path: str, base: Path | str | None = None, *, unique: bool = Fa
         if unique:
             # Anyone who can write the workspace can name a launch after the
             # start of another's id, so here the name must not win over it.
-            prefixed = len(name_or_path) >= MIN_ID_PREFIX
-            matches = [launch for launch in launches if launch.name == name_or_path or (prefixed and (launch.launch_id or launch.workflow_id or "").startswith(name_or_path))]
+            def spelled(launch: Launch) -> bool:
+                return len(name_or_path) >= MIN_ID_PREFIX and (launch.launch_id or launch.workflow_id or "").startswith(name_or_path)
+
+            matches = [launch for launch in launches if launch.name == name_or_path or spelled(launch)]
             if len(matches) > 1:
-                raise AmbiguousLaunchError(name_or_path, matches)
+                raise AmbiguousLaunchError(name_or_path, matches, name_only=not any(map(spelled, matches)))
         return named[-1]
     match = _match_ids(name_or_path, launches, lambda launch: launch.launch_id or launch.workflow_id)
     if match is None:
@@ -645,7 +650,8 @@ def probe_ssh(handle: dict[str, Any]) -> RunState:
     """Structured form of `offload.ssh.status_ssh`: same single round trip
     and the same shell test, returning the state rather than a sentence
     about it, so a table can align on it and a follower can wait for it. A
-    handle with a missing or mistyped field is `UNKNOWN` without any ssh.
+    handle with a missing or mistyped field is `UNKNOWN` without any ssh, and
+    so is a run whose exit file names another launch.
     """
     from shinobi.offload.ssh import _ssh
 
@@ -670,7 +676,12 @@ def probe_ssh(handle: dict[str, Any]) -> RunState:
     if result == RUNNING:
         return RunState(RUNNING)
     if result.isdigit():
-        stamp = fields[1] if len(fields) > 1 and fields[1].isdigit() else None
+        # `<status> <launch id>[ signalled]`, or only the status from a launch
+        # before `wrapper_version`, and then the end time if there was one.
+        recorded = fields[1] if len(fields) > 1 and is_launch_id(fields[1]) else None
+        if recorded and handle.get("launch_id") and recorded != handle["launch_id"]:
+            return RunState(UNKNOWN, detail=f"exit file {exit_path} belongs to another launch, {recorded}")
+        stamp = fields[-1] if len(fields) > 1 and fields[-1].isdigit() else None
         return RunState(FINISHED, exit_code=int(result), finished_at=_timestamp(float(stamp)) if stamp else None)
     # No exit file and no live process. The usual cause is a run killed
     # outright -- OOM, node reboot, `scancel` -- which writes no exit code

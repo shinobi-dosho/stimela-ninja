@@ -21,6 +21,7 @@ import pytest
 
 from shinobi.exceptions import BackendError
 from shinobi.offload import tracking
+from shinobi.offload.ssh import status_ssh
 from shinobi.offload.tracking import (
     FINISHED,
     RUNNING,
@@ -552,6 +553,19 @@ def test_probe_ssh_reports_the_exit_code_and_the_finish_time(monkeypatch):
     assert state.exit_code == 137
     assert state.finished_at == 1700000000
     assert state.failed
+
+
+@pytest.mark.parametrize("signalled", ["", " signalled"])
+@pytest.mark.parametrize("stamp, finished_at", [("1700000000\n", 1700000000), ("", None)])
+def test_probe_ssh_reads_an_exit_status_that_names_its_launch(monkeypatch, signalled, stamp, finished_at):
+    launch_id = "0b7c2f1e-5d8a-4c1b-9e3f-2a6d4b8c1e07"
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", lambda *a, **k: _FakeProc(stdout=f"130 {launch_id}{signalled}\n{stamp}"))
+    assert probe_ssh({**_SSH_HANDLE, "launch_id": launch_id}) == RunState(FINISHED, exit_code=130, finished_at=finished_at)
+    # A caller may keep only the fields a probe needs.
+    assert probe_ssh(_SSH_HANDLE) == RunState(FINISHED, exit_code=130, finished_at=finished_at)
+    other = {**_SSH_HANDLE, "launch_id": "11111111-2222-4333-8444-555555555555"}
+    assert probe_ssh(other).state == UNKNOWN
+    assert status_ssh(other) == f"UNKNOWN -- exit file /remote/path/e.exit belongs to another launch, {launch_id}"
 
 
 def test_probe_ssh_tolerates_a_host_whose_stat_said_nothing(monkeypatch):

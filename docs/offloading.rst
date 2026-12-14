@@ -1063,7 +1063,11 @@ older ``ninja status <path>`` still reads them:
 A ``--remote`` handle also records ``wrapper_version``, which says the run was
 launched in a way ``ninja cancel`` can verify. A handle without it, or with 0,
 is refused by ``ninja cancel`` and otherwise read as before, so
-``schema_version`` stays 2.
+``schema_version`` stays 2. Such a run's exit file holds one line,
+``<exit status> <launch id>``, followed by ``signalled`` if the run was sent
+SIGTERM before it ended. An exit file naming another launch is not taken for
+this run's: ``ninja cancel`` refuses it, and ``ninja status`` says ``UNKNOWN``.
+An older ``ninja`` still reads the status, but not when the run ended.
 
 ``ninja status`` and ``ninja logs`` resolve a run reference -- typically
 something ``ninja runs`` listed -- in this order:
