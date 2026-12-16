@@ -1,12 +1,15 @@
 """Placed graphs preserve leaf resource admission and refuse unsupported loops."""
 
+import json
+import os
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
 
-from shinobi import Recipe, SlurmPlacement, pystep
+from shinobi import Cab, Recipe, SlurmPlacement, pystep
 from shinobi.config import AppConfig
 from shinobi.offload._codec import BundleError
 from shinobi.resources import Budget, Resources
@@ -251,3 +254,25 @@ def test_backward_dependencies_release_parent_ticket_when_composites_fill_slots(
     assert not budget._waiters
     assert budget.try_acquire(demand)[0]
     budget.release(demand)
+
+
+@pytest.mark.parametrize(
+    "switches, explicit, manifest, pin",
+    [
+        ({}, None, False, False),
+        ({"manifest": True}, None, True, False),
+        ({"enabled": True, "pin": False}, None, True, False),
+        ({"enabled": True, "manifest": False}, None, False, True),
+        ({"enabled": True, "manifest": True, "pin": True}, False, False, False),
+    ],
+)
+def test_placed_recipe_resolves_provenance_like_dispatch(container_double, switches, explicit, manifest, pin):
+    branch = root().model_copy(update={"name": "branch"})
+    branch.add_step("tool", Cab(name="tool", command="tool", image="alpine:3.19", backend="docker", inputs_model=Empty, outputs_model=Empty))
+    recipe = root()
+    recipe.add_step("branch", branch, placement=SlurmPlacement())
+    assert recipe(provenance=explicit, _config=AppConfig(provenance=switches)).success
+    # Each placed unit is a root dispatch with a manifest of its own.
+    roots = {json.loads(path.read_text())["root"]["name"] for path in Path(os.environ["SHINOBI_PROVENANCE__DIR"]).glob("*.run.json")}
+    assert roots == ({"admission", "admission.branch"} if manifest else set())
+    assert container_double.pins == [pin]

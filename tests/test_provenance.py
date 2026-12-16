@@ -345,6 +345,78 @@ def test_dispatch_provenance_on_emits_manifest():
     assert json.loads(files[-1].read_text())["root"]["name"] == "p_on"
 
 
+# -- manifest and pinning as separate switches --
+
+
+def _docker_cab(**kwargs):
+    return _image_cab().model_copy(update={"backend": "docker", **kwargs})
+
+
+def _manifests():
+    return [_json.loads(path.read_text()) for path in sorted(_runs_dir().glob("*.run.json"))]
+
+
+def test_manifest_only_run_records_without_pinning(container_double):
+    from shinobi.config import AppConfig
+    from shinobi.steps.schema import Recipe
+
+    inner = Recipe(name="inner", inputs_model=_Empty, outputs_model=_Empty)
+    inner.add_step("tool", _docker_cab())
+    outer = Recipe(name="outer", inputs_model=_Empty, outputs_model=_Empty)
+    outer.add_step("nested", inner)
+
+    assert outer(_config=AppConfig(provenance={"manifest": True})).success
+
+    assert container_double.pins == [False]
+    assert container_double.pinned_images == []
+    (manifest,) = _manifests()
+    assert manifest["pinned"] is False
+    tool = manifest["root"]["steps"][0]["steps"][0]
+    assert (tool["image"], tool["image_digest"], tool["containerized"]) == ("alpine:3.19", None, True)
+
+
+def test_manifest_only_run_shares_the_unpinned_cache_entry(container_double, tmp_path):
+    from shinobi.config import AppConfig
+    from shinobi.steps.dispatch import _dispatch
+
+    cab = _docker_cab(cache=True, cache_dir=str(tmp_path))
+    plain = _dispatch(cab, None, _config=AppConfig())
+    assert _manifests() == []
+
+    recorded = _dispatch(cab, None, _config=AppConfig(provenance={"manifest": True}))
+    assert recorded.cached and recorded.cache_key == plain.cache_key
+    assert len(container_double.calls) == 1 and container_double.pinned_images == []
+    (manifest,) = _manifests()
+    assert manifest["root"]["cached"] is True
+
+    pinned = _dispatch(cab, None, provenance=True, _config=AppConfig())
+    assert not pinned.cached and pinned.cache_key != plain.cache_key
+
+
+@pytest.mark.parametrize(
+    "switches, explicit, pin",
+    [({"manifest": True, "pin": True}, False, False), ({"enabled": True, "manifest": False}, None, True)],
+)
+def test_runs_without_a_manifest(container_double, switches, explicit, pin):
+    from shinobi.config import AppConfig
+    from shinobi.steps.dispatch import _dispatch
+
+    result = _dispatch(_docker_cab(), None, provenance=explicit, _config=AppConfig(provenance=switches))
+    assert container_double.pins == [pin]
+    assert result.image_digest == (container_double.digest if pin else None)
+    assert _manifests() == []
+
+
+def test_manifest_only_records_a_failed_run():
+    from shinobi.config import AppConfig
+    from shinobi.steps.dispatch import _dispatch
+
+    cab = _true_cab("p_fail").model_copy(update={"command": "false"})
+    assert not _dispatch(cab, None, _config=AppConfig(provenance={"manifest": True})).success
+    (manifest,) = _manifests()
+    assert manifest["returncode"] != 0
+
+
 # -- manifest + pinned --
 
 

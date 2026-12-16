@@ -162,7 +162,7 @@ class SlurmBackend(Backend):
                 if `container_runtime` and `cab.image` are both set.
             label: Unused; slurm has no log-tailing/streaming support.
             stream: Unused; slurm has no log-tailing/streaming support.
-            pin: Digest-pin the container image before submitting (provenance).
+            pin: Digest-pin the container image before submitting (pinning on).
             cwd: Unused; a sandboxed step degrades to an unsandboxed run here
                 (see `Backend.run`).
 

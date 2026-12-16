@@ -49,7 +49,9 @@ Settings
     state:
       dir: ".shinobi/states"      # reusable MSv2 state store (separate from cache)
     provenance:
-      enabled: false              # image pinning + run manifests, off by default
+      enabled: false              # default for manifest and pin, off by default
+      manifest: null              # write run manifests; null follows enabled
+      pin: null                   # digest-pin container images; null follows enabled
       dir: ".shinobi/runs"        # where run manifests are written
     sandbox:
       enabled: false              # per-step sandbox execution, off by default
@@ -348,8 +350,13 @@ there is no automatic in-place compaction yet.
 ``provenance.enabled`` turns on reproducible-run provenance: container images
 are digest-pinned before running (pin-then-run) and a run manifest is written
 per top-level run under ``provenance.dir``. It's off by default because
-pinning changes how containers execute. ``ninja run --provenance``/
-``--no-provenance`` override this per invocation. See :doc:`provenance`.
+pinning changes how containers execute. ``provenance.manifest`` and
+``provenance.pin`` set the two separately, so ``manifest: true`` alone records
+runs without pinning. A specific key wins over ``enabled`` whatever its source:
+``SHINOBI_PROVENANCE__ENABLED=false`` does not switch off a file's
+``manifest: true``. ``ninja run --provenance`` and ``--no-provenance`` set both
+for one invocation, so ``--no-provenance`` is the way to turn everything off
+for a run. See :doc:`provenance`.
 
 ``sandbox.enabled`` turns on per-step sandbox execution: each
 subprocess-backed step runs with its cwd inside a private scratch directory

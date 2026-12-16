@@ -1,9 +1,9 @@
 """Run manifest: a static, self-contained record of a completed run.
 
 Emitted once per top-level run, the manifest freezes everything reproducible
-about that run -- every step's resolved inputs and outputs, the backend, and
-the digest of each container image that actually executed (pin-then-run
-guarantees the recorded digest is the one that ran; see
+about that run -- every step's resolved inputs and outputs, the backend, and,
+when pinning is on, the digest of each container image that actually executed
+(pin-then-run guarantees the recorded digest is the one that ran; see
 `backends.container._pin_image`).
 
 `pinned` is True only when every containerized step ran a digest-resolved

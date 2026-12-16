@@ -279,7 +279,9 @@ def run_branch(directory: Path, index: int):
             raise BundleError("branch image selection differs from the staged plan")
         if branch_declaration(recipe) != bundle.declarations[case.name]:
             raise BundleError("branch declaration differs from the staged DAG")
-        result = recipe(**case.inputs, _config=config, _run_id=record.attempt_id, overwrite_steps=case.overwrite_steps)
+        # Explicit, so a staged `provenance.manifest` or `provenance.pin` of
+        # false cannot narrow a branch's record.
+        result = recipe(**case.inputs, provenance=True, _config=config, _run_id=record.attempt_id, overwrite_steps=case.overwrite_steps)
         if not result.success:
             raise RuntimeError(result.stderr or "branch recipe failed")
     except BaseException as exc:

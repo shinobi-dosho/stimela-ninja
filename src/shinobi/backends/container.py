@@ -1092,7 +1092,7 @@ def build_container_argv(
     backend, which runs cabs under apptainer the same way a plain
     ContainerBackend would, just inside a batch job.
 
-    Returns `(argv, image_digest)`. When `pin` is set (provenance enabled),
+    Returns `(argv, image_digest)`. When `pin` is set (pinning on),
     the image reference in the argv is digest-pinned via `_pin_image`
     (pin-then-run: what executes is exactly what gets recorded) and
     `image_digest` is that `sha256:...` (or `None` when it couldn't be
@@ -1165,7 +1165,7 @@ def build_container_argv(
         limit_flags = _resource_flags(scope, runtime, execution=execution, runs_here=runs_here)
         thread_env = _thread_env_flags(scope, runtime, enabled=execution.limit_threads)
 
-    # With provenance on, resolve (and digest-pin) the image before building
+    # With pinning on, resolve (and digest-pin) the image before building
     # the argv, so the reference that runs is the one recorded. Otherwise run
     # the image by its original ref -- no resolution, no behaviour change.
     if pin:
@@ -1310,7 +1310,7 @@ class ContainerBackend(Backend):
             inputs: Prepared inputs dict used to derive bind mounts.
             label: Label used for streamed output lines. Defaults to `cab.name`.
             stream: Whether to stream stdout/stderr live as the process runs.
-            pin: Digest-pin the image before running (provenance enabled).
+            pin: Digest-pin the image before running (pinning on).
             cwd: Working directory to bind-mount and run inside (e.g. a step
                 sandbox), overriding the backend's `workdir` for this run.
             dataset_plan: Strict dataset namespace plan created under the

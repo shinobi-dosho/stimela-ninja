@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from shinobi.config import AppConfig
+from shinobi.config import AppConfig, ProvenanceConfig
 
 
 def test_defaults_when_no_file_or_env(tmp_path, monkeypatch):
@@ -101,3 +101,52 @@ def test_nan_cpu_budget_is_rejected_at_load(tmp_path, monkeypatch):
     config_file.write_text("execution:\n  resources:\n    cpus: .nan\n")
     with pytest.raises(ValidationError, match=r"execution\.resources\.cpus"):
         AppConfig.load(config_file=config_file)
+
+
+@pytest.mark.parametrize(
+    "config, explicit, inherited_pin, expected",
+    [
+        # the last element is the expected manifest, then pin
+        ({}, None, None, (False, False)),
+        ({"enabled": True}, None, None, (True, True)),
+        ({"manifest": True}, None, None, (True, False)),
+        ({"enabled": True, "pin": False}, None, None, (True, False)),
+        ({"enabled": True, "manifest": False}, None, None, (False, True)),
+        ({"pin": True}, None, None, (False, True)),
+        # an explicit call-level value sets both, over config and inheritance
+        ({"enabled": True, "manifest": True, "pin": True}, False, True, (False, False)),
+        ({"manifest": False, "pin": False}, True, False, (True, True)),
+        # an inherited pin outranks config and never touches the manifest
+        ({"enabled": True, "pin": True}, None, False, (True, False)),
+        ({"pin": False}, None, True, (False, True)),
+    ],
+)
+def test_provenance_switches_resolve(config, explicit, inherited_pin, expected):
+    assert ProvenanceConfig(**config).resolve(explicit, inherited_pin=inherited_pin) == expected
+
+
+def test_specific_provenance_key_wins_over_enabled_across_sources(tmp_path, monkeypatch):
+    config_file = tmp_path / "config.yml"
+    config_file.write_text("provenance:\n  enabled: true\n")
+    monkeypatch.setenv("SHINOBI_PROVENANCE__PIN", "false")
+    assert AppConfig.load(config_file=config_file).provenance.resolve() == (True, False)
+
+    config_file.write_text("provenance:\n  manifest: true\n")
+    monkeypatch.delenv("SHINOBI_PROVENANCE__PIN")
+    monkeypatch.setenv("SHINOBI_PROVENANCE__ENABLED", "false")
+    assert AppConfig.load(config_file=config_file).provenance.resolve() == (True, False)
+
+
+@pytest.mark.parametrize("mode", ["python", "json"])
+@pytest.mark.parametrize("provenance", [{"enabled": True}, {"manifest": True}, {"enabled": True, "pin": False}])
+def test_provenance_switches_survive_a_full_config_dump(mode, provenance):
+    """Bundles store a full dump, in which every field counts as set."""
+    config = AppConfig(provenance=provenance)
+    restored = AppConfig.model_validate(config.model_dump(mode=mode))
+    assert restored.provenance.resolve() == config.provenance.resolve()
+
+
+def test_provenance_dump_without_the_separate_switches_follows_enabled():
+    config = AppConfig().model_dump(mode="json")
+    config["provenance"] = {"enabled": True, "dir": ".shinobi/runs"}
+    assert AppConfig.model_validate(config).provenance.resolve() == (True, True)

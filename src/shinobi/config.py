@@ -8,7 +8,7 @@ depend on.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, NamedTuple
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
@@ -201,17 +201,50 @@ class SandboxConfig(BaseModel):
     dir: str = ".shinobi/work"
 
 
+class ProvenanceMode(NamedTuple):
+    """The two provenance switches as resolved for one dispatch."""
+
+    manifest: bool
+    pin: bool
+
+
 class ProvenanceConfig(BaseModel):
     """Settings controlling reproducible-run provenance (`shinobi.provenance`)."""
 
-    # Opt-in. When enabled, two things happen together: container images are
-    # digest-pinned before running (pin-then-run -- so what executes is what
-    # gets recorded, but the run now needs a registry round-trip and executes
-    # `repo@sha256:...` instead of `repo:tag`), and a static run manifest is
-    # written per top-level run. Off by default so the pinning behaviour is
-    # never a surprise; turn on with `ninja run --provenance` or config.
+    # Opt-in. Provenance is two things: `manifest` writes a static run
+    # manifest per top-level run, and `pin` digest-pins container images
+    # before running (pin-then-run -- so what executes is what gets recorded,
+    # but the run now needs a registry round-trip and executes
+    # `repo@sha256:...` instead of `repo:tag`). `enabled` is the default for
+    # both, and `ninja run --provenance/--no-provenance` sets both for one
+    # run. Off by default so the pinning behaviour is never a surprise.
     enabled: bool = False
+    # None means "follow `enabled`". The value itself has to say so, because
+    # `model_fields_set` does not survive the full config dumps in bundles.
+    manifest: bool | None = None
+    pin: bool | None = None
     dir: str = ".shinobi/runs"
+
+    def resolve(self, explicit: bool | None = None, *, inherited_pin: bool | None = None) -> ProvenanceMode:
+        """Resolve both switches for one dispatch, highest priority first.
+
+        Args:
+            explicit: The call's own `provenance=` / `--provenance` value,
+                which sets both switches. None means it was not given.
+            inherited_pin: The enclosing recipe's resolved `pin`, which
+                outranks the config. There is no manifest counterpart: only
+                the top-level dispatch writes a manifest.
+
+        Returns:
+            The resolved `ProvenanceMode`.
+        """
+        if explicit is not None:
+            return ProvenanceMode(manifest=explicit, pin=explicit)
+        pin = self.pin if inherited_pin is None else inherited_pin
+        return ProvenanceMode(
+            manifest=self.enabled if self.manifest is None else self.manifest,
+            pin=self.enabled if pin is None else pin,
+        )
 
 
 class _YamlFileSource(PydanticBaseSettingsSource):

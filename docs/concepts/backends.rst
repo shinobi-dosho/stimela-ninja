@@ -72,7 +72,7 @@ Available backends
     ``singularity`` behaves exactly as ``apptainer`` but invokes the
     ``singularity`` binary, which is the only one present on some HPC sites.
     Pick whichever your cluster actually installs.
-    With :doc:`provenance` enabled, the image is digest-pinned before running
+    With :doc:`provenance` pinning on, the image is digest-pinned before running
     (``repo@sha256:...``); by default it runs by its original tag.
 
 ``slurm``
