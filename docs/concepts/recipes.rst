@@ -246,9 +246,9 @@ When a step is killed
 A process killed by a signal reports a negative exit status, and a bare ``-9``
 is the least informative thing a failed step can say -- it is also exactly what
 exceeding a memory limit produces. Shinobi names the signal in the failure
-message, and calls out ``SIGKILL`` as the usual out-of-memory culprit. With
-``provenance`` enabled the run manifest also records what each step declared,
-so a post-mortem can compare the declaration against what happened.
+message, and calls out ``SIGKILL`` as the usual out-of-memory culprit. When a
+:doc:`run manifest <provenance>` is written, it also records what each step
+declared, so a post-mortem can compare the declaration against what happened.
 
 However steps interleave, results are **deterministic**: stdout, stderr, the
 aggregated outputs, and the recipe's exit code are all assembled in declaration

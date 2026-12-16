@@ -313,8 +313,8 @@ def _forwarded_run_flags(*, quiet: bool, provenance: bool | None, sandbox: bool 
     three used to be.
 
     The tri-state pairs forward their negative form too: `--no-provenance`
-    is a deliberate override of a remote `AppConfig.provenance.enabled`, not
-    the same thing as saying nothing.
+    is a deliberate override of everything the remote `AppConfig.provenance`
+    turns on, not the same thing as saying nothing.
     """
     flags: list[str] = []
     if quiet:
@@ -630,9 +630,10 @@ def _exits_130_when_interrupted(command):
     "--provenance/--no-provenance",
     "provenance",
     default=None,
-    help="Enable reproducible-run provenance for this run: digest-pin container images before "
-    "running (pin-then-run) and write a run manifest under AppConfig.provenance.dir. Off by "
-    "default -- overrides AppConfig.provenance.enabled for this invocation.",
+    help="Turn reproducible-run provenance on or off for this run: digest-pin container images before "
+    "running (pin-then-run) and write a run manifest under AppConfig.provenance.dir. Sets both, "
+    "overriding AppConfig.provenance; off by default. For a manifest without pinning, set "
+    "provenance.manifest in config instead.",
 )
 @click.option(
     "--sandbox/--no-sandbox",
@@ -907,13 +908,13 @@ def run(
 )
 @click.pass_context
 def replay(ctx: click.Context, run_manifest: str, target_override: str | None, allow_unpinned: bool) -> None:
-    """Re-run a recorded run from its RUN_MANIFEST (a `.run.json` written by
-    a `--provenance` run), forcing every containerized step to the exact
-    image digest that originally ran and re-feeding the recorded inputs.
+    """Re-run a recorded run from its RUN_MANIFEST (a `.run.json` run
+    manifest), forcing every containerized step to the exact image digest
+    that originally ran and re-feeding the recorded inputs.
 
     Uses the manifest's recorded backend by default; the global `ninja
-    --backend` flag overrides it. The replay is itself a provenance run and
-    writes its own manifest.
+    --backend` flag overrides it. The replay itself pins images and writes
+    its own manifest, whatever the config says.
     """
     from pydantic import ValidationError
 

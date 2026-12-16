@@ -74,8 +74,8 @@ what ran -- resolved inputs and outputs, the backend, and the pinned image
 digest of each step.
 
 It is **opt-in and off by default**, because pinning changes how containers
-execute (see :ref:`pin-then-run` below). Enable it per invocation, per call,
-or in config:
+execute (see :ref:`pin-then-run` below). Turn on both halves per invocation,
+per call, or in config:
 
 .. code-block:: console
 
@@ -92,15 +92,56 @@ or in config:
       enabled: true
       dir: ".shinobi/runs"
 
-When enabled, two things happen together: images are digest-pinned, and one
-run manifest is written per top-level run.
+The two halves are separate switches in config. ``provenance.manifest`` writes
+one run manifest per top-level run, and ``provenance.pin`` digest-pins images.
+Either one, when set, wins over ``enabled``; when unset, it follows it:
+
+.. list-table::
+   :header-rows: 1
+
+   * - ``provenance`` config
+     - Manifest
+     - Pinning
+   * - (defaults)
+     - off
+     - off
+   * - ``enabled: true``
+     - on
+     - on
+   * - ``manifest: true``
+     - on
+     - off
+   * - ``enabled: true``, ``pin: false``
+     - on
+     - off
+   * - ``enabled: true``, ``manifest: false``
+     - off
+     - on
+   * - ``pin: true``
+     - off
+     - on
+
+To record every run without changing how containers execute, write the manifest
+only:
+
+.. code-block:: yaml
+
+    # ~/.shinobi/config.yml
+    provenance:
+      manifest: true
+
+or set ``SHINOBI_PROVENANCE__MANIFEST=true`` in the environment.
+
+``--provenance`` and ``provenance=True`` turn both on for one run, and
+``--no-provenance`` and ``provenance=False`` turn both off, whatever the config
+says.
 
 .. _pin-then-run:
 
 Pin-then-run
 ------------
 
-With provenance on, a container image is resolved to its registry digest
+With pinning on, a container image is resolved to its registry digest
 *before* it runs, and the executed reference is rewritten to
 ``repo@sha256:...``. What executes is therefore exactly what the manifest
 records -- a floating tag like ``:latest`` can't drift between the record and
@@ -113,7 +154,7 @@ This is a genuine behaviour change, which is why it is opt-in:
 * if your local ``:latest`` differs from the registry's, the registry image
   is what runs.
 
-With provenance **off** (the default), images run by their original tag with
+With pinning **off** (the default), images run by their original tag with
 no registry round-trip -- exactly as a plain container run always has.
 
 The digest is resolved best-effort, in order:
@@ -184,10 +225,13 @@ A recipe's sub-steps appear, in declaration order, under ``steps``.
     ``false``, as does any ``venv`` step. A consumer can refuse to treat a
     manifest with ``pinned: false`` as reproducible.
 
+    A manifest written with pinning off records no image digest, so any
+    containerized step makes it ``pinned: false``.
+
     Provenance durability is **tiered**, and ``pinned`` is a claim about
     container image digests, not cross-machine reproducibility in general:
 
-    * ``docker`` / ``podman`` / ``apptainer`` with provenance enabled --
+    * ``docker`` / ``podman`` / ``apptainer`` with pinning on --
       **durable**: the exact image digest that ran is recorded and re-run.
     * ``venv`` -- a **version-parity record only**: ``venv_digest`` is a hash of
       the venv's ``name==version`` list, which is not an OS-level pin (identical
@@ -202,7 +246,7 @@ A recipe's sub-steps appear, in declaration order, under ``steps``.
 
 ``venv`` / ``venv_digest``
     The virtualenv a ``venv``-backend step ran in, and a ``sha256`` of its
-    ``name==version`` distribution list (recorded only under provenance). The
+    ``name==version`` distribution list (recorded only with pinning on). The
     digest is informational -- a venv step is always unpinned (see ``pinned``
     above), so replaying a manifest that contains one is refused unless
     ``--allow-unpinned`` is passed, exactly like a digest-less container step.
@@ -241,8 +285,8 @@ A manifest is not just a record -- it can be re-run:
 Replay loads the manifest's ``target``, forces every containerized step's
 image to the recorded ``repo@sha256:...`` (an already-pinned reference passes
 through pin-then-run with no registry round-trip), and re-runs with the
-recorded inputs on the recorded backend. The replay is itself a provenance
-run, so it writes a fresh manifest of what it ran.
+recorded inputs on the recorded backend. The replay itself always pins images
+and writes a fresh manifest of what it ran, whatever the config says.
 
 What replay guarantees -- and what it refuses:
 
@@ -255,7 +299,10 @@ What replay guarantees -- and what it refuses:
 * **Unpinned manifests are refused.** A manifest with ``pinned: false``
   cannot promise the same images run again, so replay errors, naming the
   unpinned steps; ``--allow-unpinned`` proceeds anyway, running those steps
-  by their original reference.
+  by their original reference. A manifest written without pinning is refused
+  like any other unpinned one; with ``--allow-unpinned`` the replay pins
+  whatever each tag points to at replay time, which need not be the image that
+  originally ran.
 * **A changed recipe is an error.** Manifest steps are matched to the
   recipe's steps by name; a step that has since been removed, renamed, or
   added makes replay refuse rather than run something other than what the

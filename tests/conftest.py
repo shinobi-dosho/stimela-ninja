@@ -106,6 +106,44 @@ def no_thread_env(monkeypatch):
 
 
 @pytest.fixture
+def container_double(monkeypatch):
+    """Register a stand-in container backend under "docker" and "record". It
+    launches nothing, but reports a containerized run and pins like a real one:
+    `pins` holds the `pin` each run received, `pinned_images` every image
+    handed to `_pin_image`.
+    """
+    from shinobi.backends import container
+    from shinobi.backends.recording import RecordingBackend
+    from shinobi.results import BackendRun
+    from shinobi.steps.dispatch import _STEP_BACKENDS
+
+    class ContainerDouble(RecordingBackend):
+        digest = "sha256:" + "b" * 64
+
+        def __init__(self):
+            super().__init__()
+            self.pins = []
+            self.pinned_images = []
+
+        def run(self, cab, argv, inputs, *, pin=False, **kwargs):
+            super().run(cab, argv, inputs, pin=pin, **kwargs)
+            self.pins.append(pin)
+            digest = container._pin_image("docker", cab.image)[1] if pin else None
+            return BackendRun(returncode=0, stdout="", stderr="", image_digest=digest, containerized=True)
+
+    double = ContainerDouble()
+
+    def pin_image(runtime, image):
+        double.pinned_images.append(image)
+        return f"{image}@{double.digest}", double.digest
+
+    monkeypatch.setattr(container, "_pin_image", pin_image)
+    for name in ("docker", "record"):
+        monkeypatch.setitem(_STEP_BACKENDS, name, double)
+    return double
+
+
+@pytest.fixture
 def native():
     return NativeBackend()
 

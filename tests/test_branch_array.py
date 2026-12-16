@@ -1,3 +1,4 @@
+import hashlib
 import importlib
 import json
 import os
@@ -14,7 +15,7 @@ SOURCE = """from pathlib import Path
 import os
 import startup_values
 from pydantic import BaseModel
-from shinobi import Recipe, pystep
+from shinobi import Cab, Recipe, pystep
 class Empty(BaseModel):
     pass
 class Product(BaseModel):
@@ -27,10 +28,12 @@ def work(filename: str, crash: bool = False) -> Product:
     path = Path(filename).resolve()
     path.write_text(str(int(path.read_text()) + 1) if path.exists() else "1")
     return Product(path=path)
-def build(backend="native", crash=False, nested=False):
+def build(backend="native", crash=False, nested=False, image=None):
     assert startup_values.STARTUP == os.environ.get("BRANCH_ARRAY_TEST"), "environment was applied after import"
     recipe = Recipe(name="branch", inputs_model=Empty, outputs_model=Empty, backend=backend, cache=True, max_workers=1)
     recipe.add_step("work", work, scatter=["filename"], filename=["a.txt", "b.txt"], crash=crash)
+    if image:
+        recipe.add_step("tool", Cab(name="tool", command="tool", image=image, backend="apptainer", inputs_model=Empty, outputs_model=Empty))
     if nested:
         outer = Recipe(name="outer", inputs_model=Empty, outputs_model=Empty, cache=True, backend=backend)
         outer.add_step("branch", recipe)
@@ -89,6 +92,32 @@ def test_array_runs_scatter_and_resumes_missing_product(builder, tmp_path, neste
     (directory / "source/branch_fixture.py").write_text("raise RuntimeError('tampered')")
     result = invoke(directory)
     assert result.returncode != 0 and "branch source differs" in result.stderr
+
+
+def test_branch_pins_and_records_whatever_the_staged_config_says(builder, tmp_path, monkeypatch):
+    build, source = builder
+    image = tmp_path / "tool.sif"
+    image.write_bytes(b"image")
+    launcher = tmp_path / "bin/apptainer"
+    launcher.parent.mkdir()
+    launcher.write_text("#!/bin/sh\nexit 0\n")
+    launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{launcher.parent}{os.pathsep}{os.environ['PATH']}")
+    directory = tmp_path / "submission"
+    workspace = tmp_path / "case"
+    prepare_branch_array(
+        build,
+        [BranchCase(name="one", workspace=workspace, parameters={"image": str(image)})],
+        directory=directory,
+        code_roots=[source],
+        config=AppConfig(backend={"default": "native"}, provenance={"manifest": False, "pin": False}),
+        environment={"BRANCH_ARRAY_TEST": "staged"},
+    )
+    result = invoke(directory)
+    assert result.returncode == 0, result.stderr
+    (manifest,) = (workspace / ".shinobi/provenance").glob("*.run.json")
+    tool = json.loads(manifest.read_text())["root"]["steps"][1]
+    assert tool["image_digest"] == f"sha256:{hashlib.sha256(b'image').hexdigest()}"
 
 
 def test_refuses_nested_offloading_before_staging(builder, tmp_path):

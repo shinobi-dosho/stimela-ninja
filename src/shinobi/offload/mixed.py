@@ -1156,7 +1156,7 @@ def run_local_mixed(
         stdout="\n".join(results[ref.name].stdout for ref in recipe.steps if results[ref.name].stdout),
         stderr="\n".join(results[ref.name].stderr for ref in recipe.steps if results[ref.name].stderr),
     )
-    if provenance if provenance is not None else config.provenance.enabled:
+    if config.provenance.resolve(provenance).manifest:
         build_manifest(result, backend=backend or recipe.backend or config.backend.default, target=target, builder_origin=builder_origin).write(
             run_manifest_path(config, recipe.name)
         )

@@ -1210,3 +1210,12 @@ def test_dryrun_shows_wired_product_names_without_paths_or_unused_products(tmp_p
     detailed = CliRunner().invoke(main, [*args, "--dryrun-details"])
     assert detailed.exit_code == 0, detailed.output
     assert f"read-after-write: {tmp_path / 'wired.fits'}" in detailed.output
+
+
+@pytest.mark.parametrize("flags, manifests", [([], 1), (["--no-provenance"], 0)])
+def test_run_writes_a_manifest_when_only_the_manifest_is_configured(tmp_path, monkeypatch, flags, manifests):
+    monkeypatch.setenv("SHINOBI_PROVENANCE__DIR", str(tmp_path))
+    monkeypatch.setenv("SHINOBI_PROVENANCE__MANIFEST", "true")
+    result = CliRunner().invoke(main, ["run", f"{FIXTURES}:greet", *flags, "--text", "hi"])
+    assert result.exit_code == 0, result.output
+    assert len(list(tmp_path.glob("*.run.json"))) == manifests

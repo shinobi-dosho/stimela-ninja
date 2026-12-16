@@ -1277,9 +1277,10 @@ class StepRef(BaseModel):
         Recipe), so any wired-only fields must be supplied as kwargs --
         input validation catches omissions. `scatter` is likewise ignored
         outside a Recipe; to run one slice, pass its scalar inputs directly.
-        `provenance` opts this run into image pinning + manifest emission,
-        overriding the config default; `sandbox` likewise opts into (or out
-        of) sandboxed execution. `overwrite_steps` is as for `Scope.__call__`.
+        `provenance` opts this run into (or out of) both image pinning and
+        manifest emission, overriding the config's `provenance` switches;
+        `sandbox` likewise opts into (or out of) sandboxed execution.
+        `overwrite_steps` is as for `Scope.__call__`.
         """
         from shinobi.steps.dispatch import _dispatch
 

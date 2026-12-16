@@ -219,9 +219,10 @@ this overrides ``AppConfig.log.stream`` for the invocation.
 
 Add ``--provenance`` to make the run reproducible: container images are
 digest-pinned before running and a run manifest is written under
-``AppConfig.provenance.dir``. It's off by default (``--no-provenance`` forces
-it off), and overrides ``AppConfig.provenance.enabled`` for the invocation.
-See :doc:`concepts/provenance`.
+``AppConfig.provenance.dir``. It's off by default. ``--provenance`` turns both
+on and ``--no-provenance`` turns both off for the invocation, overriding
+``AppConfig.provenance``. To write a manifest without pinning, set
+``provenance.manifest`` in config instead. See :doc:`concepts/provenance`.
 
 .. code-block:: console
 
@@ -332,7 +333,9 @@ for orchestration code the static cab-dep scan can't see:
 are forwarded to the remote ``ninja run``, since they mean the same thing
 there as locally -- a detached run is precisely the one you can't re-inspect
 afterwards, so a missing manifest or an unsandboxed workdir would only be
-discovered after the fact. ``--dryrun`` and ``--cache-dir``/``--no-cache``
+discovered after the fact. Only an explicit flag travels: local
+``provenance`` config does not, so a manifest without pinning has to be set in
+the remote host's own config. ``--dryrun`` and ``--cache-dir``/``--no-cache``
 are refused instead: the first has nothing to launch, and a cache path is
 local to the machine that holds it (configure caching in the remote host's
 own ``AppConfig``).
@@ -342,8 +345,8 @@ own ``AppConfig``).
 ``ninja replay`` -- reproduce a recorded run
 --------------------------------------------
 
-Re-runs a run recorded by a ``--provenance`` run manifest (a ``.run.json``
-under ``AppConfig.provenance.dir``): the recipe/cab named by the manifest's
+Re-runs a run recorded in a run manifest (a ``.run.json`` under
+``AppConfig.provenance.dir``): the recipe/cab named by the manifest's
 ``target`` is loaded again, every containerized step is forced to the exact
 ``repo@sha256:...`` digest that originally ran, and the recorded inputs are
 re-fed. See :doc:`concepts/provenance`.
@@ -369,8 +372,8 @@ rather than via ``ninja run``. As with ``ninja run``, a target must be a
 
 The recorded backend is used by default; the global ``ninja --backend`` flag
 overrides it (the escape hatch when the recorded backend doesn't exist on the
-replaying host). A replay is itself a provenance run and writes its own
-manifest.
+replaying host). A replay itself always pins images and writes its own
+manifest, whatever the config says.
 
 ``ninja cab`` -- inspect a cab schema by file
 ----------------------------------------------

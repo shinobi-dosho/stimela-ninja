@@ -130,6 +130,27 @@ def test_replay_allow_unpinned_runs_original_ref(tmp_path, recipe_file, recorder
     assert cab.image == "alpine:3.19"  # unpinned step keeps its original ref
 
 
+def test_replay_of_a_manifest_only_run(tmp_path, recipe_file, container_double, monkeypatch):
+    """A run recorded without pinning is refused like any unpinned one, and
+    the replay itself pins even though the config still says not to.
+    """
+    runs = tmp_path / "runs"
+    monkeypatch.setenv("SHINOBI_PROVENANCE__DIR", str(runs))
+    monkeypatch.setenv("SHINOBI_PROVENANCE__MANIFEST", "true")
+    result = CliRunner().invoke(main, ["run", f"{recipe_file}:rec", "--x", "3"])
+    assert result.exit_code == 0, result.output
+    (mpath,) = runs.glob("*.run.json")
+
+    result = CliRunner().invoke(main, ["replay", str(mpath)])
+    assert result.exit_code != 0
+    assert "unpinned steps: step1" in result.output
+    assert container_double.pins == [False]
+
+    result = CliRunner().invoke(main, ["replay", str(mpath), "--allow-unpinned"])
+    assert result.exit_code == 0, result.output
+    assert container_double.pins == [False, True]
+
+
 # -- venv steps: always unpinned, so replay refuses without --allow-unpinned --
 
 _VENV_RECIPE_SRC = """

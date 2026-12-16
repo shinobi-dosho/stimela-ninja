@@ -644,7 +644,7 @@ class ExecContext:
         self._cache_dir = cache_dir
         self._cache_path = cache_path
         self._stream = stream
-        # Provenance on -> digest-pin container images (pin-then-run). Read by
+        # Whether to digest-pin container images (pin-then-run). Read by
         # the pystep container path and threaded to backends via ctx.run().
         self._pin = pin
         # Sandbox scratch root, or None when unsandboxed. Read by the pystep
@@ -890,7 +890,7 @@ class ExecContext:
                 self._cache_dir,
                 self._cache_path,
                 self._stream,
-                provenance=self._pin,
+                pin=self._pin,
                 sandbox=self._sandbox_root is not None,
                 input_keys=self._input_keys,
                 budget=self._budget,
@@ -922,7 +922,7 @@ def _emit_run_manifest(
     builder_origin: dict[str, Any] | None = None,
 ) -> None:
     """Write the run manifest for a completed top-level run. Callers gate on
-    the resolved provenance flag; this stays best-effort -- a provenance
+    the resolved `ProvenanceMode.manifest`; this stays best-effort -- a provenance
     failure warns but never fails the run.
     """
     try:
@@ -1096,7 +1096,7 @@ def _dispatch(
     _recipe_cache: bool | None = None,
     _recipe_cache_dir: str | None = None,
     _recipe_stream: bool | None = None,
-    _recipe_provenance: bool | None = None,
+    _recipe_pin: bool | None = None,
     _recipe_sandbox: bool | None = None,
     _cache_path: str | None = None,
     _config: AppConfig | None = None,
@@ -1503,7 +1503,7 @@ def _dispatch(
                     _recipe_cache=_recipe_cache,
                     _recipe_cache_dir=_recipe_cache_dir,
                     _recipe_stream=_recipe_stream,
-                    _recipe_provenance=_recipe_provenance,
+                    _recipe_pin=_recipe_pin,
                     _recipe_sandbox=_recipe_sandbox,
                     _cache_path=_cache_path,
                     _config=config,
@@ -1725,7 +1725,7 @@ def _dispatch(
                     _recipe_cache=_recipe_cache,
                     _recipe_cache_dir=_recipe_cache_dir,
                     _recipe_stream=_recipe_stream,
-                    _recipe_provenance=_recipe_provenance,
+                    _recipe_pin=_recipe_pin,
                     _recipe_sandbox=_recipe_sandbox,
                     _cache_path=_cache_path,
                     _config=config,
@@ -1794,10 +1794,10 @@ def _dispatch(
     cache_dir_value = cache_dir or scope.cache_dir or _recipe_cache_dir or config.cache.dir
     cache_path = _cache_path or scope.name
     stream_enabled = stream if stream is not None else _recipe_stream if _recipe_stream is not None else config.log.stream
-    # Provenance (image pinning + manifest emission) is one opt-in switch,
-    # resolved highest-priority-first like cache: explicit arg (CLI
-    # --provenance) > inherited-from-recipe > config default.
-    provenance_enabled = provenance if provenance is not None else _recipe_provenance if _recipe_provenance is not None else config.provenance.enabled
+    # Manifest emission and image pinning resolve highest-priority-first like
+    # cache: explicit arg (CLI --provenance, sets both) > inherited-from-recipe
+    # (pinning only) > config default.
+    provenance_mode = config.provenance.resolve(provenance, inherited_pin=_recipe_pin)
     # Sandbox resolves like cache: explicit arg > the scope's own value >
     # inherited-from-recipe > config default. The resolved switch travels as
     # the scratch root itself (None = disabled).
@@ -1868,7 +1868,7 @@ def _dispatch(
         cache_dir=cache_dir_value,
         cache_path=cache_path,
         stream=stream_enabled,
-        pin=provenance_enabled,
+        pin=provenance_mode.pin,
         sandbox_root=config.sandbox.dir if sandbox_enabled else None,
         clear_outputs=config.execution.clear_stale_outputs,
         input_keys=_input_keys,
@@ -1927,7 +1927,7 @@ def _dispatch(
             strict_leaf = StrictLeaf(_dataset_lifecycle, cache_path, scope, ctx.prepare_inputs())
 
     if cacheable:
-        execution_identity = _execution_identity or _local_execution_identity(scope, ctx, pinned=provenance_enabled, func=func)
+        execution_identity = _execution_identity or _local_execution_identity(scope, ctx, pinned=provenance_mode.pin, func=func)
         if execution_identity is None:
             logger.warning("step %s: cache disabled -- selected execution environment could not be fingerprinted", cache_path)
             cacheable = False
@@ -1993,7 +1993,7 @@ def _dispatch(
                 validate_ordinary_outputs(hit)
                 if _result_commit is not None:
                     _result_commit(hit, lambda: None)
-                if _cache_path is None and provenance_enabled:
+                if _cache_path is None and provenance_mode.manifest:
                     _emit_run_manifest(hit, ctx, config, backend, target=_provenance_target, builder_origin=_builder_origin)
 
             publish(publish_hit)
@@ -2210,7 +2210,7 @@ def _dispatch(
                 _result_precommit(result)
             if _result_commit is not None:
                 _result_commit(result, lambda: None)
-        if _cache_path is None and provenance_enabled:
+        if _cache_path is None and provenance_mode.manifest:
             _emit_run_manifest(result, ctx, config, backend, target=_provenance_target, builder_origin=_builder_origin)
 
     publish(publish_result)
@@ -2683,7 +2683,7 @@ def _run_recipe(
     cache_dir: str = "",
     cache_path: str = "",
     stream: bool = True,
-    provenance: bool = False,
+    pin: bool = False,
     sandbox: bool = False,
     input_keys: dict[str, Any] | None = None,
     budget: Budget | None = None,
@@ -2964,7 +2964,7 @@ def _run_recipe(
                 _recipe_cache=cache_enabled,
                 _recipe_cache_dir=cache_dir,
                 _recipe_stream=stream,
-                _recipe_provenance=provenance,
+                _recipe_pin=pin,
                 _recipe_sandbox=sandbox,
                 _cache_path=f"{cache_path}.{ref.name}" if slice_idx is None else f"{cache_path}.{ref.name}[{slice_idx}]",
                 _config=config,
