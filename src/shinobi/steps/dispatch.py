@@ -28,7 +28,7 @@ from typing import Any, Callable, Sequence
 
 from pydantic import BaseModel, Field, ValidationError, create_model
 from shinobi._input_schema import validate_input_model, validate_scope_input_models
-from shinobi.backends._stream import INTERRUPT_POLL_SECONDS, display_label, terminate_all
+from shinobi.backends._stream import INTERRUPT_POLL_SECONDS, TeardownIncomplete, display_label, exception_chain, terminate_all, termination_count
 from shinobi.cache import (
     ExecutionIdentity,
     ProvenanceKey,
@@ -45,6 +45,7 @@ from shinobi.config import AppConfig
 from shinobi.exceptions import BackendError, CabRunError, DatasetLifecycleUnavailableError, DatasetLifecycleViolationError, ParameterError, ShinobiError, StepError
 from shinobi.graph import build_graph
 from shinobi.policies import build_argv, is_executable_flavour, require_executable_flavour, require_executable_steps
+from shinobi.provenance import RunError, emit_run_manifest
 from shinobi.resources import Budget, Resources
 from shinobi.results import BackendRun, StepResult, explain_returncode
 from shinobi.sandbox import (
@@ -913,25 +914,150 @@ class ExecContext:
         return result
 
 
-def _emit_run_manifest(
-    result: StepResult,
-    ctx: "ExecContext",
-    config: AppConfig,
-    backend: str | None,
-    target: str | None = None,
-    builder_origin: dict[str, Any] | None = None,
+# Set by `_attach_partial_result` on the exception a failed recipe raises,
+# which then needs no other type, message or cause: a `_PartialRun`, or the
+# mark of a run that must leave no record.
+_PARTIAL_RESULT = "_shinobi_partial_result"
+_INTERRUPTED = "_shinobi_interrupted"
+
+
+class _PartialRun:
+    """What a failed recipe completed: the recipe, its partial result, and
+    the path of the step whose failure ended the run, as `RunError.step`
+    spells it.
+
+    It holds live objects, such as models generated at run time, that need
+    not pickle, while the exception carrying it may have to, to leave a
+    process pool. So a pickled copy is empty, and belongs to no recipe: the
+    record is for the top-level run in this process.
+    """
+
+    __slots__ = ("recipe", "result", "step")
+
+    def __init__(self, recipe: Recipe | None = None, result: StepResult | None = None, step: list[str] | None = None) -> None:
+        self.recipe = recipe
+        self.result = result
+        self.step = step
+
+    def __reduce__(self) -> tuple[type, tuple[()]]:
+        return (_PartialRun, ())
+
+
+def _interrupted(exc: BaseException) -> bool:
+    """Whether the run `exc` comes from was interrupted, or may have left work
+    running. Such a run leaves no partial manifest.
+
+    A `KeyboardInterrupt` -- which is what Shinobi makes of SIGINT and
+    SIGTERM -- or `TeardownIncomplete` counts anywhere behind `exc`. A
+    `SystemExit` counts only as `exc` itself: a step body that caught one,
+    say from a CLI's `main()` it wraps, and raised another exception failed
+    in an ordinary way. One that escaped a step is an entry of its recipe's
+    errors, and so the mark of every recipe it went through.
+
+    The mark is for a scheduler that reported an ordinary failure while a
+    sibling was the one interrupted: nothing behind `exc` shows that.
+    """
+    return isinstance(exc, SystemExit) or any(isinstance(one, (KeyboardInterrupt, TeardownIncomplete)) or hasattr(one, _INTERRUPTED) for one in exception_chain(exc))
+
+
+def _partial_run(exc: BaseException | None, scope: Scope | None) -> _PartialRun | None:
+    """What `scope` completed before failing with `exc`, if that is known.
+
+    `scope` must be the very recipe that failed: a step's body may call
+    another recipe directly, and that one's failure passes through here too.
+    """
+    partial = getattr(exc, _PARTIAL_RESULT, None)
+    if not isinstance(partial, _PartialRun) or partial.recipe is None or partial.recipe is not scope or _interrupted(exc):
+        return None
+    return partial
+
+
+def _attach_partial_result(
+    exc: BaseException,
+    recipe: Recipe,
+    prepared: dict[str, Any],
+    results: dict[str, StepResult],
+    slices: dict[int, tuple[dict[str, Any], list[StepResult | None]]],
+    errors: list[tuple[int, int | None, Scope, BaseException]],
+    *,
+    terminations: int,
+    failed: tuple[int, int | None, Scope | None, BaseException | None] | None,
 ) -> None:
-    """Write the run manifest for a completed top-level run. Callers gate on
-    the resolved `ProvenanceMode.manifest`; this stays best-effort -- a provenance
-    failure warns but never fails the run.
+    """Leave what `recipe` completed on `exc`, the failure about to be raised,
+    for `_partial_run`.
+
+    A step is recorded if it produced a result, whatever its returncode. One
+    that raised has none, except a nested recipe, which is recorded as its own
+    partial result; a scattered step is recorded as the slices that have one.
+    `exc` may have no step to blame: the recipe's own outputs may not have
+    validated after every step succeeded.
+
+    Args:
+        exc: The exception the scheduler raises.
+        recipe: The recipe as it was dispatched.
+        prepared: Its prepared inputs.
+        results: The steps that finished, by name.
+        slices: By step index, the inputs and the results so far of scattered
+            steps that did not finish.
+        errors: Everything that raised: step index, slice index, the scope
+            dispatched, and the exception.
+        terminations: `termination_count()` when the recipe started.
+        failed: The step whose failure `exc` reports, as an entry of `errors`
+            or, for a step that exited non-zero, with neither scope nor
+            exception; None if no step failed.
+
+    If any of `errors` was an interrupt, or the run's children have been told
+    to stop, `exc` is marked `_INTERRUPTED` and nothing is recorded.
     """
     try:
-        from shinobi.provenance import build_manifest, run_manifest_path
+        if termination_count() != terminations or any(_interrupted(error) for *_, error in errors):
+            setattr(exc, _INTERRUPTED, True)
+            return
+        raised = {(index, slice_idx): partial.result for index, slice_idx, scope, error in errors if (partial := _partial_run(error, scope)) is not None}
+        completed: dict[str, StepResult] = {}
+        for index, ref in enumerate(recipe.steps):
+            if ref.name in results:
+                completed[ref.name] = results[ref.name]
+            elif (index, None) in raised:
+                completed[ref.name] = raised[index, None]
+            elif index in slices:
+                values, children = slices[index]
+                present = {n: one for n, child in enumerate(children) if (one := raised.get((index, n)) if child is None else child) is not None}
+                if present:
+                    completed[ref.name] = _aggregate_scatter_results(ref.step, ref.scatter.fields, values, list(present.values()), indices=list(present))
+        step = None
+        if failed is not None:
+            index, slice_idx, scope, error = failed
+            name = recipe.steps[index].name
+            step = [name if slice_idx is None else f"{name}[{slice_idx}]"]
+            inner = _partial_run(error, scope)  # a nested recipe's own
+            if inner is not None and inner.step:
+                step += inner.step
+        partial = StepResult(
+            name=recipe.name,
+            returncode=next((sub.returncode for sub in completed.values() if sub.returncode != 0), 1),
+            outputs=recipe.outputs_model.model_construct(),
+            inputs=recipe.inputs_model(**prepared),
+            kind="recipe",
+            sub_results=completed,
+        )
+        setattr(exc, _PARTIAL_RESULT, _PartialRun(recipe, partial, step))
+    except Exception:  # noqa: BLE001 -- must not replace the failure being raised
+        logger.warning("recipe %s: its failure leaves no run manifest", recipe.name, exc_info=True)
 
-        manifest = build_manifest(result, backend=ctx.resolve_backend_name(backend), target=target, builder_origin=builder_origin)
-        manifest.write(run_manifest_path(config, result.name))
-    except Exception as exc:  # noqa: BLE001 -- provenance must not break a run
-        warnings.warn(f"failed to write run manifest for {result.name!r}: {exc}", stacklevel=2)
+
+def _emit_partial_manifest(partial: _PartialRun, exc: BaseException, config: AppConfig, **kwargs: Any) -> None:
+    """`emit_run_manifest` for the failed run `partial`, recording `exc`, the
+    failure about to be raised. Even with warnings turned into errors, `exc`
+    is the one to raise.
+    """
+    try:
+        error = RunError(type=type(exc).__name__, message=str(exc), step=partial.step)
+        emit_run_manifest(partial.result, config, error=error, **kwargs)
+    except Warning as warning:
+        logger.warning("%s", warning)
+    except Exception:  # noqa: BLE001 -- must not replace the failure being raised
+        logger.warning("recipe %s: its failure leaves no run manifest", partial.result.name, exc_info=True)
 
 
 _snapshot_warned: set[tuple[str, str]] = set()
@@ -1798,6 +1924,7 @@ def _dispatch(
     # cache: explicit arg (CLI --provenance, sets both) > inherited-from-recipe
     # (pinning only) > config default.
     provenance_mode = config.provenance.resolve(provenance, inherited_pin=_recipe_pin)
+    manifest_backend = backend or scope.backend or _recipe_backend or config.backend.default
     # Sandbox resolves like cache: explicit arg > the scope's own value >
     # inherited-from-recipe > config default. The resolved switch travels as
     # the scratch root itself (None = disabled).
@@ -1994,7 +2121,7 @@ def _dispatch(
                 if _result_commit is not None:
                     _result_commit(hit, lambda: None)
                 if _cache_path is None and provenance_mode.manifest:
-                    _emit_run_manifest(hit, ctx, config, backend, target=_provenance_target, builder_origin=_builder_origin)
+                    emit_run_manifest(hit, config, backend=manifest_backend, target=_provenance_target, builder_origin=_builder_origin)
 
             publish(publish_hit)
             return hit
@@ -2109,6 +2236,14 @@ def _dispatch(
             guard.after_failure()
         if strict_leaf is not None:
             strict_leaf.fail(guard, f"step raised {type(step_exc).__name__}: {step_exc}")
+        # A worker's attempt has a publication protocol of its own for
+        # failures, so only an ordinary local run records one here.
+        if _cache_path is None and provenance_mode.manifest and _result_precommit is None and _result_commit is None:
+            partial = _partial_run(step_exc, scope)
+            if partial is not None:
+                # Bound now: the name is gone once this block ends, and a
+                # gate may hold the action until then.
+                publish(lambda exc=step_exc: _emit_partial_manifest(partial, exc, config, backend=manifest_backend, target=_provenance_target, builder_origin=_builder_origin))
         raise
     finally:
         # This step may have written to the workspace -- including to an
@@ -2211,7 +2346,7 @@ def _dispatch(
             if _result_commit is not None:
                 _result_commit(result, lambda: None)
         if _cache_path is None and provenance_mode.manifest:
-            _emit_run_manifest(result, ctx, config, backend, target=_provenance_target, builder_origin=_builder_origin)
+            emit_run_manifest(result, config, backend=manifest_backend, target=_provenance_target, builder_origin=_builder_origin)
 
     publish(publish_result)
     return result
@@ -2568,6 +2703,8 @@ def _aggregate_scatter_results(
     scatter_fields: list[str],
     sub_kwargs: dict[str, Any],
     slices: list[StepResult],
+    *,
+    indices: list[int] | None = None,
 ) -> StepResult:
     """Gather per-slice results into a single StepResult.
 
@@ -2576,14 +2713,18 @@ def _aggregate_scatter_results(
     failed, outputs are empty lists and the returncode is the first failure
     by slice index. Provenance is gathered too, per output field -- see
     `output_keys` below.
+
+    `indices` gives the true index of each of `slices` when some have no
+    result, because they raised or never ran. The aggregate is then a failure
+    too, with returncode 1 if every slice present succeeded.
     """
     scatter_set = set(scatter_fields)
     InputsModel = _scatter_inputs_model(scope, scatter_set)
     OutputsModel = _scatter_outputs_model(scope)
 
-    if any(s.returncode != 0 for s in slices):
+    if indices is not None or any(s.returncode != 0 for s in slices):
         outputs_data = {name: [] for name in scope.outputs_model.model_fields}
-        returncode = next(s.returncode for s in slices if s.returncode != 0)
+        returncode = next((s.returncode for s in slices if s.returncode != 0), 1)
     else:
         outputs_data = {name: [getattr(s.outputs, name) for s in slices] for name in scope.outputs_model.model_fields}
         returncode = 0
@@ -2670,7 +2811,7 @@ def _aggregate_scatter_results(
         # -- `provenance_key` stops consulting `cache_key` the moment
         # `output_keys` is set, empty or not.
         output_keys=output_keys or None,
-        sub_results={f"[{index}]": result for index, result in enumerate(slices)},
+        sub_results={f"[{index}]": result for index, result in zip(range(len(slices)) if indices is None else indices, slices)},
     )
 
 
@@ -2754,12 +2895,13 @@ def _run_recipe(
         budget = Budget(totals)
         logger.info("recipe %s: admitting steps against a budget of %s (%s)", recipe.name, totals.describe(), source)
 
+    terminations = termination_count()
     results: dict[str, StepResult] = {}
     indeg = [len(graph.deps[i]) for i in range(len(graph.names))]
     ready: list[int] = [i for i, d in enumerate(indeg) if d == 0]
     heapq.heapify(ready)
     failures: list[tuple[int, StepResult]] = []
-    errors: list[tuple[int, BaseException]] = []
+    errors: list[tuple[int, int | None, Scope, BaseException]] = []
     stop = False
 
     # State for in-flight scattered steps: the original list-valued sub_kwargs
@@ -2938,7 +3080,7 @@ def _run_recipe(
             try:
                 _expand(i)
             except Exception as exc:  # noqa: BLE001 -- contextual rethrow after draining
-                errors.append((i, exc))
+                errors.append((i, None, recipe.steps[i].step, exc))
                 stop = True
 
         def _demand_of(i: int) -> Resources:
@@ -3123,7 +3265,7 @@ def _run_recipe(
                         try:
                             res = fut.result()
                         except BaseException as exc:  # noqa: BLE001 -- re-raised below
-                            errors.append((i, exc))
+                            errors.append((i, slice_idx, recipe.steps[i].step, exc))
                             stop = True
                             continue
                         if slice_idx is None:
@@ -3153,17 +3295,22 @@ def _run_recipe(
                 budget.wait_for_change(generation)
             parked, generation = submit_ready()
 
+    def _attach_completed(error: Exception, failed: tuple[int, int | None, Scope | None, BaseException | None] | None) -> None:
+        slices = {index: (scatter_sub_kwargs[index], children) for index, children in slice_results.items()}
+        _attach_partial_result(error, recipe, prepared, results, slices, errors, terminations=terminations, failed=failed)
+
     # A worker exception (e.g. a bad override's ValidationError) propagates
     # out of the recipe, first-by-declaration if several occurred. Add the
     # recipe step context to the message so the caller can tell *which* step
     # failed, without losing the original exception type for Shinobi errors.
     if errors:
-        i, exc = min(errors, key=lambda e: e[0])
+        first = min(errors, key=lambda e: (e[0], -1 if e[1] is None else e[1]))
+        i, exc = first[0], first[3]
         ref_name = recipe.steps[i].name
         msg = f"step '{ref_name}' in recipe '{recipe.name}' failed: {exc}"
-        if isinstance(exc, (ShinobiError, ScatterError)):
-            raise type(exc)(msg) from exc
-        raise StepError(msg) from exc
+        error = type(exc)(msg) if isinstance(exc, (ShinobiError, ScatterError)) else StepError(msg)
+        _attach_completed(error, first)
+        raise error from exc
 
     # If any step failed, surface its error before we try to collect declared
     # outputs -- a failed step's outputs model may be hollow and missing the
@@ -3171,16 +3318,27 @@ def _run_recipe(
     if failures:
         i, failed = min(failures, key=lambda f: f[0])
         ref_name = recipe.steps[i].name
-        raise CabRunError(f"step '{ref_name}' in recipe '{recipe.name}' failed (returncode {explain_returncode(failed.returncode)})")
+        error = CabRunError(f"step '{ref_name}' in recipe '{recipe.name}' failed (returncode {explain_returncode(failed.returncode)})")
+        # A scattered step's result is complete: its slices are in order.
+        slice_idx = next((n for n, sub in enumerate(failed.sub_results.values()) if sub.returncode != 0), None) if recipe.steps[i].scatter else None
+        _attach_completed(error, (i, slice_idx, None, None))
+        raise error
 
     ordered = [ref.name for ref in recipe.steps if ref.name in results]
     from shinobi.products import resolve_reference
 
-    outputs = {
-        field: resolve_reference(getattr(results[out_ref.step].outputs, out_ref.field), out_ref.selection)
-        for field, out_ref in recipe.output_wiring.items()
-        if out_ref.step in results
-    }
+    try:
+        outputs = recipe.outputs_model(
+            **{
+                field: resolve_reference(getattr(results[out_ref.step].outputs, out_ref.field), out_ref.selection)
+                for field, out_ref in recipe.output_wiring.items()
+                if out_ref.step in results
+            }
+        )
+    except Exception as error:
+        # Every step succeeded, so no step is to blame.
+        _attach_completed(error, None)
+        raise
     # Per-output provenance for whoever consumes this recipe's outputs: each
     # declared output is keyed by the sub-step that actually produced it, not
     # by the recipe as a whole -- see StepResult.provenance_key. `out_ref.field`
@@ -3194,7 +3352,7 @@ def _run_recipe(
     return StepResult(
         name=recipe.name,
         returncode=0,
-        outputs=recipe.outputs_model(**outputs),
+        outputs=outputs,
         inputs=recipe.inputs_model(**prepared),
         stdout="\n".join(s for name in ordered if (s := results[name].stdout)),
         stderr="\n".join(s for name in ordered if (s := results[name].stderr)),

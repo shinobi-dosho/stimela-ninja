@@ -618,10 +618,16 @@ failure is re-raised unchanged only when the read-only postcondition still
 matches the baseline.  Cache entries, snapshot success transitions, and the
 top-level run manifest are held until this postcondition succeeds, including
 for recipe leaves without dataset annotations.  A failed postcondition cannot
-publish a reusable success.  Cleanup or lifecycle-store failures are attached
-to the primary backend exception rather than replacing it.  The lease is
-released on every path; a partial metadata release restores the root claim so
-an operator can inspect and retry it without opening an overlap window.
+publish a reusable success.  A strict-read recipe that fails publishes none of
+them either, so it leaves no :ref:`partial manifest <failed-run-manifests>`.
+A recipe with ``SlurmPlacement`` steps differs: the parent only schedules
+them, while each of its steps runs as a root dispatch that holds its own claim
+and checks its own postcondition before publishing anything.  A failure there
+leaves the parent's partial manifest, which records only steps that completed.
+Cleanup or lifecycle-store failures are attached to the primary backend
+exception rather than replacing it.  The lease is released on every path; a
+partial metadata release restores the root claim so an operator can inspect and
+retry it without opening an overlap window.
 
 Snapshot crash recovery is mutation and therefore never runs over the MSv2
 under a shared read claim.  The lifecycle may reconcile only explicitly

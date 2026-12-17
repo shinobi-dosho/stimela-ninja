@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -30,7 +31,7 @@ from shinobi.dataset_lifecycle import (
     resolve_lifecycle_snapshot,
 )
 from shinobi.datasets import DatasetDescriptor, DatasetStatus, MSV2_STRUCTURAL_V1
-from shinobi.exceptions import DatasetLifecycleUnavailableError, DatasetLifecycleViolationError
+from shinobi.exceptions import CabRunError, DatasetLifecycleUnavailableError, DatasetLifecycleViolationError
 from shinobi.ownership import WorkspaceLease, WorkspaceOwnershipStore, WorkspaceRegistryStore, acquire_workspace, release_workspace
 from shinobi.snapshots import SnapshotGuard, chain_id, get_journal
 from shinobi.steps.dispatch import _dispatch
@@ -825,6 +826,54 @@ def test_postcondition_precedes_cache_and_run_manifest_publication(tmp_path, mon
     assert get_cache_manifest(str(cache_dir)).entry("dishonest_reader") is None
     assert not list(run_dir.glob("*.run.json"))
     assert _attempts(tmp_path)[0].phase is DatasetLifecyclePhase.FAILED
+
+
+def test_failed_strict_read_recipe_publishes_no_run_manifest(tmp_path, monkeypatch):
+    ms = tmp_path / "observation.ms"
+    ms.mkdir()
+    (ms / "table.dat").write_text("data")
+    _install_real_resolution(monkeypatch, tmp_path, ms)
+    monkeypatch.chdir(tmp_path)
+
+    @pystep(dataset_accesses=[DatasetAccess(field="ms", mode="read")])
+    def read(ms: MeasurementSetV2) -> None:
+        pass
+
+    recipe = Recipe(name="reader", inputs_model=MSInput, outputs_model=Empty, max_workers=1)
+    recipe.add_step("read", read, ms=InputRef(field="ms"))
+    recipe.add_step("bad", Cab(name="bad", command="false", inputs_model=Empty, outputs_model=Empty))
+    with pytest.raises(CabRunError, match="step 'bad' in recipe 'reader' failed"):
+        recipe(ms=ms, _config=AppConfig(provenance={"manifest": True, "dir": str(tmp_path / "runs")}))
+
+    assert not (tmp_path / "runs").exists()
+    assert _attempts(tmp_path)[0].phase is DatasetLifecyclePhase.FAILED
+
+
+def test_failed_placed_strict_read_recipe_records_what_its_units_published(tmp_path, monkeypatch):
+    """Each unit is a root dispatch that checked its own postcondition."""
+    from shinobi import SlurmPlacement
+    from shinobi.offload._codec import BundleError
+
+    ms = tmp_path / "observation.ms"
+    ms.mkdir()
+    (ms / "table.dat").write_text("data")
+    _install_real_resolution(monkeypatch, tmp_path, ms)
+    monkeypatch.chdir(tmp_path)
+
+    @pystep(dataset_accesses=[DatasetAccess(field="ms", mode="read")])
+    def read(ms: MeasurementSetV2) -> None:
+        pass
+
+    recipe = Recipe(name="reader", inputs_model=MSInput, outputs_model=Empty, max_workers=1)
+    recipe.add_step("read", read, ms=InputRef(field="ms"))
+    recipe.add_step("bad", Cab(name="bad", command="false", inputs_model=Empty, outputs_model=Empty), placement=SlurmPlacement())
+    with pytest.raises(BundleError, match="reader.bad: failed"):
+        recipe(ms=ms, _config=AppConfig(provenance={"manifest": True, "dir": str(tmp_path / "runs")}))
+
+    written = {(manifest := json.loads(path.read_text()))["root"]["name"]: manifest for path in (tmp_path / "runs").glob("*.run.json")}
+    assert [(step["name"], step["returncode"]) for step in written["reader"]["root"]["steps"]] == [("read", 0), ("bad", 1)]
+    assert written["reader"]["error"]["step"] == ["bad"]
+    assert written["reader.read"]["returncode"] == 0
 
 
 @pytest.mark.parametrize("snapshots_mode", ["auto", "off"])
