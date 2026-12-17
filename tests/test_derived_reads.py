@@ -634,3 +634,319 @@ def test_optional_derived_reader_runs_inside_ms_lifecycle(tmp_path, monkeypatch)
     pipeline.add_step("inspect", inspect, ms=ms)
     pipeline.add_step("optional", reader(required=False))
     assert pipeline(cache=True, cache_dir=str(tmp_path / "cache")).success
+
+
+class WiredInputs(BaseModel):
+    prefix: str  # required: only the wired value can satisfy it
+    enabled: bool = False
+
+
+class Named(BaseModel):
+    prefix: str
+
+
+def wired_reader(inputs_model=WiredInputs, rules=None, **reads):
+    """The issue #321 reader: its read names an input wired from a pystep."""
+    rules = rules or [{"path": "{prefix}-model.fits", "required": True, "when": {"enabled": [True]}}]
+    declarations = {"model": DerivedRead(member="file", family=FamilySpec(root=".", coordinates={}, rules=rules))}
+    declarations.update({name: DerivedRead(member="file", family=FamilySpec(root=".", coordinates={}, rules=rules)) for name, rules in reads.items()})
+    return Cab(name="reader", command="true", inputs_model=inputs_model, outputs_model=Empty, derived_reads=declarations)
+
+
+@pytest.fixture
+def claimed(tmp_path, monkeypatch):
+    """Every path each workflow claim covers, recorded before acquisition."""
+    import shinobi.ownership as ownership
+
+    monkeypatch.chdir(tmp_path)
+    claims = []
+    original = ownership.acquire_workspace
+
+    def spy(*args, **kwargs):
+        claims.append({path for path, _ in kwargs.get("accesses") or ()})
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ownership, "acquire_workspace", spy)
+    return claims
+
+
+def naming_step(calls, prefix="image"):
+    from shinobi import pystep
+
+    @pystep()
+    def name() -> Named:
+        calls.append("name")
+        return Named(prefix=prefix)
+
+    return name
+
+
+def wired_recipe(reader_cab, calls, *, nested=False):
+    from shinobi import Recipe
+
+    recipe = Recipe(name="r", inputs_model=Empty, outputs_model=Empty)
+    recipe.add_step("name", naming_step(calls))
+    if not nested:
+        recipe.add_step("read", reader_cab, prefix=recipe.outputs.name.prefix)
+        return recipe
+
+    class InnerInputs(BaseModel):
+        prefix: str
+
+    inner = Recipe(name="inner", inputs_model=InnerInputs, outputs_model=Empty)
+    inner.add_step("read", reader_cab, prefix=inner.inputs.prefix)
+    recipe.add_step("inner", inner, prefix=recipe.outputs.name.prefix)
+    return recipe
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_inactive_read_with_wired_required_input_runs(tmp_path, claimed, nested):
+    calls = []
+    result = wired_recipe(wired_reader(), calls, nested=nested)(backend="native")
+    assert result.returncode == 0
+    assert calls == ["name"]
+    assert claimed == [set()]
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_active_read_with_wired_input_is_resolved_at_execution(tmp_path, claimed, present):
+    from shinobi.exceptions import StepError
+
+    class EnabledInputs(WiredInputs):
+        enabled: bool = True
+
+    if present:
+        (tmp_path / "image-model.fits").write_text("model")
+    calls = []
+    recipe = wired_recipe(wired_reader(EnabledInputs), calls)
+    if present:
+        assert recipe(backend="native").returncode == 0
+    else:
+        with pytest.raises(StepError, match="required derived read is absent: .*image-model.fits"):
+            recipe(backend="native")
+    # Deferred: neither claimed nor resolved before the producer ran.
+    assert calls == ["name"]
+    assert claimed == [set()]
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_scattered_read_with_wired_input_is_resolved_per_slice(tmp_path, claimed, present):
+    from shinobi import Recipe
+    from shinobi.exceptions import StepError
+
+    class SliceInputs(WiredInputs):
+        band: str
+        enabled: bool = True
+
+    reader = wired_reader(SliceInputs, rules=[{"path": "{prefix}-{band}-model.fits", "required": True, "when": {"enabled": [True]}}])
+    (tmp_path / "image-lo-model.fits").write_text("model")
+    if present:
+        (tmp_path / "image-hi-model.fits").write_text("model")
+    calls = []
+    recipe = Recipe(name="r", inputs_model=Empty, outputs_model=Empty)
+    recipe.add_step("name", naming_step(calls))
+    recipe.add_step("read", reader, prefix=recipe.outputs.name.prefix, band=["lo", "hi"], scatter=["band"])
+    if present:
+        assert recipe(backend="native").returncode == 0
+    else:
+        with pytest.raises(StepError, match="required derived read is absent: .*image-hi-model.fits"):
+            recipe(backend="native")
+    assert calls == ["name"]
+    assert claimed == [set()]
+
+
+@pytest.mark.parametrize(
+    "returned,error",
+    [("image", "declared output overlaps derived read"), ("../escape", r"family member cannot contain \.\.")],
+)
+def test_deferred_read_is_checked_before_outputs_are_cleared(tmp_path, claimed, returned, error):
+    from shinobi import Recipe
+    from shinobi.steps.schema import ParamMeta
+
+    class Produces(BaseModel):
+        out: Path | None = None
+
+    class Prefixed(BaseModel):
+        prefix: str
+
+    reader = Cab(
+        name="reader",
+        command="true",
+        inputs_model=Prefixed,
+        outputs_model=Produces,
+        field_meta={"out": ParamMeta(implicit="image-model.fits")},
+        derived_reads={"model": DerivedRead(member="file", family=FamilySpec(root=".", coordinates={}, rules=[{"path": "{prefix}-model.fits", "required": False}]))},
+    )
+    (tmp_path / "image-model.fits").write_text("keep")
+    calls = []
+    recipe = Recipe(name="r", inputs_model=Empty, outputs_model=Empty)
+    recipe.add_step("name", naming_step(calls, prefix=returned))
+    recipe.add_step("read", reader, prefix=recipe.outputs.name.prefix)
+    with pytest.raises(Exception, match=error):
+        recipe(backend="native")
+    assert calls == ["name"]
+    assert (tmp_path / "image-model.fits").read_text() == "keep"
+
+
+def test_wired_input_never_claims_its_consumer_default(tmp_path, claimed):
+    class DefaultedInputs(BaseModel):
+        prefix: str = "x"
+        enabled: bool = True
+
+    # Only the wired value's file exists: resolving the default would fail.
+    (tmp_path / "image-model.fits").write_text("model")
+    calls = []
+    assert wired_recipe(wired_reader(DefaultedInputs), calls)(backend="native").returncode == 0
+    assert claimed == [set()]
+
+
+@pytest.mark.parametrize("returned", ["image", "other"])
+def test_statically_predicted_wiring_is_still_claimed(tmp_path, claimed, returned):
+    from shinobi import Recipe, pystep
+    from shinobi.exceptions import DatasetLifecycleUnavailableError
+
+    class EnabledInputs(WiredInputs):
+        enabled: bool = True
+
+    (tmp_path / "image-model.fits").write_text("model")
+    (tmp_path / "other-model.fits").write_text("other")
+
+    @pystep()
+    def echo(prefix: str = "image") -> Named:
+        return Named(prefix=returned)
+
+    recipe = Recipe(name="r", inputs_model=Empty, outputs_model=Empty)
+    recipe.add_step("name", echo)
+    recipe.add_step("read", wired_reader(EnabledInputs), prefix=recipe.outputs.name.prefix)
+    if returned == "image":
+        assert recipe(backend="native").returncode == 0
+    else:
+        with pytest.raises(DatasetLifecycleUnavailableError, match="changed after planning"):
+            recipe(backend="native")
+    assert claimed == [{(tmp_path / "image-model.fits").resolve()}]
+
+
+def test_static_input_defaults_never_call_default_factories():
+    from pydantic import Field
+    from shinobi.steps.schema import static_input_defaults
+
+    def factory():
+        pytest.fail("planning called an input default factory")
+
+    class FactoryInputs(BaseModel):
+        prefix: str
+        enabled: bool = Field(default_factory=factory)
+        mode: str = "clean"
+        bands: list[int] = [1]
+
+    filled = static_input_defaults(FactoryInputs, {"prefix": "a"})
+    assert filled == {"prefix": "a", "mode": "clean", "bands": [1]}
+    assert filled["bands"] is not FactoryInputs.model_fields["bands"].default
+    assert static_input_defaults(FactoryInputs, {}, {"mode"}) == {"bands": [1]}
+
+
+def test_static_input_defaults_leave_a_default_its_field_rejects_unknown(tmp_path):
+    from pydantic import Field, ValidationError
+    from shinobi.ownership import _resolved_leaf_inputs
+    from shinobi.steps.schema import static_input_defaults
+
+    class LooseDefaults(BaseModel):
+        prefix: str
+        count: int = None  # legal: Pydantic does not validate defaults
+        scale: int = Field(default=-1, ge=0)
+        mode: str = "clean"
+        enabled: bool = False
+
+    assert static_input_defaults(LooseDefaults, {}) == {"mode": "clean", "enabled": False}
+    # A planner that re-validates the planned values, as mixed admission does,
+    # sees only the unresolved input as missing.
+    reader = wired_reader(LooseDefaults)
+    [(_, known, unresolved)] = list(_resolved_leaf_inputs(reader, {}, step_inputs={}, workspace=tmp_path, unresolved_inputs={"prefix"}))
+    with pytest.raises(ValidationError) as caught:
+        reader.inputs_model(**known)
+    assert [(error["type"], error["loc"]) for error in caught.value.errors()] == [("missing", ("prefix",))]
+    assert unresolved == {"prefix"}
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_factory_backed_condition_is_deferred_to_execution(tmp_path, claimed, enabled):
+    from pydantic import Field
+
+    class FactoryInputs(BaseModel):
+        prefix: str
+        enabled: bool = Field(default_factory=lambda: enabled)
+
+    if enabled:
+        (tmp_path / "image-model.fits").write_text("model")
+    calls = []
+    assert wired_recipe(wired_reader(FactoryInputs), calls)(backend="native").returncode == 0
+    assert claimed == [set()]
+
+
+def test_escaping_active_read_beside_wired_input_still_refuses(tmp_path, claimed):
+    class EscapeInputs(WiredInputs):
+        other: str = "../escape"
+        enabled: bool = True
+
+    calls = []
+    reader_cab = wired_reader(EscapeInputs, escape=[{"path": "{other}/model.fits", "when": {"enabled": [True]}}])
+    with pytest.raises(WorkspaceOwnershipError, match="must resolve before claiming"):
+        wired_recipe(reader_cab, calls)(backend="native")
+    assert calls == [] and claimed == []
+
+
+def test_unresolved_read_inputs_follow_rule_activity():
+    from shinobi.derived import unresolved_read_inputs
+    from shinobi.products import AxisSpec
+
+    def declaration(*rules, root="."):
+        return DerivedRead(member="file", family=FamilySpec(root=root, coordinates={"band": "int"}, rules=rules))
+
+    gated = {"path": "{prefix}-model.fits", "when": {"enabled": [True]}}
+    assert unresolved_read_inputs(declaration(gated), {"enabled": False}) == frozenset()
+    assert unresolved_read_inputs(declaration(gated), {}) == {"enabled", "prefix"}
+    assert unresolved_read_inputs(declaration(gated), {"enabled": True}) == {"prefix"}
+    assert unresolved_read_inputs(declaration(gated, root="{base}"), {"enabled": False}) == {"base"}
+    axis = {"path": "{prefix}-{band}.fits", "axes": {"band": AxisSpec(count_input="nbands")}}
+    assert unresolved_read_inputs(declaration(axis), {"prefix": "a"}) == {"nbands"}
+    present = {"path": "{prefix}-model.fits", "when_set": {"model": True}}
+    assert unresolved_read_inputs(declaration(present), {"model": None}) == frozenset()
+
+
+def test_ruled_out_rule_with_absent_condition_is_claimed_without_deferral(tmp_path):
+    """A rule a known input rules out needs nothing, not even its other conditions."""
+
+    class ModeInputs(BaseModel):
+        prefix: str
+        mode: str = "clean"
+        model: str | None = None
+
+    predict = {"path": "{prefix}-model.fits", "when": {"mode": ["predict"]}, "when_set": {"model": True}}
+    clean = {"path": "{prefix}-clean.fits", "when": {"mode": ["clean"]}}
+    cab = wired_reader(ModeInputs, [predict, clean])
+    known = {"mode": "clean", "prefix": "a"}
+    assert [read.path for read in derived_reads(cab, known, tmp_path, defer_unresolved=True)] == [tmp_path / "a-clean.fits"]
+    # ``model`` is wired and unresolved; its consumer default must not decide.
+    claimed = path_accesses(cab, {**known, "model": "default"}, workspace=tmp_path, unresolved_inputs={"model"})
+    assert (tmp_path / "a-clean.fits", False) in claimed
+    assert derived_reads(cab, {"mode": "predict", "prefix": "a"}, tmp_path, defer_unresolved=True) == ()
+    assert [read.path for read in derived_reads(cab, {"mode": "predict", "model": "m", "prefix": "a"}, tmp_path)] == [tmp_path / "a-model.fits"]
+
+
+def test_ruled_out_agrees_with_family_plan_on_complete_inputs(tmp_path):
+    import itertools
+    from shinobi.products import FamilyPlan
+
+    spec = FamilySpec(
+        coordinates={"kind": "str"},
+        rules=[
+            {"path": "a.fits", "coordinates": {"kind": "a"}, "when": {"mode": ["predict", 1]}},
+            {"path": "b.fits", "coordinates": {"kind": "b"}, "when_set": {"model": True}},
+            {"path": "c.fits", "coordinates": {"kind": "c"}, "when": {"mode": ["clean"]}, "when_set": {"model": False}},
+            {"path": "d.fits", "coordinates": {"kind": "d"}},
+        ],
+    )
+    for mode, model in itertools.product(["predict", "clean", 1, True], [None, "", "m"]):
+        inputs = {"mode": mode, "model": model}
+        plan = FamilyPlan(spec, Path, inputs, tmp_path)
+        assert [rule for rule in spec.rules if not rule.ruled_out(inputs)] == plan.active_rules

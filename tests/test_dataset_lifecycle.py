@@ -938,6 +938,92 @@ def test_runtime_path_output_and_outputref_write_are_refused_before_execution(tm
     assert called == []
 
 
+class Prefix(BaseModel):
+    prefix: str
+
+
+def _wired_derived_reader(active: bool) -> Cab:
+    from shinobi.derived import DerivedRead
+    from shinobi.products import FamilySpec
+
+    class Inputs(BaseModel):
+        prefix: str  # required: only the wired value can satisfy it
+        enabled: bool = active
+
+    rules = [{"path": "{prefix}-model.fits", "required": True, "when": {"enabled": [True]}}]
+    return Cab(
+        name="reader",
+        command="true",
+        inputs_model=Inputs,
+        outputs_model=Empty,
+        derived_reads={"model": DerivedRead(member="file", family=FamilySpec(root=".", coordinates={}, rules=rules))},
+    )
+
+
+def _wired_derived_recipe(tmp_path, monkeypatch, *, active: bool, called: list[str]) -> tuple[Recipe, Path]:
+    ms = tmp_path / "observation.ms"
+    ms.mkdir()
+    (ms / "table.dat").write_text("data")
+    _install_real_resolution(monkeypatch, tmp_path, ms)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "image-model.fits").write_text("model")
+
+    @pystep()
+    def name() -> Prefix:
+        called.append("name")
+        return Prefix(prefix="image")
+
+    @pystep(dataset_accesses=[DatasetAccess(field="ms", mode="read")])
+    def read(ms: MeasurementSetV2) -> None:
+        called.append("read")
+
+    recipe = Recipe(name="wired-derived", inputs_model=MSInput, outputs_model=Empty)
+    recipe.add_step("read", read, ms=InputRef(field="ms"))
+    recipe.add_step("name", name)
+    recipe.add_step("model", _wired_derived_reader(active), prefix=OutputRef(step="name", field="prefix"))
+    return recipe, ms
+
+
+def test_contained_read_refuses_derived_read_with_runtime_dependent_input(tmp_path, monkeypatch):
+    called: list[str] = []
+    recipe, ms = _wired_derived_recipe(tmp_path, monkeypatch, active=True, called=called)
+    with pytest.raises(
+        DatasetLifecycleUnavailableError,
+        match=r"^contained MSv2 read refused: scope 'reader' derived read 'model' needs input\(s\) not known at planning: prefix$",
+    ):
+        recipe(ms=ms, backend="native")
+    assert called == []
+
+
+def test_contained_read_admits_inactive_derived_read_with_runtime_dependent_input(tmp_path, monkeypatch):
+    called: list[str] = []
+    recipe, ms = _wired_derived_recipe(tmp_path, monkeypatch, active=False, called=called)
+    assert recipe(ms=ms, backend="native").success
+    assert sorted(called) == ["name", "read"]
+    assert _attempts(tmp_path)[0].phase is DatasetLifecyclePhase.COMMITTED
+
+
+def test_contained_execution_refuses_a_read_its_snapshot_deferred(tmp_path):
+    from shinobi.ownership import validate_contained_execution
+    from shinobi.steps.dispatch import _snapshot_product_inputs
+
+    cab = _wired_derived_reader(True)
+    planned = _snapshot_product_inputs(cab, {"enabled": True}, workspace=tmp_path)
+    with pytest.raises(
+        DatasetLifecycleUnavailableError,
+        match=r"^contained MSv2 execution refused: scope 'reader' derived read 'model' needs input\(s\) not known at planning: prefix$",
+    ):
+        validate_contained_execution(
+            cab,
+            {"prefix": "image", "enabled": True},
+            workspace=tmp_path,
+            dataset_resources={(tmp_path / "observation.ms").resolve()},
+            planned_inputs=planned,
+        )
+    # Ordinary execution resolves the same deferred read instead.
+    validate_contained_execution(cab, {"prefix": "image", "enabled": True}, workspace=tmp_path, dataset_resources=set(), planned_inputs=planned)
+
+
 def test_pystep_path_output_default_cannot_drift_after_claim(tmp_path, monkeypatch):
     ms = tmp_path / "observation.ms"
     ms.mkdir()

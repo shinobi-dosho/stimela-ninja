@@ -532,9 +532,10 @@ non-dataset reports or images through the existing output lifecycle, but a
 generic write overlapping the MSv2 closure is refused.  Every generic path
 must be concrete at the ownership boundary and covered by the claim; runtime
 ``Path`` returns, unresolved path-valued ``OutputRef`` inputs, output default factories,
-and generic in-place mutation are bounded refusals. ``harvest`` and ``scratch``
-may declare bounded product families: literal directories followed by a final
-basename containing ``*``, ``?`` or character classes (or a literal filename).
+runtime-dependent derived reads, and generic in-place mutation are bounded
+refusals. ``harvest`` and ``scratch`` may declare bounded product families:
+literal directories followed by a final basename containing ``*``, ``?`` or
+character classes (or a literal filename).
 Templates use validated inputs; missing or unset referenced values, including
 nested mapping, list and model values, are refused. A literal string ``"None"``
 is an ordinary value. Wildcard directories,

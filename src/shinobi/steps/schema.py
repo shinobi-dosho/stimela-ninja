@@ -16,13 +16,14 @@ first execution.
 from __future__ import annotations
 
 import fnmatch
+import functools
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from string import Formatter
-from typing import Any, Callable, Iterator, Sequence
+from typing import Annotated, Any, Callable, Iterator, Sequence
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_serializer, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationError, field_serializer, field_validator, model_validator
 from pydantic_core import PydanticUndefined
 from dosho.validation.schema import ParamMeta as CabParamMeta, Policies, ParamPattern as CabParamPattern, ParamSegment as CabParamSegment
 
@@ -296,6 +297,45 @@ def static_wiring_values(
             known.pop(field, None)
             unresolved.add(field)
     return known, unresolved
+
+
+def static_input_defaults(model: type[BaseModel], known: dict[str, Any], unresolved: set[str] | frozenset[str] = frozenset()) -> dict[str, Any]:
+    """Return ``known`` plus every ordinary input default it lacks.
+
+    Fields in ``unresolved`` stay unknown rather than taking a consumer
+    default. Default factories are never called: planning would otherwise
+    execute user code whose value no model carries to execution.
+
+    A default its own field rejects, such as ``n: int = None``, also stays
+    unknown: Pydantic leaves defaults unvalidated, so it is legal in a model,
+    but a planner that re-validates these values as explicit inputs would
+    refuse the step.
+    """
+    filled = dict(known)
+    for name, field in model.model_fields.items():
+        if name not in filled and name not in unresolved and field.default is not PydanticUndefined and _default_validates(model, name):
+            filled[name] = field.get_default()
+    return filled
+
+
+@functools.lru_cache(maxsize=1024)
+def _default_validates(model: type[BaseModel], name: str) -> bool:
+    """Whether ``name``'s default passes its own field's type and constraints.
+
+    Only a definite validation failure counts: a field type the adapter
+    cannot build a schema for is given the benefit of the doubt.
+    """
+    field = model.model_fields[name]
+    annotation = Annotated[(field.annotation, *field.metadata)] if field.metadata else field.annotation
+    try:
+        adapter = TypeAdapter(annotation, config=ConfigDict(arbitrary_types_allowed=True, strict=bool(model.model_config.get("strict"))))
+    except Exception:  # noqa: BLE001 -- unknown is not invalid
+        return True
+    try:
+        adapter.validate_python(field.default)
+    except ValidationError:
+        return False
+    return True
 
 
 def static_output_values(
@@ -699,7 +739,7 @@ def declared_output_dirs(scope: Scope, prepared: dict[str, Any], *, workspace: P
     return dirs
 
 
-def path_accesses(scope: Scope, prepared: dict[str, Any], *, workspace: Path | None = None) -> list[tuple[Path, bool]]:
+def path_accesses(scope: Scope, prepared: dict[str, Any], *, workspace: Path | None = None, unresolved_inputs: set[str] | frozenset[str] = frozenset()) -> list[tuple[Path, bool]]:
     """Every statically declared filesystem access as ``(path, writes)``.
 
     This is the shared answer used by offload ordering and workspace
@@ -715,10 +755,14 @@ def path_accesses(scope: Scope, prepared: dict[str, Any], *, workspace: Path | N
     Relative paths are resolved against ``workspace`` when supplied. This is
     load-bearing for detached workers, whose compile process need not have the
     same current directory as the job's declared workspace.
+
+    ``unresolved_inputs`` names inputs wired from runtime-dependent producers.
+    A derived read that needs one is resolved at execution, not here, even
+    when ``prepared`` holds a consumer default for it.
     """
 
     accesses: dict[Path, bool] = {}
-    for path, writes, _source, _field in _path_access_contributors(scope, prepared, workspace=workspace):
+    for path, writes, _source, _field in _path_access_contributors(scope, prepared, workspace=workspace, unresolved_inputs=unresolved_inputs):
         accesses[path] = accesses.get(path, False) or writes
     return list(accesses.items())
 
@@ -728,6 +772,7 @@ def _path_access_contributors(
     prepared: dict[str, Any],
     *,
     workspace: Path | None = None,
+    unresolved_inputs: set[str] | frozenset[str] = frozenset(),
 ) -> Iterator[tuple[Path, bool, str, str | None]]:
     """Unaggregated access paths with their declaration and field identity.
 
@@ -752,7 +797,10 @@ def _path_access_contributors(
     for name, plan in family_plans(scope, prepared, root, best_effort=True).items():
         for candidate in plan.candidates:
             yield candidate.path.resolve(), True, f"output {name!r}", name
-    for read in derived_reads(scope, prepared, root, best_effort=True):
+    # Claim exactly the reads planning resolves; a read needing an unresolved
+    # input is resolved and checked at execution instead.
+    known_reads = {name: value for name, value in prepared.items() if name not in unresolved_inputs} if unresolved_inputs else prepared
+    for read in derived_reads(scope, known_reads, root, best_effort=True, defer_unresolved=True):
         yield read.path, read.mutable, f"derived read {read.address.name!r}", read.address.field
     # Exact family candidates above reserve their own paths. Discovery,
     # harvest and scratch still reserve their conservative directory prefixes.

@@ -271,9 +271,29 @@ an empty string/list or ``None`` means absent for a presence check.
            - path: "flags.{name}"
              required: true
 
-Planning claims canonical paths even before a producer creates them. Required
-members must exist before cache lookup or execution; optional absence is part
-of cache identity. Read-only dependencies use the framework's recursive
+A read whose inputs are known at planning, from literals, ordinary defaults,
+recipe inputs or statically predicted ``OutputRef`` values, is claimed at its
+canonical path even before a producer creates it. If execution then resolves
+it to a different path, the step is refused as changed after planning.
+
+A read that needs an input planning cannot know is a runtime-dependent read.
+Such an input is typically a ``prefix`` wired from a step whose returned value
+cannot be predicted. When such a wired input leaves the step's inputs
+unvalidated, planning fills in only plain defaults that pass their own field's
+validation, never a default factory's value, so a condition backed by a
+default factory is unknown too. An ordinary run neither claims nor orders a
+runtime-dependent read; execution resolves and checks it before that step's
+outputs are cleared, so an error in it, such as a path that escapes its root or
+overlaps a declared output, is reported only when the step runs, after the
+steps before it. If a sibling step writes its file, order the two by wiring
+or ``after``. A contained dataset lifecycle refuses it instead, naming the read
+and the inputs it needs. A rule whose ``when`` or ``when_set``
+condition already fails on a known input needs nothing, so a read whose only
+rule is switched off by a default is not runtime-dependent, even when its path
+names a wired input.
+
+Required members must exist before cache lookup or execution; optional absence
+is part of cache identity. Read-only dependencies use the framework's recursive
 mtime/size fingerprint plus kind inventory even when the naming input is wired.
 They reject symlinks and unsupported member kinds. Container mounts retain
 nested read-only binds. Relative dependencies are staged before sandbox product
@@ -299,9 +319,10 @@ auxiliary evidence field and retain their serialized shape.
 
 A derived dependency cannot also be a newly declared product at the same
 path or inside a product tree that would replace it. Planning rejects these
-contradictions before clearing or preparing outputs. The supported exception
-is an exact finite ``accept_existing`` output member, which declares the
-existing file as a mutation participant. Scratch writes must also be disjoint
+contradictions before clearing or preparing outputs; execution rejects them
+for a runtime-dependent read, also before clearing or preparing outputs. The
+supported exception is an exact finite ``accept_existing`` output member, which
+declares the existing file as a mutation participant. Scratch writes must also be disjoint
 from readonly dependencies. A writable parent reservation alone remains
 compatible with a separately protected readonly child.
 

@@ -1026,10 +1026,10 @@ def plan_recipe_accesses(
 
             return [
                 access
-                for leaf, leaf_inputs, _unresolved in _resolved_leaf_inputs(
+                for leaf, leaf_inputs, leaf_unresolved in _resolved_leaf_inputs(
                     ref.step, inputs, step_inputs={}, validated_steps=snapshots, unresolved_inputs=unresolved_fields, workspace=root
                 )
-                for access in path_accesses(leaf, leaf_inputs, workspace=root)
+                for access in path_accesses(leaf, leaf_inputs, workspace=root, unresolved_inputs=leaf_unresolved)
             ]
 
         resolved_generic = generic_paths(known, validated_steps) if isinstance(ref.step, Recipe) and ref.scatter is None else None

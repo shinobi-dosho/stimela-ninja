@@ -2,6 +2,13 @@
 
 These declarations name reads, not products or dataset states. The same finite
 resolver feeds planning, ownership, mounts, cache identity and leaf staging.
+
+A step wired from a runtime-dependent producer is planned from a partial
+snapshot. A named declaration that needs an input absent from that snapshot
+is *deferred*: ordinary runs neither claim nor order it, and execution
+resolves it from complete inputs before the step's outputs are cleared.
+Contained lifecycles refuse it instead. Every other declaration resolves as
+strictly at planning as at execution.
 """
 
 from __future__ import annotations
@@ -88,15 +95,65 @@ def validate_derived_read_scope(scope):
             validate_derived_read_scope(ref.step)
 
 
-def derived_reads(scope, inputs: dict[str, Any], workspace: Path, *, best_effort=False):
+def _template_fields(template: str, skip=()) -> set[str]:
+    return {key for _, key, _, _ in Formatter().parse(template) if key is not None and key not in skip}
+
+
+def unresolved_read_inputs(declaration: DerivedRead, inputs: dict[str, Any]) -> frozenset[str]:
+    """Inputs absent from ``inputs`` that ``declaration`` needs to resolve.
+
+    The root template is always needed. A rule whose condition on a present
+    input already fails needs nothing; every other rule needs its conditions,
+    its axis inputs and its path template fields other than its own axes.
+    """
+    needed = _template_fields(declaration.family.root)
+    for rule in declaration.family.rules:
+        if rule.ruled_out(inputs):
+            continue
+        needed |= set(rule.when) | set(rule.when_set) | _template_fields(rule.path, rule.axes)
+        needed |= {key for axis in rule.axes.values() for key in (axis.count_input, axis.values_input) if key is not None}
+    return frozenset(needed - inputs.keys())
+
+
+def deferred_derived_reads(scope, inputs: dict[str, Any]) -> dict[str, frozenset[str]]:
+    """Map each deferred declaration name to the inputs it is missing."""
+    return {name: missing for name, declaration in scope.derived_reads.items() if (missing := unresolved_read_inputs(declaration, inputs))}
+
+
+def planned_reads_unchanged(scope, planned_inputs: dict[str, Any], prepared: dict[str, Any], workspace: Path) -> bool:
+    """Whether execution resolves every read planning claimed, unchanged.
+
+    Reads deferred at planning are excluded from both sides; execution
+    resolves them from ``prepared`` without a claim to compare against.
+    """
+    deferred = deferred_derived_reads(scope, planned_inputs)
+    expected = [(read.address, read.path) for read in derived_reads(scope, planned_inputs, workspace, defer_unresolved=True)]
+    actual = [(read.address, read.path) for read in derived_reads(scope, prepared, workspace) if read.address.name not in deferred]
+    return actual == expected
+
+
+def derived_reads(scope, inputs: dict[str, Any], workspace: Path, *, best_effort=False, defer_unresolved=False):
+    """Resolve every derived read of ``scope`` from ``inputs``.
+
+    With ``defer_unresolved``, declarations that need an input absent from
+    ``inputs`` are skipped (see :func:`unresolved_read_inputs`); all others,
+    and every contradiction between them, are checked as strictly as ever.
+    """
     validate_derived_read_scope(scope)
     if not scope.derived_reads:
         return ()
     resolved = []
     products = family_plans(scope, inputs, workspace, best_effort=True)
     for name, declaration in scope.derived_reads.items():
+        family = declaration.family
+        if defer_unresolved:
+            if unresolved_read_inputs(declaration, inputs):
+                continue
+            # A ruled-out rule may name an absent condition input that
+            # FamilyPlan would look up before reaching the failing one.
+            family = family.model_copy(update={"rules": tuple(rule for rule in family.rules if not rule.ruled_out(inputs))})
         try:
-            plan = FamilyPlan(declaration.family, Path if declaration.member == "file" else DirectoryBundle, inputs, workspace)
+            plan = FamilyPlan(family, Path if declaration.member == "file" else DirectoryBundle, inputs, workspace)
         except (KeyError, TypeError, ValueError):
             if best_effort:
                 continue
