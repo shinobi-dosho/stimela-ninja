@@ -1,13 +1,13 @@
 """Shared-filesystem publication and mutable-metadata transactions.
 
-Immutable records -- worker and submission observations, and launch handles --
-use atomic no-clobber publication through :func:`publish_new_file`; mutable
-cache indexes and snapshot journals use :class:`JsonFileStore`.  Both routes
-share the durability primitive here, but only mutable metadata takes a
-short-lived transaction lock. :class:`SharedFileLock` uses the same verified
-primitive for the few operations that must exclude a peer across a longer
-critical section. Neither lock is ownership of scientific data a step may
-mutate.
+Immutable records -- worker and submission observations, launch handles and
+run manifests -- use atomic no-clobber publication through
+:func:`publish_new_file`; mutable cache indexes and snapshot journals use
+:class:`JsonFileStore`.  Both routes share the durability primitive here, but
+only mutable metadata takes a short-lived transaction lock.
+:class:`SharedFileLock` uses the same verified primitive for the few
+operations that must exclude a peer across a longer critical section. Neither
+lock is ownership of scientific data a step may mutate.
 
 The transaction contract requires 64-bit Linux open-file-description locks
 which conflict with the POSIX locks used by NFSv4, plus atomic same-directory
@@ -150,7 +150,7 @@ def publish_new_file(
         every ancestor, resolved and as spelled, is fsynced
         (:func:`sync_directory_chain`), so shared storage reached through a
         symlink cannot lose the entry.
-    ``"parent"`` (launch handles)
+    ``"parent"`` (launch handles and run manifests)
         Parents are created by :func:`_ensure_directory`, which syncs only
         the entries it creates, and after the link only the leaf parent is
         fsynced. Ancestors such as a ``0711`` home directory are never

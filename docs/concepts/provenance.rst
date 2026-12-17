@@ -173,8 +173,16 @@ The run manifest
 ----------------
 
 One manifest is written per top-level run to ``provenance.dir``
-(default ``.shinobi/runs``), named ``<name>.<utc-timestamp>.<pid>.run.json``.
-It freezes the resolved run as a tree of steps:
+(default ``.shinobi/runs``), named ``<name>.<utc-timestamp>.<random>.run.json``.
+The random part makes every name unique, so runs of one recipe within a second
+each keep their own file. Such names are in no particular order: to order runs,
+use ``generated_at``. A manifest never replaces another, and appears complete
+or not at all, except on a filesystem without hard links: there it is written
+in place, so a reader can see it half-written, and a crash while writing can
+leave an incomplete file that does not load. If it cannot be written, the run
+warns and carries on.
+
+The manifest freezes the resolved run as a tree of steps:
 
 .. code-block:: json
 
@@ -271,7 +279,73 @@ A recipe's sub-steps appear, in declaration order, under ``steps``.
     the recipe again. ``null`` for programmatic runs (a ``StepRef`` called
     from Python) and for manifests written before the field existed.
 
+``error``
+    What a failed recipe raised, and which step ended the run (see
+    :ref:`failed-run-manifests`). ``null`` for any other run, including a
+    single cab that exited non-zero, and for manifests written before the
+    field existed.
+
 ``stimela_version`` / ``cab_repo_commit`` are reserved and currently ``null``.
+
+.. _failed-run-manifests:
+
+Failed runs
+~~~~~~~~~~~
+
+A failed run is recorded too, and is recognised by its non-zero
+``returncode``. A cab that exits non-zero is recorded like any other. A recipe
+that fails leaves a *partial* manifest, holding the steps that produced a
+result:
+
+* the step that exited non-zero, and every step that completed, including
+  those still running at the time, cached ones and skipped loop iterations;
+* a nested recipe that failed, as its own partial record;
+* a scattered step, as the slices that have a result, under their own index
+  and with empty output lists.
+
+Steps that never started are absent. So is a step that *raised* instead of
+exiting non-zero, though ``error`` names it. A partial manifest can therefore
+have no steps at all, if the only step that started raised. The recipe's
+``returncode`` is the first non-zero one among the recorded steps, in
+declaration order, or 1 if there is none, and its ``outputs`` hold only
+declared defaults.
+
+A partial manifest also records the recipe's ``error``:
+
+.. code-block:: json
+
+    "error": {
+      "type": "CabRunError",
+      "message": "step 'cal' in recipe 'selfcal' failed: step 'solve' in recipe 'cal' failed (returncode 1)",
+      "step": ["cal", "solve"]
+    }
+
+``type`` and ``message`` are the class name and text of the exception the run
+raised. ``step`` is the path of step names from the root recipe down to the
+step whose failure ended the run, spelled as the ``name`` of the records under
+``steps``, with a scatter slice written ``name[3]``. It is the step the
+exception reports: the first failed step in declaration order, and its first
+failed slice, except in a recipe with ``SlurmPlacement`` steps, where it is the
+first to fail by completion. The step has no record if it raised. ``step`` is
+``null`` when no step failed: every step succeeded, but the recipe's own
+outputs did not validate.
+
+``pinned`` covers only the recorded steps; replay refuses a manifest that is
+missing any step (see :ref:`replay <replaying-a-run>` below).
+
+Some failures leave no manifest at all, among them:
+
+* an interrupted run: Ctrl-C or SIGTERM, a ``SystemExit`` that escaped a step,
+  or children that could not be confirmed stopped. A step body that catches
+  ``SystemExit``, say from a command-line tool's ``main()``, and raises
+  another exception has failed in the ordinary way;
+* a recipe whose own parameters did not validate, so that it started no
+  step. A step whose wiring or scatter expansion failed has failed like one
+  that raised: the manifest has no record of it, and ``error`` names it;
+* a single step, rather than a recipe, that raised;
+* a strict-read recipe that failed (see :doc:`datasets`).
+
+.. _replaying-a-run:
 
 Replaying a run
 ---------------
@@ -280,7 +354,7 @@ A manifest is not just a record -- it can be re-run:
 
 .. code-block:: console
 
-    $ ninja replay .shinobi/runs/selfcal.20260713T140750Z.12345.run.json
+    $ ninja replay .shinobi/runs/selfcal.20260713T140750Z.9f1c2ab47d3e8650.run.json
 
 Replay loads the manifest's ``target``, forces every containerized step's
 image to the recorded ``repo@sha256:...`` (an already-pinned reference passes
@@ -306,8 +380,9 @@ What replay guarantees -- and what it refuses:
 * **A changed recipe is an error.** Manifest steps are matched to the
   recipe's steps by name; a step that has since been removed, renamed, or
   added makes replay refuse rather than run something other than what the
-  manifest froze. This also means a failed or interrupted run (whose
-  manifest omits never-reached steps) cannot be replayed exactly.
+  manifest froze. This also means a failed run can be replayed only if it
+  recorded every step, such as a recipe whose last step exited non-zero. An
+  interrupted recipe leaves no manifest to replay.
 * **The source still matters.** The manifest pins images and inputs, not
   code: replay re-imports the target file, so it reproduces the original run
   only against the same checkout (the reserved ``cab_repo_commit`` field is

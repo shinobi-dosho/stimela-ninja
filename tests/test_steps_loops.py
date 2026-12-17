@@ -251,6 +251,34 @@ def test_manifest_from_an_early_converging_run_still_replays(tmp_path):
     apply_manifest_pins(recipe, manifest.root)  # must not raise
 
 
+@pytest.mark.parametrize("converged", [False, True])
+def test_failure_leaves_the_iterations_that_completed_in_the_manifest(tmp_path, converged):
+    """Either an iteration fails, or a step after a loop that converged."""
+    from shinobi.config import AppConfig
+    from shinobi.exceptions import CabRunError
+    from shinobi.provenance import load_manifest
+
+    class Failing(ConvergeAfter):
+        def run(self, cab, argv, inputs, **kwargs):
+            super().run(cab, argv, inputs, **kwargs)
+            return BackendRun(6 if cab.name == "after" or (not converged and len(self.calls) == 3) else 0, "", "")
+
+    register_step_backend("loop-fail", Failing(after=1 if converged else 9))
+    recipe = make_recipe("loop-fail", tmp_path, max_iter=2)
+    recipe.max_workers = 1
+    recipe.add_step("after", Cab(name="after", command="after", inputs_model=WorkIn, outputs_model=WorkOut, backend="loop-fail"), ms=InputRef(field="ms"))
+
+    with pytest.raises(CabRunError, match="returncode 6"):
+        _dispatch(recipe, None, ms=tmp_path / "input.ms", _config=AppConfig(provenance={"manifest": True, "dir": str(tmp_path / "runs")}))
+    (path,) = (tmp_path / "runs").iterdir()
+    steps = [(step.name, step.returncode, step.skipped) for step in load_manifest(path).root.steps]
+    first = [("selfcal.1.work", 0, False), ("selfcal.1.assess", 0, False)]
+    if converged:
+        assert steps == [*first, ("selfcal.2.work", 0, True), ("selfcal.2.assess", 0, True), ("after", 6, False)]
+    else:
+        assert steps == [*first, ("selfcal.2.work", 6, False)]
+
+
 def test_dryrun_renders_every_declared_iteration(tmp_path):
     """The graph shows what is *declared*, not what will run -- all
     max_iter iterations are real nodes.

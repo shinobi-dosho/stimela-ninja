@@ -255,7 +255,8 @@ aggregated outputs, and the recipe's exit code are all assembled in declaration
 order, not completion order. On the first failure -- a non-zero exit or a
 raised exception -- no further steps are submitted; steps already running are
 allowed to finish (a launched job cannot be honestly cancelled), and the first
-failure by declaration order is the one reported.
+failure by declaration order is the one reported. If a run manifest is written,
+it records the steps that completed: see :ref:`failed-run-manifests`.
 
 Scatter / fan-out
 -----------------

@@ -27,7 +27,7 @@ from shinobi.offload.bundle import Binding, FrozenStep, RecipeBundle, ScopeSpec,
 from shinobi.offload.code import capture_code
 from shinobi.offload.records import AttemptRecord
 from shinobi.offload.record_store import Store, Record, Edge, LegacySource, LEGACY_LIMIT, check_file, digest_file
-from shinobi.steps.dispatch import _aggregate_scatter_results, _build_scatter_slices, _dispatch, _prepare_inputs
+from shinobi.steps.dispatch import _aggregate_scatter_results, _attach_partial_result, _build_scatter_slices, _dispatch, _emit_partial_manifest, _partial_run, _prepare_inputs
 from shinobi.steps.pyfunc import PystepCallable
 from shinobi.steps.schema import Cab, InputRef, OutputRef, Recipe, SlurmPlacement
 
@@ -1005,7 +1005,7 @@ def run_local_mixed(
     dispatch and one shared budget. Threads never change cwd or environment.
     """
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-    from shinobi.backends._stream import INTERRUPT_POLL_SECONDS
+    from shinobi.backends._stream import INTERRUPT_POLL_SECONDS, termination_count
     from shinobi.resources import Budget
     from shinobi.steps.dispatch import _resolve_wiring, _admission_demand
     from contextlib import ExitStack
@@ -1013,9 +1013,10 @@ def run_local_mixed(
     from shinobi.cache import resolve_input_keys
     from shinobi.results import StepResult
     from shinobi.products import resolve_reference
-    from shinobi.provenance import build_manifest, run_manifest_path
+    from shinobi.provenance import emit_run_manifest
 
     _reject_mixed_loops(recipe)
+    declared = recipe  # what a failed run's partial result belongs to, not the copy
     recipe = _local_code_identity(recipe)
     prepared = _prepare_inputs(recipe, inputs)
     plan = plan_declared(recipe, prepared, Path.cwd(), config=config, cache_dir=cache_dir)
@@ -1025,6 +1026,9 @@ def run_local_mixed(
     pending = set(range(len(recipe.steps)))
     workers = recipe.max_workers or config.execution.max_workers
     failure = None
+    failed = None  # what `failure` reports, as `_attach_partial_result` takes it
+    errors = []
+    terminations = termination_count()
     held = {}
 
     def drain_reservations():
@@ -1105,7 +1109,7 @@ def run_local_mixed(
                     budget.release(demand)
                     raise
                 held[future] = demand
-                running[future] = (index, number)
+                running[future] = (index, number, scope)
                 heapq.heappop(queued)
                 del payloads[index, number]
             if not parked:
@@ -1124,15 +1128,18 @@ def run_local_mixed(
             # that whole subtree while holding this scheduler's FIFO ticket.
             done, _ = wait(running, timeout=0.05 if parked else INTERRUPT_POLL_SECONDS, return_when=FIRST_COMPLETED)
             for future in done:
-                index, number = running.pop(future)
+                index, number, scope = running.pop(future)
                 budget.release(held.pop(future))
+                slice_idx = number if recipe.steps[index].scatter else None
                 try:
                     result = future.result()
                     groups[index][1][number] = result
-                    if not result.success:
-                        failure = failure or BundleError(f"{result.name}: failed")
+                    if not result.success and failure is None:
+                        failure, failed = BundleError(f"{result.name}: failed"), (index, slice_idx, None, None)
                 except BaseException as exc:
-                    failure = failure or exc
+                    errors.append((index, slice_idx, scope, exc))
+                    if failure is None:
+                        failure, failed = exc, errors[-1]
                 values, children = groups[index]
                 if all(child is not None for child in children):
                     ref = recipe.steps[index]
@@ -1143,23 +1150,34 @@ def run_local_mixed(
                         running.pop(future)
                         budget.release(held.pop(future))
                 budget.abandon()
+    write_manifest = config.provenance.resolve(provenance).manifest
+    record = {"backend": backend or recipe.backend or config.backend.default, "target": target, "builder_origin": builder_origin}
+    if failure is None:
+        try:
+            outputs = recipe.outputs_model(
+                **{field: resolve_reference(getattr(results[ref.step].outputs, ref.field), ref.selection) for field, ref in recipe.output_wiring.items()}
+            )
+        except Exception as exc:
+            failure = exc  # every step succeeded, so no step is to blame
     if failure is not None:
+        _attach_partial_result(failure, declared, prepared, results, groups, errors, terminations=terminations, failed=failed)
+        partial = _partial_run(failure, declared)
+        if write_manifest and partial is not None:
+            _emit_partial_manifest(partial, failure, config, **record)
         raise failure
     result = StepResult(
         name=recipe.name,
         kind="recipe",
         returncode=0,
         inputs=recipe.inputs_model(**prepared),
-        outputs=recipe.outputs_model(**{field: resolve_reference(getattr(results[ref.step].outputs, ref.field), ref.selection) for field, ref in recipe.output_wiring.items()}),
+        outputs=outputs,
         output_keys=recipe_output_keys(recipe, results),
         sub_results={ref.name: results[ref.name] for ref in recipe.steps},
         stdout="\n".join(results[ref.name].stdout for ref in recipe.steps if results[ref.name].stdout),
         stderr="\n".join(results[ref.name].stderr for ref in recipe.steps if results[ref.name].stderr),
     )
-    if config.provenance.resolve(provenance).manifest:
-        build_manifest(result, backend=backend or recipe.backend or config.backend.default, target=target, builder_origin=builder_origin).write(
-            run_manifest_path(config, recipe.name)
-        )
+    if write_manifest:
+        emit_run_manifest(result, config, **record)
     return result
 
 

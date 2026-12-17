@@ -46,7 +46,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import click
 
@@ -180,6 +180,8 @@ _IMPATIENT = threading.Event()
 # library caller -- one interrupted run does not permanently strip the
 # SIGTERM grace from every run after it.
 _TERMINATE_CALLS = 0
+# The same count, never reset (see `termination_count`).
+_TERMINATIONS = 0
 
 
 def _group_alive(pgid: int | None) -> bool:
@@ -367,13 +369,14 @@ def terminate_all(*, reason: str = "interrupted") -> int:
         How many children this was asked to stop (not how many complied --
         see `_teardown`'s return, which is logged per child).
     """
-    global _TERMINATE_CALLS
+    global _TERMINATE_CALLS, _TERMINATIONS
     with _LIVE_LOCK:
         children = list(_LIVE.values())
         # A second request means the user asked twice: skip the grace periods
         # from here on. Counted under the lock and *before* any waiting, so it
         # is set by the time the first call's ladder reads it.
         _TERMINATE_CALLS += 1
+        _TERMINATIONS += 1
         if _TERMINATE_CALLS > 1:
             _IMPATIENT.set()
     if not children:
@@ -387,6 +390,16 @@ def terminate_all(*, reason: str = "interrupted") -> int:
     for child in children:
         _teardown(child)
     return len(children)
+
+
+def termination_count() -> int:
+    """How many times `terminate_all` was called in this process.
+
+    It stops every child, so a run during which this changed was interrupted.
+    On a worker thread nothing else shows that: the step it killed looks like
+    one that ended by itself.
+    """
+    return _TERMINATIONS
 
 
 def still_running() -> list[str]:
@@ -592,6 +605,26 @@ class TeardownIncomplete(BaseException):
     and nothing downstream may tidy up around it. It carries the interrupt it
     replaces as `__cause__`.
     """
+
+
+def exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    """`exc` and everything that led to it, by cause or by context -- which
+    `raise ... from None` hides but keeps.
+    """
+    pending: list[BaseException | None] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        yield current
+        seen.add(id(current))
+        pending += [current.__context__, current.__cause__]
+
+
+def exception_behind(exc: BaseException, kind: type[BaseException] | tuple[type[BaseException], ...]) -> BaseException | None:
+    """The first `kind` in `exception_chain(exc)`."""
+    return next((one for one in exception_chain(exc) if isinstance(one, kind)), None)
 
 
 def run_streaming(

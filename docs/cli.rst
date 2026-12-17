@@ -353,7 +353,7 @@ re-fed. See :doc:`concepts/provenance`.
 
 .. code-block:: console
 
-    $ ninja replay .shinobi/runs/selfcal.20260713T140750Z.12345.run.json
+    $ ninja replay .shinobi/runs/selfcal.20260713T140750Z.9f1c2ab47d3e8650.run.json
 
 Replay is strict by default: a manifest with ``pinned: false`` is refused,
 because it cannot guarantee the same environment runs again. A manifest is
@@ -362,7 +362,8 @@ any step ran under the ``venv`` backend -- a venv is only a version-parity
 record, never an OS-level pin, so it never earns full reproducibility (see the
 provenance durability tiers in :doc:`concepts/provenance`). ``--allow-unpinned``
 proceeds anyway, running unpinned steps by their original image reference (and
-venv steps by their original venv).
+venv steps by their original venv). A failed run can be replayed only if its
+manifest recorded every step (see :ref:`failed-run-manifests`).
 
 ``--target 'path/to/file.py:name'`` overrides the recorded target -- required
 for manifests that don't record one, such as runs launched programmatically

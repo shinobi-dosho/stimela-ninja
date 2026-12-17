@@ -1,4 +1,4 @@
-"""Run manifest: a static, self-contained record of a completed run.
+"""Run manifest: a static, self-contained record of a run.
 
 Emitted once per top-level run, the manifest freezes everything reproducible
 about that run -- every step's resolved inputs and outputs, the backend, and,
@@ -10,12 +10,19 @@ when pinning is on, the digest of each container image that actually executed
 image. A run that can't honestly claim reproducibility -- a native step, an
 unpinnable local-built image, an offline resolution -- reports `pinned:
 false` rather than implying a reproducibility it doesn't have.
+
+A recipe that fails, unless it was interrupted, normally leaves a *partial*
+manifest: its returncode is non-zero, only the steps that produced a result
+are in it (see `steps.dispatch._attach_partial_result`), and `error` says
+what the run raised and which step ended it.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import secrets
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,6 +32,7 @@ from pydantic import BaseModel, computed_field
 from shinobi import __version__ as _shinobi_version
 from shinobi.resources import Resources
 from shinobi.results import StepResult
+from shinobi.storage import publish_new_file
 
 if TYPE_CHECKING:
     from shinobi.config import AppConfig
@@ -84,13 +92,31 @@ class StepRecord(BaseModel):
     container_tmp_inside: str | None = None
 
 
+class RunError(BaseModel):
+    """What a failed recipe raised, for its partial manifest.
+
+    `type` is the exception's class name and `message` its `str`. `step` is
+    the path of step names from the root recipe to the step whose failure
+    ended the run, as the `StepRecord` names spell it, with a scatter slice
+    written `name[3]`; it is None when no step failed, as when the recipe's
+    own outputs did not validate. The step may be absent from the records: a
+    step that raised has none.
+    """
+
+    type: str
+    message: str
+    step: list[str] | None = None
+
+
 class RunManifest(BaseModel):
     """The whole run, frozen. `stimela_version` and `cab_repo_commit` are
     nullable and only populated once those provenance sources are wired --
     they are honest nulls, never fabricated. `target` records the CLI target
     string ('path/to/file.py:name' or 'pkg.mod:name') that produced the run,
     so `ninja replay` can find the recipe again; it is null for programmatic
-    runs and manifests written before the field existed.
+    runs and manifests written before the field existed. `error` is set only
+    by a recipe that failed (see `RunError`); it is additive, so manifests
+    written before it existed still load.
     """
 
     schema_version: int = 1
@@ -103,6 +129,7 @@ class RunManifest(BaseModel):
     backend: str
     returncode: int
     root: StepRecord
+    error: RunError | None = None
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -123,10 +150,15 @@ class RunManifest(BaseModel):
         return ok(self.root)
 
     def write(self, path: Path) -> Path:
-        """Serialize the manifest to `path` (parent dirs created), returning it."""
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.model_dump_json(indent=2))
-        return path
+        """Publish the manifest at `path` (parent dirs created), returning it.
+
+        The file never replaces another: an existing `path` raises
+        `FileExistsError`. It appears complete or not at all, except on a
+        filesystem without hard links, where it is written in place (see
+        `storage.publish_new_file`'s `exclusive_fallback`).
+        """
+        payload = self.model_dump_json(indent=2).encode()
+        return publish_new_file(path, lambda stream: stream.write(payload), durability="parent", exclusive_fallback=True, mode=0o666)
 
 
 def _record(result: StepResult, name: str | None = None, *, recursive: bool = True) -> StepRecord:
@@ -164,8 +196,10 @@ def _record(result: StepResult, name: str | None = None, *, recursive: bool = Tr
     )
 
 
-def build_manifest(result: StepResult, *, backend: str, target: str | None = None, builder_origin: dict[str, Any] | None = None) -> RunManifest:
-    """Build a `RunManifest` freezing a completed top-level run's `result`."""
+def build_manifest(result: StepResult, *, backend: str, target: str | None = None, builder_origin: dict[str, Any] | None = None, error: RunError | None = None) -> RunManifest:
+    """Build a `RunManifest` freezing the `result` of a top-level run, which is
+    a partial one, with its `error`, if a recipe failed.
+    """
     return RunManifest(
         shinobi_version=_shinobi_version,
         target=target,
@@ -174,6 +208,7 @@ def build_manifest(result: StepResult, *, backend: str, target: str | None = Non
         backend=backend,
         returncode=result.returncode,
         root=_record(result),
+        error=error,
     )
 
 
@@ -255,9 +290,40 @@ def apply_manifest_pins(scope: "Scope", record: StepRecord) -> "Scope":
 
 
 def run_manifest_path(config: "AppConfig", name: str) -> Path:
-    """Destination for a run's manifest: `{provenance.dir}/{name}.{utc}.{pid}.run.json`.
-    The pid keeps two runs of the same recipe in one timestamp granule from
-    colliding.
+    """Destination for a run's manifest: `{provenance.dir}/{name}.{utc}.{random}.run.json`.
+    The random part is fresh on every call, so no two runs share a name,
+    whatever process or host they ran in. Within one second the names are
+    therefore in no particular order; `generated_at` is.
     """
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    return Path(config.provenance.dir) / f"{name}.{ts}.{os.getpid()}.run.json"
+    return Path(config.provenance.dir) / f"{name}.{ts}.{secrets.token_hex(8)}.run.json"
+
+
+def emit_run_manifest(
+    result: StepResult,
+    config: "AppConfig",
+    *,
+    backend: str,
+    target: str | None = None,
+    builder_origin: dict[str, Any] | None = None,
+    error: RunError | None = None,
+) -> Path | None:
+    """Write the manifest of a top-level run, returning its path.
+
+    The one place a run manifest is built and written. Callers gate on the
+    resolved `ProvenanceMode.manifest`; this stays best-effort -- a provenance
+    failure warns and returns None but never fails the run.
+    """
+    path = None
+    try:
+        manifest = build_manifest(result, backend=backend, target=target, builder_origin=builder_origin, error=error)
+        path = run_manifest_path(config, result.name)
+        return manifest.write(path)
+    except Exception as exc:  # noqa: BLE001 -- provenance must not break a run
+        # `publish_new_file` raises a failed sync after the link like any
+        # other failure. The name is fresh, so a file there now is this one.
+        if path is not None and not isinstance(exc, FileExistsError) and os.path.lexists(path):
+            warnings.warn(f"run manifest for {result.name!r} was written to {path} but may not be durable: {exc}", stacklevel=2)
+        else:
+            warnings.warn(f"failed to write run manifest for {result.name!r}: {exc}", stacklevel=2)
+        return None

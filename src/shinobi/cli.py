@@ -20,7 +20,7 @@ import click
 import shinobi
 from shinobi._state_cli import state
 from shinobi.backends import registered_backend_names
-from shinobi.backends._stream import TeardownIncomplete, forget_unconfirmed, install_signal_handlers, still_running, terminate_all
+from shinobi.backends._stream import TeardownIncomplete, exception_behind, forget_unconfirmed, install_signal_handlers, still_running, terminate_all
 from shinobi.clickutil import build_options, input_files_argument, resolve_inputs
 from shinobi.config import AppConfig
 from shinobi.dag import graph_nodes, render_dag, render_step
@@ -533,23 +533,6 @@ def _run_remote(
     click.echo("  list:   ninja runs")
 
 
-def _behind(exc: BaseException, kind: type[BaseException]) -> BaseException | None:
-    """The first `kind` among `exc` and everything that led to it, by cause or
-    by context -- which `raise ... from None` hides but keeps.
-    """
-    pending: list[BaseException | None] = [exc]
-    seen: set[int] = set()
-    while pending:
-        current = pending.pop()
-        if current is None or id(current) in seen:
-            continue
-        if isinstance(current, kind):
-            return current
-        seen.add(id(current))
-        pending += [current.__context__, current.__cause__]
-    return None
-
-
 def _exit_interrupted(ctx: click.Context, message: str, exc: BaseException) -> NoReturn:
     """End an interrupted `ninja run`: exit 130 with `message`, or exit 1 if
     anything could not be stopped.
@@ -561,7 +544,7 @@ def _exit_interrupted(ctx: click.Context, message: str, exc: BaseException) -> N
     # A backstop: whoever held the interrupt has normally torn its own child
     # down on the way out, and this costs nothing when there is none.
     terminate_all(reason="interrupted")
-    incomplete = _behind(exc, TeardownIncomplete)
+    incomplete = exception_behind(exc, TeardownIncomplete)
     if incomplete is not None:
         raise click.ClickException(str(incomplete)) from None
     if running := still_running():
@@ -581,7 +564,7 @@ def _exits_130_when_interrupted(command):
         try:
             return command(ctx, target, **kwargs)
         except (KeyboardInterrupt, click.Abort) as exc:
-            if _behind(exc, KeyboardInterrupt) is None:
+            if exception_behind(exc, KeyboardInterrupt) is None:
                 raise  # an abort of another kind, such as end of input at a prompt
             message = f"'{target}' interrupted"
             if kwargs["remote"]:

@@ -292,3 +292,50 @@ def test_replay_unreadable_manifest_errors(tmp_path, recorder):
     result = CliRunner().invoke(main, ["replay", str(bad)])
     assert result.exit_code != 0
     assert "cannot read run manifest" in result.output
+
+
+# -- failed runs --
+
+_FAILING_SRC = """
+from pathlib import Path
+
+from pydantic import BaseModel
+
+from shinobi.steps.schema import Cab, Recipe
+
+
+class E(BaseModel):
+    pass
+
+
+ok = Cab(name="ok", command="true", inputs_model=E, outputs_model=E)
+flaky = Cab(name="flaky", command=str(Path(__file__).parent / "flaky"), inputs_model=E, outputs_model=E)
+last = Recipe(name="last", inputs_model=E, outputs_model=E, max_workers=1)
+last.add_step("ok", ok)
+last.add_step("flaky", flaky)
+first = Recipe(name="first", inputs_model=E, outputs_model=E, max_workers=1)
+first.add_step("flaky", flaky)
+first.add_step("ok", ok)
+"""
+
+
+@pytest.mark.parametrize("target, recorded_all", [("flaky", True), ("last", True), ("first", False)])
+def test_replay_of_a_failed_run_needs_every_step_recorded(tmp_path, monkeypatch, target, recorded_all):
+    runs = tmp_path / "runs"
+    monkeypatch.setenv("SHINOBI_PROVENANCE__DIR", str(runs))
+    monkeypatch.setenv("SHINOBI_PROVENANCE__MANIFEST", "true")
+    (tmp_path / "failing_recipe.py").write_text(_FAILING_SRC)
+    tool = tmp_path / "flaky"
+    tool.write_text("#!/bin/sh\nexit 5\n")
+    tool.chmod(0o755)
+    result = CliRunner().invoke(main, ["run", f"{tmp_path}/failing_recipe.py:{target}"])
+    assert result.exit_code == 1, result.output
+    (path,) = runs.glob("*.run.json")
+    assert json.loads(path.read_text())["returncode"] == 5
+
+    tool.write_text("#!/bin/sh\nexit 0\n")
+    result = CliRunner().invoke(main, ["replay", str(path)])
+    assert (result.exit_code == 0) is recorded_all, result.output
+    assert len(list(runs.glob("*.run.json"))) == (2 if recorded_all else 1)
+    if not recorded_all:
+        assert "step(s) ['ok'] are not in the manifest" in result.output

@@ -4,10 +4,17 @@ import contextlib
 import hashlib
 import io
 import json as _json
+import multiprocessing
+import pickle
+import re
+import threading
+import warnings
+from concurrent.futures import ProcessPoolExecutor
 
 import pytest
 from pydantic import BaseModel
 
+from shinobi.backends import _stream
 from shinobi.backends import container as C
 from shinobi.provenance import RunManifest, StepRecord, apply_manifest_pins, build_manifest
 from shinobi.resources import Resources
@@ -353,7 +360,7 @@ def _docker_cab(**kwargs):
 
 
 def _manifests():
-    return [_json.loads(path.read_text()) for path in sorted(_runs_dir().glob("*.run.json"))]
+    return [_json.loads(path.read_text()) for path in _runs_dir().glob("*.run.json")]
 
 
 def test_manifest_only_run_records_without_pinning(container_double):
@@ -798,3 +805,386 @@ def test_replay_does_not_restore_a_recorded_footprint():
     restored = apply_manifest_pins(scope, record)
     assert restored.image == "img@sha256:" + "a" * 64  # pinning still happens
     assert restored.resources == Resources(memory=8 * 1024**3)  # the local declaration wins
+
+
+# -- one file per run, published whole --
+
+
+def test_runs_in_the_same_second_keep_separate_manifests(monkeypatch):
+    from datetime import datetime, timezone
+
+    from shinobi.steps.dispatch import _dispatch
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 7, 13, 14, 7, 50, tzinfo=timezone.utc)
+
+    monkeypatch.setattr("shinobi.provenance.datetime", Frozen)
+    for _ in range(3):
+        _dispatch(_true_cab("same"), None, provenance=True)
+    names = [path.name for path in _runs_dir().glob("same.20260713T140750Z.*.run.json")]
+    assert len(names) == 3
+    assert all(re.fullmatch(r"same\.20260713T140750Z\.[0-9a-f]{16}\.run\.json", name) for name in names)
+
+
+def test_write_never_replaces_a_manifest(tmp_path):
+    manifest = build_manifest(_cab_result("c", backend="native"), backend="native")
+    path = manifest.write(tmp_path / "new" / "c.run.json")
+    before = path.read_bytes()
+    with pytest.raises(FileExistsError):
+        manifest.model_copy(update={"returncode": 9}).write(path)
+    assert path.read_bytes() == before
+    assert list(path.parent.iterdir()) == [path]
+
+
+# -- failed recipes: a partial manifest --
+
+
+@pytest.fixture
+def scripted(monkeypatch):
+    """A cab factory: running the cab calls `action(v)`, whose return value is
+    its returncode.
+    """
+    from shinobi.results import BackendRun
+    from shinobi.steps.dispatch import _STEP_BACKENDS
+
+    actions = {}
+
+    class Scripted:
+        def run(self, cab, argv, inputs, **kwargs):
+            return BackendRun(actions[cab.name](inputs["v"]), "", "")
+
+    monkeypatch.setitem(_STEP_BACKENDS, "scripted", Scripted())
+
+    def make(name, action=lambda v: 0):
+        actions[name] = action
+        return Cab(name=name, command=name, backend="scripted", inputs_model=_M, outputs_model=_M)
+
+    return make
+
+
+def _recipe(name, *steps, workers=1):
+    from shinobi.steps.schema import Recipe, StepRef
+
+    class Needed(BaseModel):
+        product: int  # has no value unless the recipe completes
+
+    recipe = Recipe(name=name, inputs_model=_M, outputs_model=Needed, max_workers=workers)
+    for step in steps:
+        recipe.add_step((step.step if isinstance(step, StepRef) else step).name, step)
+    return recipe
+
+
+def _failure(recipe, func=None):
+    """Run `recipe`, which must fail, recording manifests."""
+    from shinobi.config import AppConfig
+    from shinobi.exceptions import ShinobiError
+    from shinobi.steps.dispatch import _dispatch
+
+    with pytest.raises(ShinobiError) as caught:
+        _dispatch(recipe, func, v=7, _config=AppConfig(provenance={"manifest": True}))
+    return caught.value
+
+
+def _raising(exc):
+    def action(v):
+        raise exc
+
+    return action
+
+
+def _codes(record):
+    return {step["name"]: step["returncode"] for step in record["steps"]}
+
+
+@pytest.mark.parametrize("func", [None, lambda ctx: ctx.run()], ids=["recipe", "function"])
+def test_failed_step_leaves_a_partial_manifest(scripted, func):
+    from shinobi.exceptions import CabRunError
+    from shinobi.provenance import load_manifest
+
+    error = _failure(_recipe("r", scripted("ok"), scripted("bad", lambda v: 3), scripted("never")), func)
+    assert type(error) is CabRunError and error.__cause__ is None
+    assert str(error) == "step 'bad' in recipe 'r' failed (returncode 3)"
+
+    (path,) = _runs_dir().glob("r.*.run.json")
+    manifest = load_manifest(path)
+    assert (manifest.schema_version, manifest.returncode, manifest.root.kind, manifest.root.returncode) == (1, 3, "recipe", 3)
+    assert (manifest.root.inputs, manifest.root.outputs) == ({"v": 7}, {})
+    assert [(step.name, step.returncode) for step in manifest.root.steps] == [("ok", 0), ("bad", 3)]
+    # The step named is the record that exited non-zero.
+    assert manifest.error.model_dump() == {"type": "CabRunError", "message": str(error), "step": ["bad"]}
+
+
+def test_step_that_raised_is_absent_from_the_manifest(scripted):
+    from shinobi.exceptions import StepError
+
+    boom = RuntimeError("boom")
+    error = _failure(_recipe("r", scripted("ok"), scripted("bad", _raising(boom)), scripted("never")))
+    assert type(error) is StepError and error.__cause__ is boom
+    assert str(error) == "step 'bad' in recipe 'r' failed: boom"
+    (manifest,) = _manifests()
+    assert manifest["returncode"] == 1 and _codes(manifest["root"]) == {"ok": 0}
+    # Named although it has no record.
+    assert manifest["error"] == {"type": "StepError", "message": "step 'bad' in recipe 'r' failed: boom", "step": ["bad"]}
+
+
+def test_only_step_that_raised_leaves_a_manifest_without_steps(scripted):
+    _failure(_recipe("r", scripted("bad", _raising(RuntimeError("boom")))))
+    (manifest,) = _manifests()
+    assert (manifest["returncode"], manifest["root"]["steps"], manifest["error"]["step"]) == (1, [], ["bad"])
+
+
+@pytest.mark.parametrize("chained", ["context", "cause"])
+def test_caught_system_exit_is_an_ordinary_failure(scripted, chained):
+    """As when a step body wraps a command-line tool's `main()`."""
+
+    def wrapper(v):
+        try:
+            raise SystemExit(2)
+        except SystemExit as exc:
+            if chained == "cause":
+                raise RuntimeError("main exited") from exc
+            raise RuntimeError("main exited")
+
+    _failure(_recipe("r", scripted("ok"), scripted("bad", wrapper), scripted("never")))
+    (manifest,) = _manifests()
+    assert _codes(manifest["root"]) == {"ok": 0}
+    assert manifest["error"] == {"type": "StepError", "message": "step 'bad' in recipe 'r' failed: main exited", "step": ["bad"]}
+
+
+@pytest.mark.parametrize("wrap", ["alone", "scatter", "nested"])
+def test_escaping_system_exit_leaves_no_manifest(scripted, wrap):
+    from shinobi.steps.schema import InputRef, Recipe
+
+    step = scripted("bad", _raising(SystemExit(2)))
+    if wrap == "nested":
+        leaf, step = step, Recipe(name="branch", inputs_model=_M, outputs_model=_M)
+        step.add_step("bad", leaf, v=InputRef(field="v"))
+    recipe = _recipe("r", scripted("ok"))
+    recipe.add_step("bad", step, **({"scatter": ["v"], "v": [0, 1]} if wrap == "scatter" else {}))
+    _failure(recipe)
+    assert _manifests() == []
+
+
+def test_failed_nested_recipe_is_recorded_as_its_own_partial_result(scripted):
+    inner = _recipe("inner", scripted("done"), scripted("bad", lambda v: 4), scripted("never"))
+    error = _failure(_recipe("outer", scripted("ok"), inner, scripted("last")))
+    (manifest,) = _manifests()
+    assert manifest["returncode"] == 4 and _codes(manifest["root"]) == {"ok": 0, "inner": 4}
+    nested = manifest["root"]["steps"][1]
+    assert nested["kind"] == "recipe" and _codes(nested) == {"done": 0, "bad": 4}
+    assert manifest["error"] == {"type": "CabRunError", "message": str(error), "step": ["inner", "bad"]}
+    assert str(error) == "step 'inner' in recipe 'outer' failed: step 'bad' in recipe 'inner' failed (returncode 4)"
+
+
+@pytest.mark.parametrize("slice_fails", ["raises", "exits", "nested"])
+def test_scatter_keeps_the_slices_that_have_a_record_by_index(scripted, slice_fails):
+    from shinobi.steps.schema import InputRef, Recipe
+
+    started = threading.Barrier(3, timeout=10)
+
+    def work(v):
+        started.wait()
+        if v == 1 and slice_fails == "raises":
+            raise RuntimeError("boom")
+        return 5 if v == 1 else 0
+
+    step = scripted("work", work)
+    if slice_fails == "nested":
+        leaf, step = step, Recipe(name="branch", inputs_model=_M, outputs_model=_M)
+        step.add_step("work", leaf, v=InputRef(field="v"))
+    recipe = _recipe("r", workers=3)
+    recipe.add_step("wide", step, scatter=["v"], v=[0, 1, 2])
+    _failure(recipe)
+    (manifest,) = _manifests()
+    (wide,) = manifest["root"]["steps"]
+    code = 1 if slice_fails == "raises" else 5
+    assert (manifest["returncode"], wide["returncode"], wide["inputs"]["v"], wide["outputs"]) == (code, code, [0, 1, 2], {"v": []})
+    assert _codes(wide) == ({"[0]": 0, "[2]": 0} if slice_fails == "raises" else {"[0]": 0, "[1]": 5, "[2]": 0})
+    assert manifest["error"]["step"] == (["wide[1]", "work"] if slice_fails == "nested" else ["wide[1]"])
+
+
+def test_siblings_that_drain_after_a_failure_are_recorded(scripted):
+    started, failing = threading.Event(), threading.Event()
+
+    def bad(v):
+        assert started.wait(10)
+        failing.set()
+        return 2
+
+    def slow(v):
+        started.set()
+        assert failing.wait(10)
+        return 0
+
+    _failure(_recipe("r", scripted("bad", bad), scripted("slow", slow), workers=2))
+    (manifest,) = _manifests()
+    assert _codes(manifest["root"]) == {"bad": 2, "slow": 0}
+
+
+@pytest.mark.parametrize("wrap", ["alone", "nested", "rewrapped"])
+@pytest.mark.parametrize("sibling", [False, True])
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit, _stream.TeardownIncomplete])
+def test_interrupted_run_leaves_no_manifest(scripted, interrupt, sibling, wrap):
+    """Including when an ordinary failure, declared first, is the one reported."""
+    started = threading.Barrier(2 if sibling else 1, timeout=10)
+
+    def action(exc):
+        def run(v):
+            started.wait()
+            raise exc
+
+        return run
+
+    steps = [scripted("stuck", action(interrupt("stop")))]
+    if sibling:
+        steps.insert(0, scripted("bad", action(RuntimeError("boom"))))
+    recipe = _recipe("r", *steps, workers=2)
+    if wrap != "alone":
+        recipe = _recipe("outer", scripted("ok"), recipe)
+    if wrap == "rewrapped":
+
+        def rewrap(ctx):
+            try:
+                return ctx.run()
+            except Exception as exc:
+                raise RuntimeError("wrapped") from exc
+
+        recipe.steps[1].func = rewrap
+    error = _failure(recipe)
+    if wrap != "rewrapped":
+        assert ("boom" in str(error)) is sibling
+    assert _manifests() == []
+
+
+def test_steps_stopped_by_terminate_all_leave_no_manifest(scripted, monkeypatch):
+    """On a worker thread an interrupt shows only as a step that was killed."""
+    monkeypatch.setattr(_stream, "_TERMINATE_CALLS", 0)
+
+    def killed(v):
+        _stream.terminate_all()
+        return -15
+
+    _failure(_recipe("r", scripted("ok"), scripted("killed", killed)))
+    assert _manifests() == []
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_recipe_called_inside_a_step_is_not_lent_to_the_outer_manifest(scripted, nested):
+    from shinobi import pystep
+
+    inner = _recipe("inner", scripted("bad", lambda v: 3))
+
+    @pystep()
+    def body(v: int = 0) -> _M:
+        inner()  # its own top-level run, with manifests off
+        return _M()
+
+    if not nested:
+        _failure(body.step, body.func)
+        assert _manifests() == []
+        return
+    _failure(_recipe("outer", scripted("ok"), body))
+    (manifest,) = _manifests()
+    assert manifest["root"]["name"] == "outer" and _codes(manifest["root"]) == {"ok": 0}
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["warns", "warnings-as-errors"])
+def test_unwritable_directory_never_changes_a_failure(scripted, tmp_path, monkeypatch, strict):
+    (tmp_path / "blocker").write_text("")
+    monkeypatch.setattr("shinobi.provenance.run_manifest_path", lambda config, name: tmp_path / "blocker" / "x.run.json")
+    recipe = _recipe("r", scripted("bad", lambda v: 3))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("error" if strict else "always")
+        error = _failure(recipe)
+    assert str(error) == "step 'bad' in recipe 'r' failed (returncode 3)"
+    assert ["failed to write run manifest for 'r'" in str(one.message) for one in caught] == ([] if strict else [True])
+
+
+def test_failed_recipe_outputs_leave_a_partial_manifest(scripted):
+    """Every step succeeded, but the recipe's own outputs do not validate."""
+    from pydantic import ValidationError
+
+    from shinobi.config import AppConfig
+    from shinobi.steps.dispatch import _dispatch
+
+    with pytest.raises(ValidationError, match="product") as caught:
+        _dispatch(_recipe("r", scripted("ok"), scripted("also")), None, v=7, _config=AppConfig(provenance={"manifest": True}))
+    (manifest,) = _manifests()
+    assert (manifest["returncode"], _codes(manifest["root"])) == (1, {"ok": 0, "also": 0})
+    assert manifest["error"] == {"type": "ValidationError", "message": str(caught.value), "step": None}
+
+
+def test_successful_run_records_no_error(scripted):
+    from shinobi.config import AppConfig
+    from shinobi.provenance import RunManifest, load_manifest
+    from shinobi.steps.dispatch import _dispatch
+
+    _dispatch(scripted("ok"), None, v=7, _config=AppConfig(provenance={"manifest": True}))
+    (path,) = _runs_dir().glob("ok.*.run.json")
+    assert load_manifest(path).error is None
+    payload = _json.loads(path.read_text())
+    del payload["error"]  # a manifest written before the field existed
+    assert RunManifest.model_validate(payload).error is None
+
+
+def _fail_in_a_child():
+    """Run a failing recipe whose partial result holds a model that cannot
+    be pickled, with manifests off.
+    """
+    from shinobi.config import AppConfig
+
+    _recipe("pk", Cab(name="bad", command="false", backend="native", inputs_model=_M, outputs_model=_M))(v=7, _config=AppConfig(provenance={"manifest": False}))
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_failed_recipe_exception_pickles(scripted, interrupted):
+    """It may have to leave a process pool; the live objects it carries need not."""
+    from shinobi.steps.dispatch import _INTERRUPTED, _PARTIAL_RESULT, _partial_run
+
+    recipe = _recipe("r", scripted("bad", _raising(KeyboardInterrupt()) if interrupted else lambda v: 3))
+    error = _failure(recipe)
+    if interrupted:
+        assert getattr(error, _INTERRUPTED) is True
+    else:
+        # The outputs model is local to `_recipe`, where pickle cannot find it.
+        with pytest.raises((pickle.PicklingError, AttributeError)):
+            pickle.dumps(_partial_run(error, recipe).result.outputs)
+    copy = pickle.loads(pickle.dumps(error))
+    assert (type(copy), str(copy)) == (type(error), str(error))
+    assert hasattr(copy, _INTERRUPTED if interrupted else _PARTIAL_RESULT)
+    assert _partial_run(copy, recipe) is None
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="needs fork")
+def test_failed_recipe_exception_leaves_a_process_pool():
+    from shinobi.exceptions import CabRunError
+
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("fork")) as pool:
+        with pytest.raises(CabRunError, match=r"^step 'bad' in recipe 'pk' failed \(returncode 1\)$"):
+            pool.submit(_fail_in_a_child).result()
+
+
+def test_manifest_published_without_durability_says_so(scripted, monkeypatch):
+    from shinobi.config import AppConfig
+    from shinobi.steps.dispatch import _dispatch
+
+    def unsynced(path):
+        raise OSError("fsync failed")
+
+    _runs_dir().mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("shinobi.storage.sync_directory", unsynced)
+    with pytest.warns(UserWarning, match=r"run manifest for 'ok' was written to .* but may not be durable: fsync failed"):
+        _dispatch(scripted("ok"), None, v=7, _config=AppConfig(provenance={"manifest": True}))
+    assert len(_manifests()) == 1
+
+
+def test_unwritable_directory_only_warns(tmp_path):
+    from shinobi.config import AppConfig
+    from shinobi.steps.dispatch import _dispatch
+
+    (tmp_path / "blocker").write_text("")
+    config = AppConfig(provenance={"manifest": True, "dir": str(tmp_path / "blocker" / "runs")})
+    with pytest.warns(UserWarning, match="failed to write run manifest for 'plain'"):
+        assert _dispatch(_true_cab("plain"), None, _config=config).success
