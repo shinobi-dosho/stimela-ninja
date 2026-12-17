@@ -41,6 +41,7 @@ from shinobi.steps.schema import (
     paths_overlap,
     planned_output_values,
     gathered_output_values,
+    static_input_defaults,
     static_wiring_values,
     unresolved_output_path_fields,
     write_path_fields,
@@ -179,6 +180,9 @@ def _resolved_leaf_inputs(
     defaults, but execution validates the final upstream values normally.
     ``known_steps`` separately retains partial values with unresolved fields
     excluded, even when an unrelated required scalar prevents model validation.
+    Where a model cannot validate yet, those partial values still take each
+    ordinary default of a field that is neither set nor unresolved; default
+    factories are not called, so their fields stay unknown.
     """
     # This planner can be called directly, without entering dispatch. Check
     # descendants before constructing or reusing any claim-time models;
@@ -199,7 +203,7 @@ def _resolved_leaf_inputs(
             validated = scope.inputs_model(**values)
             yield scope, _model_values(validated), unresolved_inputs
         except Exception:  # input validation reports the authoritative error in dispatch
-            yield scope, values, unresolved_inputs
+            yield scope, static_input_defaults(scope.inputs_model, values, unresolved_inputs), unresolved_inputs
         return
 
     if isinstance(values, BaseModel):
@@ -208,7 +212,7 @@ def _resolved_leaf_inputs(
         try:
             recipe_inputs = _model_values(scope.inputs_model(**values))
         except Exception:  # input validation reports the authoritative error in dispatch
-            recipe_inputs = dict(values)
+            recipe_inputs = static_input_defaults(scope.inputs_model, values, unresolved_inputs)
 
     from shinobi.graph import build_graph
 
@@ -237,7 +241,7 @@ def _resolved_leaf_inputs(
                     inputs = _model_values(model)
                     step_inputs[key] = (model, reusable and not runtime_dependent and not output_wired)
                 except Exception:
-                    pass
+                    inputs = static_input_defaults(ref.step.inputs_model, inputs, unresolved_fields)
                 gathered_inputs.append(inputs)
                 if known_steps is not None:
                     known_steps[key] = {name: value for name, value in inputs.items() if name not in unresolved_fields}
@@ -268,7 +272,7 @@ def _resolved_leaf_inputs(
             reuse_model = reusable and not runtime_dependent and not output_wired and ref.scatter is None
             step_inputs[id(ref)] = (validated, reuse_model)
         except Exception:
-            pass
+            known = static_input_defaults(ref.step.inputs_model, known, unresolved_fields)
         if known_steps is not None:
             known_steps[id(ref)] = {name: value for name, value in known.items() if name not in unresolved_fields}
         if not isinstance(ref.step, Recipe) and ref.scatter is None:
@@ -309,11 +313,13 @@ def scope_path_accesses(
         if leaf.derived_reads:
             from shinobi.derived import derived_reads
 
+            # A read that needs a runtime-dependent input is resolved and
+            # checked at execution instead; every other read must resolve now.
             try:
-                derived_reads(leaf, known, workspace)
+                derived_reads(leaf, {name: value for name, value in known.items() if name not in unresolved}, workspace, defer_unresolved=True)
             except (KeyError, TypeError, ValueError) as exc:
                 raise WorkspaceOwnershipError(f"derived read paths must resolve before claiming a workflow: {exc}") from exc
-        generic_accesses = path_accesses(leaf, known, workspace=workspace)
+        generic_accesses = path_accesses(leaf, known, workspace=workspace, unresolved_inputs=unresolved)
         for path, writes in generic_accesses:
             collected[path] = collected.get(path, False) or writes
         decision = planner.order_after(
@@ -494,6 +500,11 @@ def contained_access_issues(
         unknown_inputs = sorted(generic_inputs & unresolved)
         if unknown_inputs:
             issues.append(f"scope {leaf.name!r} has runtime-dependent generic path input(s): {', '.join(unknown_inputs)}")
+        if leaf.derived_reads:
+            from shinobi.derived import deferred_derived_reads
+
+            for read_name, missing in sorted(deferred_derived_reads(leaf, {name: value for name, value in known.items() if name not in unresolved}).items()):
+                issues.append(f"scope {leaf.name!r} derived read {read_name!r} needs input(s) not known at planning: {', '.join(sorted(missing))}")
 
         absent_paths = {
             name
@@ -536,7 +547,7 @@ def contained_access_issues(
             issue = product_pattern_issue(pattern, workspace=root, resources=dataset_resources)
             if issue:
                 issues.append(f"scope {leaf.name!r} {source} {issue}")
-        for path, writes, source, field in _path_access_contributors(leaf, known, workspace=root):
+        for path, writes, source, field in _path_access_contributors(leaf, known, workspace=root, unresolved_inputs=unresolved):
             if not writes or field is None:
                 continue  # pattern contributors were proved independently above
             dataset_fields = dataset_outputs | dataset_inputs if source.startswith("output ") else dataset_inputs
@@ -585,13 +596,23 @@ def validate_contained_execution(
         return (parent if parent.is_absolute() else workspace / parent).resolve()
 
     if scope.derived_reads:
-        from shinobi.derived import derived_reads
+        from shinobi.derived import deferred_derived_reads, planned_reads_unchanged
 
         if planned_inputs is None or scope.derived_reads != planned_inputs.derived:
             raise DatasetLifecycleUnavailableError("derived read declaration changed since planning")
-        expected = [(read.address, read.path) for read in derived_reads(scope, planned_inputs.inputs, workspace)]
-        actual = [(read.address, read.path) for read in derived_reads(scope, prepared, workspace)]
-        if actual != expected:
+        if dataset_resources:
+            # Planning refuses these; a strict lifecycle must never accept a
+            # read its claim did not cover, however this leaf was reached.
+            deferred = deferred_derived_reads(scope, planned_inputs.inputs)
+            if deferred:
+                raise DatasetLifecycleUnavailableError(
+                    "contained MSv2 execution refused: "
+                    + "; ".join(
+                        f"scope {scope.name!r} derived read {name!r} needs input(s) not known at planning: {', '.join(sorted(missing))}"
+                        for name, missing in sorted(deferred.items())
+                    )
+                )
+        if not planned_reads_unchanged(scope, planned_inputs.inputs, prepared, workspace):
             raise DatasetLifecycleUnavailableError("derived read paths changed since planning")
     if planned_inputs is not None and (tuple(scope.harvest), tuple(scope.scratch)) != (planned_inputs.harvest, planned_inputs.scratch):
         raise DatasetLifecycleUnavailableError(f"scope {scope.name!r} changed its planned harvest/scratch declarations")

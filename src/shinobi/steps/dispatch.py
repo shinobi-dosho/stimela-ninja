@@ -1568,10 +1568,13 @@ def _dispatch(
                 from shinobi.ownership import _resolved_leaf_inputs
                 from shinobi.dataset_lifecycle import _claimed_for
 
-                for leaf, values, _ in _resolved_leaf_inputs(
+                for leaf, values, unresolved in _resolved_leaf_inputs(
                     scope, validated_inputs, step_inputs={}, validated_steps=leaf_inputs, known_steps=known_steps, workspace=launch_workspace
                 ):
-                    for read in derived_reads(leaf, values, launch_workspace):
+                    # The same reads the claim resolved; contained_access_issues
+                    # has already refused any that a runtime-dependent input defers.
+                    known = {name: value for name, value in values.items() if name not in unresolved}
+                    for read in derived_reads(leaf, known, launch_workspace, defer_unresolved=True):
                         if read.mutable and read.member == "file":
                             if not _claimed_for(lease.owner, read.path, True):
                                 raise DatasetLifecycleUnavailableError(f"auxiliary recovery requires an exclusive claim for {read.path}")
@@ -2457,14 +2460,9 @@ def _run_cab(
     )
     run_planned = planned
     if cab.derived_reads:
-        from shinobi.derived import derived_reads
+        from shinobi.derived import planned_reads_unchanged
 
-        if (
-            planned is None
-            or planned.derived != cab.derived_reads
-            or [(read.address, read.path) for read in derived_reads(cab, planned.inputs, workspace)]
-            != [(read.address, read.path) for read in derived_reads(cab, prepared, workspace)]
-        ):
+        if planned is None or planned.derived != cab.derived_reads or not planned_reads_unchanged(cab, planned.inputs, prepared, workspace):
             raise DatasetLifecycleUnavailableError("derived dependency paths/declarations changed after planning")
     if dataset_resources or any(meta.family for meta in cab.field_meta.values()):
         from shinobi.ownership import validate_contained_execution

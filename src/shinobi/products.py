@@ -282,6 +282,16 @@ class MemberRule(ProductModel):
     accept_existing: bool = False
     min_members: int = Field(default=0, ge=0)
 
+    def ruled_out(self, inputs) -> bool:
+        """Whether a condition on an input present in ``inputs`` already fails.
+
+        Uses ``FamilyPlan``'s activity test, but only on known inputs, so
+        a partial mapping can rule a rule out without deciding it applies.
+        """
+        return any(name in inputs and bool(inputs[name]) != present for name, present in self.when_set.items()) or any(
+            name in inputs and not any(type(inputs[name]) is type(value) and inputs[name] == value for value in allowed) for name, allowed in self.when.items()
+        )
+
     @model_validator(mode="after")
     def _shape(self):
         if self.axes and self.captures:
