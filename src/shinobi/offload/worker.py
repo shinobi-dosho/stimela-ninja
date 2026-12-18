@@ -61,7 +61,7 @@ from shinobi.ownership import WorkspaceAccess
 from shinobi.provenance import RunManifest, build_manifest
 from shinobi.results import StepResult
 from shinobi.snapshots import faults, mutation_paths, reconcile
-from shinobi.storage import SharedFileLock, SharedStorageError, lock_held, read_regular_file
+from shinobi.storage import SharedFileLock, SharedLockMissingError, SharedStorageError, lock_held, read_regular_file
 from shinobi.steps.dispatch import _dispatch, _prepare_inputs
 from shinobi.steps.loops import passthrough_result, should_skip
 from shinobi.steps.pyfunc import PystepCallable, _make_adapter
@@ -499,21 +499,30 @@ def _entries(submission_dir: Path, *below: str) -> set[str]:
     return names
 
 
-def _final_record(submission_dir: Path, plan: ExecutionPlan, planned: PlannedAttempt) -> AttemptRecord | None:
-    """A planned attempt's terminal record, or None if it has none."""
-    if "final.json" not in _entries(submission_dir, "attempts", str(planned.attempt_id)):
-        return None
-    return _read_record(submission_dir, plan, planned)
+def _recorded(submission_dir: Path, attempts: Iterable[PlannedAttempt]) -> dict[str, set[str]]:
+    """The names in each planned attempt's directory, by step.
+
+    Looks as `_entries` does, but lists the directories all attempts share
+    once, not once per attempt: `attempts/` has an entry for every step.
+    """
+    present = _entries(submission_dir, "attempts")
+    return {planned.step_path: set(os.listdir(submission_dir / "attempts" / str(planned.attempt_id))) if str(planned.attempt_id) in present else set() for planned in attempts}
 
 
-def _reached_phase(submission_dir: Path, planned: PlannedAttempt) -> str | None:
-    """The strongest record of an externally run step, None if it has none.
+def _final_records(submission_dir: Path, plan: ExecutionPlan, attempts: Iterable[PlannedAttempt]) -> dict[str, AttemptRecord | None]:
+    """Each planned attempt's terminal record by step, None where it has none."""
+    recorded = _recorded(submission_dir, attempts)
+    return {step: _read_record(submission_dir, plan, plan.attempt(step)) if "final.json" in names else None for step, names in recorded.items()}
+
+
+def _reached_phases(submission_dir: Path, attempts: Iterable[PlannedAttempt]) -> dict[str, str | None]:
+    """The strongest record of each externally run step, None where it has none.
 
     A duplicate's `requeue.json` does not count: it sits beside the original's
     `started.json`, and the run lock shows whether either is alive.
     """
-    recorded = _entries(submission_dir, "attempts", str(planned.attempt_id))
-    return next((phase for phase in ("final", "publication-error", "started") if f"{phase}.json" in recorded), None)
+    recorded = _recorded(submission_dir, attempts)
+    return {step: next((phase for phase in ("final", "publication-error", "started") if f"{phase}.json" in names), None) for step, names in recorded.items()}
 
 
 def _runs_in_daemon_container(frozen: FrozenStep) -> bool:
@@ -531,7 +540,8 @@ def run_lock(submission_dir: Path, **options) -> SharedFileLock:
     """The lock that tells whether an externally run submission has a live
     step command, or tool of one. The kernel drops a hold when the last process
     sharing it ends, however it ends, so nobody has to promise that the engine
-    has stopped.
+    has stopped. A helper started without its parent's descriptors does not
+    share it, and is not seen once the tool that started it has ended.
     """
     return SharedFileLock(submission_dir / "run", **options)
 
@@ -1045,7 +1055,7 @@ def _execute_external_step(submission_dir: Path, submission: Submission, bundle:
         except SharedStorageError as exc:
             logger.error("step %r was not run: another copy of its command is running, or the run is being finalized or cannot be locked: %s", step, exc)
             return 1
-        record = _final_record(submission_dir, plan, planned)
+        record = _final_records(submission_dir, plan, [planned])[step]
         if record is not None:
             logger.warning("step %r already has a %s result; it was not run again", step, record.state)
             return 0 if record.committed else 1
@@ -1054,7 +1064,7 @@ def _execute_external_step(submission_dir: Path, submission: Submission, bundle:
         elif "started.json" in _entries(submission_dir, "attempts", str(attempt_id)):
             refusal = "it was already started; finalize this run and export the recipe again to retry it"
         else:
-            parents = {name: _final_record(submission_dir, plan, plan.attempt(name)) for name in plan.dependencies[step]}
+            parents = _final_records(submission_dir, plan, [plan.attempt(name) for name in plan.dependencies[step]])
             waiting = [name for name, parent in parents.items() if parent is None or not parent.committed]
             refusal = f"it must follow {', '.join(waiting)}, which has no committed result" if waiting else None
         if refusal is None:
@@ -1067,7 +1077,7 @@ def _execute_external_step(submission_dir: Path, submission: Submission, bundle:
             return 1
         with children_inherit(lock.fileno()):
             code = _execute_step_invocation(submission_dir, step, attempt_id, submission, bundle, plan, planned)
-        phase = _reached_phase(submission_dir, planned)
+        phase = _reached_phases(submission_dir, [planned])[step]
         if code and phase in ("final", "publication-error"):
             logger.error("step %r failed; see its record %s", step, _record_path(submission_dir, attempt_id, phase))
         return code
@@ -1707,13 +1717,12 @@ def _finalize_external(submission_dir: Path, bundle: RecipeBundle, plan: Executi
     Holding the run lock exclusively proves that no step command is alive,
     and publishing `finalization.json` under it stops any from starting.
     """
-    lock = run_lock(submission_dir, lock_timeout=_RUN_LOCK_WAIT)
-    if not lock.path.is_file():
-        # Acquiring would create a new inode, which excludes nobody who
-        # holds the lost one.
-        raise BundleError(f"{lock.path} is missing, so nothing can show that this run's step commands have ended")
+    # Never created here: a new inode excludes nobody who holds the lost one.
+    lock = run_lock(submission_dir, lock_timeout=_RUN_LOCK_WAIT, create=False)
     try:
         lock.acquire()
+    except SharedLockMissingError as exc:
+        raise BundleError(f"{lock.path} is missing, so nothing can show that this run's step commands have ended") from exc
     except SharedStorageError as exc:
         logger.error(
             "workflow %s was not settled: a step command, or a process it started, is still running, or the run lock cannot be checked (%s). "
@@ -1726,7 +1735,8 @@ def _finalize_external(submission_dir: Path, bundle: RecipeBundle, plan: Executi
         existing = _published_finalization(submission_dir, plan)
         if existing is not None:
             return existing
-        adrift = [frozen.name for frozen in bundle.steps if _runs_in_daemon_container(frozen) and _reached_phase(submission_dir, plan.attempt(frozen.name)) == "started"]
+        contained = [plan.attempt(frozen.name) for frozen in bundle.steps if _runs_in_daemon_container(frozen)]
+        adrift = [step for step, phase in _reached_phases(submission_dir, contained).items() if phase == "started"]
         if adrift and plan.ownership_required:
             from shinobi.ownership import inspect_workspace
 
@@ -1760,9 +1770,9 @@ def _external_steps(submission_dir: Path, bundle: RecipeBundle, plan: ExecutionP
     """
     steps: list[FinalizedStep] = []
     results: dict[str, StepResult] = {}
+    phases = _reached_phases(submission_dir, plan.attempts)
     for frozen in bundle.steps:
-        planned = plan.attempt(frozen.name)
-        phase = _reached_phase(submission_dir, planned)
+        planned, phase = plan.attempt(frozen.name), phases[frozen.name]
         if phase in ("final", "publication-error"):
             record = _read_record(submission_dir, plan, planned, phase)
             state = record.state
@@ -2009,7 +2019,7 @@ def _external_status(directory: Path, plan: ExecutionPlan) -> RunState:
     from shinobi.offload.tracking import RUNNING, UNKNOWN, RunState
 
     progress = {"final": "finished", "publication-error": "failed", "started": "started", None: "not started"}
-    detail = ", ".join(f"{attempt.step_path}={progress[_reached_phase(directory, attempt)]}" for attempt in plan.attempts)
+    detail = ", ".join(f"{step}={progress[phase]}" for step, phase in _reached_phases(directory, plan.attempts).items())
     held = lock_held(run_lock(directory).path)
     if held:
         return RunState(RUNNING, detail=detail)

@@ -333,6 +333,25 @@ def _reading_recipe() -> Recipe:
     return Recipe(name="look", inputs_model=Root, outputs_model=Nothing, steps=steps)
 
 
+def test_a_run_cannot_be_settled_before_its_export_holds_the_claim(tmp_path, monkeypatch):
+    """The run can be found, and its finalize command with it, before the claim is taken."""
+    import shinobi.ownership as ownership
+
+    real, early = ownership.acquire_workspace, []
+
+    def finalized_meanwhile(*args, submission, **options):
+        early.append(worker.finalize_submission(submission))
+        return real(*args, submission=submission, **options)
+
+    monkeypatch.setattr(worker, "_RUN_LOCK_WAIT", 0)
+    monkeypatch.setattr(ownership, "acquire_workspace", finalized_meanwhile)
+    _graph, directory, plan = _export(tmp_path)
+    assert len(early) == 1 and not (directory / "finalization.json").exists()
+    assert [_step(directory, plan, name) for name in ("write", "amend", "read")] == [0, 0, 0]
+    assert worker.finalize_submission(directory).complete
+    assert not _owned(plan)
+
+
 def test_a_recipe_that_writes_nothing_runs_and_settles_without_a_claim(tmp_path):
     (tmp_path / "data.txt").write_text("one")
     _graph, directory, plan = _export(tmp_path, _reading_recipe())
@@ -596,7 +615,7 @@ def test_the_claim_is_kept_while_a_tool_that_could_not_be_stopped_lives(tmp_path
     monkeypatch.setattr(worker, "_RUN_LOCK_WAIT", 2.0)
     with _waiting(tmp_path, argv=_patched("s._teardown=lambda child:False;s.terminate_all=lambda **kw:0")) as (_graph, directory, plan, process, tool):
         process.terminate()
-        _until(lambda: worker._reached_phase(directory, plan.attempt("write")) == "final")
+        _until(lambda: worker._reached_phases(directory, [plan.attempt("write")]) == {"write": "final"})
         assert _running(tool)
         assert not worker.finalize_submission(directory).complete
         assert not (directory / "finalization.json").exists()
@@ -617,7 +636,7 @@ def test_a_container_that_may_still_run_keeps_the_claim_until_it_is_released_by_
         assert _running(container)
         if ending == "killed":
             os.kill(_until(lambda: _client_of(container)), signal.SIGKILL)  # or it would hold the run lock
-        assert worker._reached_phase(directory, plan.attempt("write")) == "started"
+        assert worker._reached_phases(directory, [plan.attempt("write")]) == {"write": "started"}
 
         before = _records(directory)
         assert worker.main(["finalize", "--submission", str(directory)]) == 1
@@ -642,7 +661,7 @@ def test_a_slurm_step_still_records_a_container_it_could_not_stop_as_failed(tmp_
     _submission, _bundle_read, plan, *_rest = _claim_submission(directory, engine="slurm-worker")
     monkeypatch.setattr(worker, "_dispatch", unstoppable)
     assert _step(directory, plan, "write") == 1
-    assert worker._final_record(directory, plan, plan.attempt("write")).state == "failed"
+    assert worker._final_records(directory, plan, [plan.attempt("write")])["write"].state == "failed"
 
 
 def _client_of(container: int) -> int:
@@ -749,6 +768,34 @@ def test_a_lost_run_lock_settles_nothing_and_starts_nothing(tmp_path):
     assert _step(directory, plan, "write") == 1
     assert _records(directory) == set()
     assert _owned(plan)
+
+
+def test_the_finalizer_never_recreates_a_run_lock_that_a_stale_lookup_still_shows(tmp_path, monkeypatch):
+    _graph, directory, plan = _export(tmp_path)
+    lock, real = run_lock(directory).path, Path.is_file
+    with run_lock(directory, shared=True):
+        lock.unlink()
+        monkeypatch.setattr(Path, "is_file", lambda path, **options: path == lock or real(path, **options))
+        with pytest.raises(worker.BundleError, match="run.lock is missing"):
+            worker.finalize_submission(directory)
+    assert not lock.exists() and _owned(plan)
+
+
+def test_the_attempts_are_listed_once_however_many_steps_there_are(tmp_path, monkeypatch):
+    """Not once per step, each time naming every step's attempt."""
+    _graph, directory, plan = _export(tmp_path)
+    assert [_step(directory, plan, name) for name in ("write", "amend", "read")] == [0, 0, 0]
+    real, listed = os.listdir, []
+    monkeypatch.setattr(os, "listdir", lambda path=".": listed.append(Path(path)) or real(path))
+
+    worker._external_status(directory, plan)
+    assert listed.count(directory / "attempts") == 1
+    listed.clear()
+    worker._final_records(directory, plan, plan.attempts)
+    assert listed.count(directory / "attempts") == 1
+    listed.clear()
+    assert worker.finalize_submission(directory).complete
+    assert listed.count(directory / "attempts") <= 2
 
 
 def test_a_duplicates_diagnostic_does_not_hide_a_committed_result(tmp_path):

@@ -44,6 +44,10 @@ class SharedStorageError(RuntimeError):
     """A required shared-storage locking or durability operation failed."""
 
 
+class SharedLockMissingError(SharedStorageError):
+    """A lock that must already exist does not."""
+
+
 T = TypeVar("T")
 
 _FLOCK_FORMAT = "hhqqi4x"
@@ -407,11 +411,13 @@ class JsonFileStore:
                     ) from exc
                 time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
-    def _open_and_lock(self, operation: int) -> int | None:
+    def _open_and_lock(self, operation: int, *, create: bool = True) -> int | None:
+        """Open and lock the sidecar. None if it is missing and the lock is
+        shared or `create` is false: then nothing is created."""
         try:
-            if operation == fcntl.LOCK_SH:
+            if operation == fcntl.LOCK_SH or not create:
                 try:
-                    fd = self._register_fd(os.O_RDONLY)
+                    fd = self._register_fd(os.O_RDONLY if operation == fcntl.LOCK_SH else os.O_RDWR)
                 except FileNotFoundError:
                     return None
             else:
@@ -643,21 +649,23 @@ class SharedFileLock:
 
     ``shared`` holders coexist and exclude only an exclusive one. A shared
     acquisition never creates the inode: one that is missing is an error,
-    not an empty lock domain.
+    not an empty lock domain. ``create=False`` holds an exclusive one to the
+    same rule, for a caller that may not mistake a lost lock for a free one.
     """
 
-    def __init__(self, identity: Path, *, lock_timeout: float = 60.0, shared: bool = False):
+    def __init__(self, identity: Path, *, lock_timeout: float = 60.0, shared: bool = False, create: bool = True):
         self._store = JsonFileStore(identity, lock_timeout=lock_timeout)
         self._operation = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        self._create = create
         self.path = self._store.lock_path
         self._fd: int | None = None
 
     def acquire(self) -> None:
         if self._fd is not None:
             raise SharedStorageError(f"shared lock {self.path} is already held by this instance")
-        fd = self._store._open_and_lock(self._operation)
+        fd = self._store._open_and_lock(self._operation, create=self._create)
         if fd is None:
-            raise SharedStorageError(f"shared lock {self.path} does not exist")
+            raise SharedLockMissingError(f"shared lock {self.path} does not exist")
         self._fd = fd
 
     def fileno(self) -> int:

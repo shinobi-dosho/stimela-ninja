@@ -665,7 +665,8 @@ The engine must:
    that its result is committed, so repeating a committed step exits 0 without
    running it; repeating one that failed or was interrupted is refused.
 #. Run ``finalizer.argv`` once every step command has exited or will not be
-   started, whatever failed. It exits 0 only if every step committed.
+   started, whatever failed, and no helper process that the run lock cannot show
+   is left (see the limits below). It exits 0 only if every step committed.
 
 A step command refuses to run, and records nothing, while one of its
 dependencies has no committed result, so an engine that starts it too early can
@@ -693,7 +694,7 @@ command will start. The run is settled exactly when that file exists:
        releases ownership, writes no manifest and exits 1.
    * - The engine died, and its step commands with it
      - Records an interrupted step as ``unknown``, and otherwise as above.
-   * - A step command, or a process it started, is still running
+   * - A step command, or a process that inherited its lock, is still running
      - Changes nothing, says so and exits 1. Run it again later.
    * - A Docker or Podman step was interrupted, and its container was not seen
        to stop
@@ -710,7 +711,8 @@ A step command stopped with SIGTERM, SIGHUP or SIGINT stops its tool before it
 exits; if the tool will not stop, the command logs that. SIGKILL gives it no
 chance to, and the tool has its own session, so killing the command's process
 group does not reach the tool either. A tool that is left running keeps the run
-open until it ends, and so does any helper process it leaves behind.
+open until it ends, and so does a helper process it leaves behind, if that
+inherited the lock.
 
 Some limits follow from the evidence being a lock held by these processes:
 
@@ -720,8 +722,12 @@ Some limits follow from the evidence being a lock held by these processes:
   workspace. Check that the container is gone on the node that ran it, run the
   ``ninja workspace release --force`` command that the finalizer prints, then
   run the finalizer again; it records the step as ``unknown``.
-- Processes that a Python step starts on its own are not covered when that step
-  runs inside the step command itself (native backend, no venv or image).
+- A helper process started without its parent's open files does not hold the
+  lock. Python's ``subprocess`` starts every process that way by default, and a
+  Python step that runs inside the step command itself (native backend, no venv
+  or image) never passes the lock on. Such a helper is covered only while the
+  tool or step that started it runs. If one may be left running, above all after a step was
+  killed, the engine must see that it has ended before it runs the finalizer.
 - The submission must be on storage whose locks exclude across nodes, which is
   what the M2 probe below establishes. A node cut off from such storage for long
   enough loses its locks while its processes still run.

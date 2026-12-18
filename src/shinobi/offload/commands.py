@@ -128,10 +128,12 @@ def export_command_graph(bundle: RecipeBundle, *, submission_root: Path, worker_
         # Absolute, because the commands may be run from any directory.
         graph, _blocked = _prepare_worker(bundle, submission_root=submission_root.absolute(), worker_python=worker_python, engine="worker", staged=staged)
         directory = Path(graph.submission)
+        # Creates the lock, as a step command never does, and keeps the
+        # finalizer out until the claim is held: the run can be found before
+        # that, and one closed by then would never give its claim back.
         with run_lock(directory):
-            pass  # creates it; a step command never does
-        write_new(directory / "commands.json", graph)
-        _claim_submission(directory, engine="worker")
+            write_new(directory / "commands.json", graph)
+            _claim_submission(directory, engine="worker")
     except BaseException as exc:
         for directory in staged:
             if _still_claimed(directory):
