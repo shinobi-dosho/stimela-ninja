@@ -33,6 +33,9 @@ from shinobi.provenance import RunManifest
 from shinobi.steps.schema import Cab, InputRef, Mutability, OutputRef, ParamMeta, Recipe, Resources, StepRef
 from shinobi.storage import lock_held
 
+# Some of these run step commands in processes of their own.
+pytestmark = pytest.mark.usefixtures("child_home")
+
 _PRELUDE = "from pathlib import Path;import sys,os,time;p=Path(sys.argv[1]);"
 WRITE = _PRELUDE + "p.write_text('one')"
 AMEND = _PRELUDE + "p.write_text(p.read_text()+' two')"
