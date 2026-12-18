@@ -35,8 +35,8 @@ from shinobi.offload.worker import (
 from shinobi.ownership import WorkspaceOwnershipError, acquire_workspace, inspect_workspace
 from shinobi.provenance import RunManifest
 from shinobi.snapshots import Chain, HeadStatus, Marker, chain_id, faults, get_journal, reconcile
-from shinobi.steps.schema import Cab, InputRef, Mutability, OutputRef, ParamMeta, Recipe, StepRef
-from tests._worker import _activate_worker, execute_step, prepare_cached
+from shinobi.steps.schema import Cab, InputRef, Mutability, OutputRef, ParamMeta, Recipe, Resources, StepRef
+from tests._worker import _activate_worker, acquire_worker_ownership, execute_step, prepare_cached
 
 # Some of these run ninja in a process of its own.
 pytestmark = pytest.mark.usefixtures("child_home")
@@ -2493,3 +2493,236 @@ def test_follow_worker_reads_exact_logs_and_never_opens_a_hostile_step_name(tmp_
     assert lines == ["[write.out] w1", "[write.out] w2", "[finalize.err] f"]
     assert not any("escape" in path or "stray" in path for path in opened)
     assert {Path(path).name for path in opened if Path(path).parent == logs} == {"write.out", "write.err", "copy.out", "copy.err", "finalize.out", "finalize.err"}
+
+
+# --- the Slurm route, pinned byte for byte ------------------------------
+
+
+_PINNED_SBATCH = """\
+$ sbatch --parsable
+#!/bin/bash
+#SBATCH --job-name=produce
+#SBATCH --chdir=<workspace>
+#SBATCH --output=<submission>/logs/produce.out
+#SBATCH --error=<submission>/logs/produce.err
+#SBATCH --partition=work
+#SBATCH --kill-on-invalid-dep=yes
+
+env PYTHONPATH=<submission>/worker-src <python> -m shinobi.offload.worker run --submission <submission> --step produce --attempt-id <attempt produce>
+
+$ sbatch --parsable --dependency=afterok:101
+#!/bin/bash
+#SBATCH --job-name=mutate
+#SBATCH --chdir=<workspace>
+#SBATCH --output=<submission>/logs/mutate.out
+#SBATCH --error=<submission>/logs/mutate.err
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=7630M
+#SBATCH --partition=work
+#SBATCH --kill-on-invalid-dep=yes
+
+env PYTHONPATH=<submission>/worker-src <python> -m shinobi.offload.worker run --submission <submission> --step mutate --attempt-id <attempt mutate>
+
+$ sbatch --parsable --dependency=afterok:101:102
+#!/bin/bash
+#SBATCH --job-name=read
+#SBATCH --chdir=<workspace>
+#SBATCH --output=<submission>/logs/read.out
+#SBATCH --error=<submission>/logs/read.err
+#SBATCH --partition=fast
+#SBATCH --kill-on-invalid-dep=yes
+
+env PYTHONPATH=<submission>/worker-src <python> -m shinobi.offload.worker run --submission <submission> --step read --attempt-id <attempt read>
+
+$ sbatch --parsable --dependency=afterany:101:102:103
+#!/bin/bash
+#SBATCH --job-name=pinned.finalize
+#SBATCH --chdir=<workspace>
+#SBATCH --output=<submission>/logs/finalize.out
+#SBATCH --error=<submission>/logs/finalize.err
+#SBATCH --partition=work
+#SBATCH --kill-on-invalid-dep=yes
+
+env PYTHONPATH=<submission>/worker-src <python> -m shinobi.offload.worker finalize --submission <submission>
+"""
+
+_PINNED_EXECUTION = """\
+{
+  "schema_version": 1,
+  "workflow_id": "<workflow>",
+  "bundle_digest": "<bundle digest>",
+  "worker": {
+    "python": "<python>",
+    "source": "<submission>/worker-src",
+    "source_digest": "<source digest>",
+    "shinobi_version": "<version>",
+    "python_version": "<python version>",
+    "platform": "<platform>",
+    "distributions_digest": "<distributions digest>"
+  },
+  "attempts": [
+    {
+      "step_path": "mutate",
+      "attempt_id": "<attempt mutate>"
+    },
+    {
+      "step_path": "read",
+      "attempt_id": "<attempt read>"
+    },
+    {
+      "step_path": "produce",
+      "attempt_id": "<attempt produce>"
+    }
+  ],
+  "ownership_required": true,
+  "ownership_workspace": "<workspace>",
+  "ownership_registry": "<registry>",
+  "accesses": [
+    {
+      "path": "<workspace>/input.ms",
+      "writes": true
+    }
+  ],
+  "execution_blocked_reason": null,
+  "dataset_lifecycle": null
+}"""
+
+
+def _pinned_recipe() -> Recipe:
+    """One step declared before its producer, one ordering edge nothing but
+    the in-place write implies, and one declared footprint."""
+
+    class MSIn(BaseModel):
+        ms: Path
+
+    class MSOut(BaseModel):
+        ms: Path | None = None
+
+    class Empty(BaseModel):
+        pass
+
+    produce = Cab(name="produce", command="true", inputs_model=MSIn, outputs_model=MSOut)
+    mutate = Cab(name="mutate", command="true", inputs_model=MSIn, outputs_model=MSOut, input_mutability={"ms": Mutability.MUTABLE}, resources=Resources(cpus=4, memory="8GB"))
+    read = Cab(name="read", command="true", inputs_model=MSIn, outputs_model=Empty)
+    return Recipe(
+        name="pinned",
+        inputs_model=MSIn,
+        outputs_model=Empty,
+        steps=[
+            StepRef(name="mutate", step=mutate, wiring={"ms": OutputRef(step="produce", field="ms")}),
+            StepRef(name="read", step=read, wiring={"ms": OutputRef(step="produce", field="ms")}),
+            StepRef(name="produce", step=produce, wiring={"ms": InputRef(field="ms")}),
+        ],
+    )
+
+
+def test_slurm_submission_is_byte_identical(tmp_path, monkeypatch):
+    """Everything the Slurm route writes or hands to `sbatch`, against text
+    recorded before another route shared its preparation and claim."""
+    workflow = prepare_worker_slurm(
+        freeze_recipe(_pinned_recipe(), {"ms": "input.ms"}, config=AppConfig(), workspace=tmp_path),
+        submission_root=tmp_path / "runs",
+        worker_python=Path(sys.executable),
+        sbatch_opts={"partition": "work"},
+        step_sbatch_opts={"read": {"partition": "fast"}},
+    )
+    directory = workflow.submission_dir
+    plan = ExecutionPlan.model_validate_json((directory / "execution.json").read_text())
+    tokens = {
+        str(directory): "<submission>",
+        str(tmp_path): "<workspace>",
+        str(plan.workflow_id): "<workflow>",
+        **{str(attempt.attempt_id): f"<attempt {attempt.step_path}>" for attempt in plan.attempts},
+        plan.worker.python: "<python>",
+        plan.worker.source_digest: "<source digest>",
+        f'"distributions_digest": {json.dumps(plan.worker.distributions_digest)}': '"distributions_digest": "<distributions digest>"',
+        plan.worker.platform: "<platform>",
+        f'"shinobi_version": "{plan.worker.shinobi_version}"': '"shinobi_version": "<version>"',
+        f'"python_version": "{plan.worker.python_version}"': '"python_version": "<python version>"',
+        plan.bundle_digest: "<bundle digest>",
+        plan.ownership_registry: "<registry>",
+    }
+
+    def neutral(text: str) -> str:
+        for value, token in tokens.items():
+            text = text.replace(value, token)
+        return text
+
+    sent = []
+    ids = iter(("101\n", "102\n", "103\n", "199\n"))
+
+    def sbatch(argv, **kwargs):
+        sent.append("$ " + neutral(" ".join(argv[:-1])) + "\n" + neutral(Path(argv[-1]).read_text()))
+        return subprocess.CompletedProcess(argv, 0, stdout=next(ids), stderr="")
+
+    monkeypatch.setattr("shinobi.offload.slurm.subprocess.run", sbatch)
+    submit_worker_slurm(workflow)
+    assert "\n".join(sent) == _PINNED_SBATCH
+    assert neutral((directory / "execution.json").read_text()) == _PINNED_EXECUTION
+    assert json.loads(neutral(_pointer(tmp_path, plan).read_text())) | {"launched_at": 0} == {
+        "schema_version": 1,
+        "engine": "slurm-worker",
+        "workflow_id": "<workflow>",
+        "recipe": "pinned",
+        "submission": "<submission>",
+        "launched_at": 0,
+        "jobs": {},
+    }
+    records = {str(path.relative_to(directory)) for path in directory.rglob("*") if path.is_file() and not path.is_relative_to(plan.worker.source)}
+    assert records == {
+        "bundle.json",
+        "submission.json",
+        "execution.json",
+        "submission-claim.json",
+        "ownership.json",
+        "jobs/0000.json",
+        "jobs/0001.json",
+        "jobs/0002.json",
+        "finalizer-job.json",
+        "handle.json",
+    }
+    assert (directory / "logs").is_dir()
+
+
+def _terminal_slurm_run(tmp_path, monkeypatch, *, records: int):
+    """Every step committed, `records` of the two jobs recorded, and Slurm
+    reporting each one complete to its own finalizer."""
+    workflow, bundle, plan = _prepared(tmp_path)
+    directory = workflow.submission_dir
+    acquire_worker_ownership(directory, plan)
+    for attempt in plan.attempts:
+        assert _execute_step_impl(directory, attempt.step_path, attempt.attempt_id) == 0
+    for index, attempt in enumerate(plan.attempts[:records]):
+        write_new(
+            directory / "jobs" / f"{index:04d}.json",
+            SubmittedJob(workflow_id=plan.workflow_id, bundle_digest=bundle.digest, step_path=attempt.step_path, attempt_id=attempt.attempt_id, job_id=str(100 + index)),
+        )
+    write_new(directory / "finalizer-job.json", SubmittedFinalizer(workflow_id=plan.workflow_id, bundle_digest=bundle.digest, job_id="199"))
+    monkeypatch.setenv("SLURM_JOB_ID", "199")
+    monkeypatch.setattr("shinobi.offload.slurm.status_slurm", lambda jobs: dict.fromkeys(jobs, "COMPLETED"))
+    return directory, plan
+
+
+@pytest.mark.parametrize("records", [0, 1])
+def test_slurm_finalization_never_settles_without_every_job_record(tmp_path, monkeypatch, records):
+    directory, plan = _terminal_slurm_run(tmp_path, monkeypatch, records=records)
+    assert not finalize_submission(directory).complete
+    assert not (directory / "finalization.json").exists()
+    assert inspect_workspace(Path(plan.ownership_workspace)).workflow_id == str(plan.workflow_id)
+
+
+@pytest.mark.parametrize("phase", ["requeue", "publication-error"])
+def test_slurm_finalization_never_settles_beside_a_diagnostic(tmp_path, monkeypatch, phase):
+    directory, plan = _terminal_slurm_run(tmp_path, monkeypatch, records=2)
+    attempt = plan.attempts[0]
+    failure = AttemptRecord(
+        workflow_id=plan.workflow_id, attempt_id=attempt.attempt_id, step_path=attempt.step_path, bundle_digest=plan.bundle_digest, state="failed", error="duplicate"
+    )
+    diagnostic = write_new(directory / "attempts" / str(attempt.attempt_id) / f"{phase}.json", failure)
+    assert not finalize_submission(directory).complete
+    assert not (directory / "finalization.json").exists()
+    assert inspect_workspace(Path(plan.ownership_workspace)).workflow_id == str(plan.workflow_id)
+
+    diagnostic.unlink()  # the diagnostic alone held it back
+    assert finalize_submission(directory).complete
+    assert inspect_workspace(Path(plan.ownership_workspace)) is None

@@ -44,6 +44,10 @@ class SharedStorageError(RuntimeError):
     """A required shared-storage locking or durability operation failed."""
 
 
+class SharedLockMissingError(SharedStorageError):
+    """A lock that must already exist does not."""
+
+
 T = TypeVar("T")
 
 _FLOCK_FORMAT = "hhqqi4x"
@@ -75,6 +79,30 @@ def ofd_lock(fd: int, lock_type: int, *, blocking: bool = True) -> None:
     command = commands[1] if blocking and lock_type != fcntl.F_UNLCK else commands[0]
     lock = struct.pack(_FLOCK_FORMAT, lock_type, os.SEEK_SET, 0, 0, 0)
     fcntl.fcntl(fd, command, lock)
+
+
+def lock_held(path: Path) -> bool | None:
+    """Whether a process holds the lock file at `path`, shared or exclusive.
+
+    Never waits and never creates the file. None means it cannot be told: the
+    file is missing or cannot be opened for writing, or the filesystem refused
+    the probe. An answer of False is taken by holding the lock for an instant.
+    """
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return None
+    try:
+        try:
+            ofd_lock(fd, fcntl.F_WRLCK, blocking=False)
+        except BlockingIOError:
+            return True
+        ofd_lock(fd, fcntl.F_UNLCK, blocking=False)
+        return False
+    except (OSError, SharedStorageError):
+        return None
+    finally:
+        os.close(fd)
 
 
 def _before_fork() -> None:
@@ -383,11 +411,13 @@ class JsonFileStore:
                     ) from exc
                 time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
-    def _open_and_lock(self, operation: int) -> int | None:
+    def _open_and_lock(self, operation: int, *, create: bool = True) -> int | None:
+        """Open and lock the sidecar. None if it is missing and the lock is
+        shared or `create` is false: then nothing is created."""
         try:
-            if operation == fcntl.LOCK_SH:
+            if operation == fcntl.LOCK_SH or not create:
                 try:
-                    fd = self._register_fd(os.O_RDONLY)
+                    fd = self._register_fd(os.O_RDONLY if operation == fcntl.LOCK_SH else os.O_RDWR)
                 except FileNotFoundError:
                     return None
             else:
@@ -616,19 +646,34 @@ class SharedFileLock:
 
     The ``.lock`` inode is part of the protocol and must never be unlinked.
     Construct a fresh instance for each acquisition.
+
+    ``shared`` holders coexist and exclude only an exclusive one. A shared
+    acquisition never creates the inode: one that is missing is an error,
+    not an empty lock domain. ``create=False`` holds an exclusive one to the
+    same rule, for a caller that may not mistake a lost lock for a free one.
     """
 
-    def __init__(self, identity: Path, *, lock_timeout: float = 60.0):
+    def __init__(self, identity: Path, *, lock_timeout: float = 60.0, shared: bool = False, create: bool = True):
         self._store = JsonFileStore(identity, lock_timeout=lock_timeout)
+        self._operation = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        self._create = create
         self.path = self._store.lock_path
         self._fd: int | None = None
 
     def acquire(self) -> None:
         if self._fd is not None:
             raise SharedStorageError(f"shared lock {self.path} is already held by this instance")
-        fd = self._store._open_and_lock(fcntl.LOCK_EX)
-        assert fd is not None
+        fd = self._store._open_and_lock(self._operation, create=self._create)
+        if fd is None:
+            raise SharedLockMissingError(f"shared lock {self.path} does not exist")
         self._fd = fd
+
+    def fileno(self) -> int:
+        """The held lock's descriptor. A child given it holds the lock too:
+        `release` only closes this process's copy."""
+        if self._fd is None:
+            raise SharedStorageError(f"shared lock {self.path} is not held by this instance")
+        return self._fd
 
     def release(self) -> None:
         if self._fd is None:

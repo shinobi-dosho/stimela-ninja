@@ -1574,7 +1574,7 @@ def show_status(handle_file: str, workdir: str | None) -> None:
     once its finalization is published; until then an UNKNOWN state says
     what is missing.
     """
-    from shinobi.offload.tracking import read_handle
+    from shinobi.offload.tracking import WORKER_ENGINES, read_handle
 
     if not Path(handle_file).is_file():
         handle_file = str(_resolve_run(handle_file, workdir).handle_path)
@@ -1605,7 +1605,7 @@ def show_status(handle_file: str, workdir: str | None) -> None:
                 raise click.ClickException(f"cannot read handle {handle_file!r}: {_printable(exc)}") from None
             for name, state in query_job_states(jobs).items():
                 click.echo(_printable(f"{name}: {state}"))
-        elif engine == "slurm-worker":
+        elif engine in WORKER_ENGINES:
             from shinobi.offload.tracking import probe
 
             state = probe(_resolve_run(handle_file, workdir))

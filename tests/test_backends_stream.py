@@ -10,6 +10,7 @@ import pytest
 
 from shinobi.backends import _stream
 from shinobi.backends._stream import LineBuffer, display_label, elision_marker, run_streaming, set_capture_limits
+from shinobi.storage import SharedFileLock
 
 _ARGV = [
     sys.executable,
@@ -217,6 +218,19 @@ def test_capture_limits_are_process_wide_and_settable():
         assert result.stdout_dropped == 46
     finally:
         set_capture_limits(*original)
+
+
+def test_a_tool_inherits_only_a_registered_descriptor(tmp_path):
+    with SharedFileLock(tmp_path / "held") as lock:
+
+        def inherited() -> bool:
+            code = f"import os; print(any(os.path.exists(p) and os.path.samefile(p, {str(lock.path)!r}) for p in (f'/proc/self/fd/{{fd}}' for fd in os.listdir('/proc/self/fd'))))"
+            return run_streaming([sys.executable, "-c", code], label="t", stream=False).stdout == "True\n"
+
+        assert not inherited()
+        with _stream.children_inherit(lock.fileno()):
+            assert inherited()
+        assert not inherited()
 
 
 def test_negative_capture_limits_clamp_to_zero():

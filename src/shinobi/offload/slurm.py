@@ -835,20 +835,26 @@ def _dataset_worker_plan(
     )
 
 
-def _prepare_worker_slurm(
+def _prepare_worker(
     bundle,
     *,
     submission_root: Path,
-    worker_python: Path | None = None,
-    sbatch_opts: dict[str, str] | None = None,
-    step_sbatch_opts: dict[str, dict[str, str]] | None = None,
+    worker_python: Path | None,
     dataset_storage_qualification: Path | None = None,
+    engine: str,
     staged: list[Path],
-) -> WorkerSlurmWorkflow:
+):
+    """Stage a bundle and plan its step commands, whoever will run them.
+
+    Returns the `CommandGraph` and, as `WorkerSlurmWorkflow` records it, why
+    it may not be executed. Appends the submission directory to `staged` as
+    soon as it exists, for the caller to remove if preparation fails.
+    """
     from shinobi.graph import build_graph
     from shinobi.offload._codec import unpack
     from shinobi.offload.bundle import RecipeBundle, write_new
-    from shinobi.offload.worker import ExecutionPlan, PlannedAttempt, finalizer_argv
+    from shinobi.offload.commands import CommandGraph, CommandStep
+    from shinobi.offload.worker import ExecutionPlan, PlannedAttempt, finalizer_argv, step_argv
     from shinobi.ownership import WorkspaceAccess, ownership_registry, ownership_workspace, scope_declares_writes, scope_requires_ownership
 
     if not isinstance(bundle, RecipeBundle):
@@ -883,14 +889,7 @@ def _prepare_worker_slurm(
     recipe_inputs = unpack(pinned.inputs)
     mutation = MutationOrder(Path(pinned.workspace))
     resolved_outputs: dict[str, dict[str, Any]] = {}
-    options = dict(sbatch_opts or {})
-    options.setdefault("kill-on-invalid-dep", "yes")
-    per_step = step_sbatch_opts or {}
-    unknown_steps = per_step.keys() - {step.name for step in pinned.steps}
-    if unknown_steps:
-        raise OffloadCompileError(f"step-specific sbatch options name unknown steps: {sorted(unknown_steps)}")
-    log_dir = submission_dir / "logs"
-    jobs: list[SlurmJob] = []
+    steps: list[CommandStep] = []
     workflow_accesses: dict[Path, bool] = {}
     generic_workflow_accesses: dict[Path, bool] = {}
     product_candidates: dict[str, dict[str, tuple[str, ...]]] = {}
@@ -899,7 +898,6 @@ def _prepare_worker_slurm(
     order_rank = {index: rank for rank, index in enumerate(topological)}
     for index in topological:
         frozen = pinned.steps[index]
-        attempt = attempts[index]
         scope = frozen.scope.restore()
         known = _static_inputs(
             frozen.name,
@@ -947,30 +945,8 @@ def _prepare_worker_slurm(
                 workflow_accesses[path] = workflow_accesses.get(path, False) or writes
         depends_on = sorted({graph.names[item] for item in graph.deps[index]} | mutation_deps, key=lambda name: order_rank[step_index[name]])
         access_reasons = [reason for parent in depends_on for reason in ((mutation.last_decision.reasons.get(parent, ())) if mutation.last_decision is not None else ())]
-        argv = [
-            "env",
-            f"PYTHONPATH={worker.source}",
-            worker.python,
-            "-m",
-            "shinobi.offload.worker",
-            "run",
-            "--submission",
-            str(submission_dir),
-            "--step",
-            frozen.name,
-            "--attempt-id",
-            str(attempt.attempt_id),
-        ]
-        script = build_sbatch_script(
-            job_name=safe_slurm_name(frozen.name, "step name", error=OffloadCompileError),
-            chdir=pinned.workspace,
-            stdout_path=log_dir / f"{frozen.name}.out",
-            stderr_path=log_dir / f"{frozen.name}.err",
-            sbatch_opts={**sbatch_resource_opts(scope.resources), **options, **per_step.get(frozen.name, {})},
-            argv=argv,
-            error=OffloadCompileError,
-        )
-        jobs.append(SlurmJob(name=frozen.name, script=script, depends_on=depends_on, access_reasons=access_reasons))
+        argv = step_argv(worker, submission_dir, attempts[index])
+        steps.append(CommandStep(name=frozen.name, argv=argv, depends_on=depends_on, access_reasons=access_reasons, resources=scope.resources))
         from shinobi.steps.schema import planned_output_values
 
         resolved_outputs[frozen.name] = planned_output_values(scope, known, workspace=Path(pinned.workspace), unresolved_inputs=unresolved_inputs)
@@ -1019,27 +995,66 @@ def _prepare_worker_slurm(
         dataset_lifecycle=None if fits_route else dataset_lifecycle,
         fits_lifecycle=dataset_lifecycle if fits_route else None,
         product_candidates=product_candidates,
+        engine=engine,
+        dependencies={step.name: step.depends_on for step in steps} if engine == "worker" else {},
     )
     write_new(submission_dir / "execution.json", plan)
-
-    final_argv = finalizer_argv(worker, submission_dir)
-    finalizer = SlurmJob(
-        name="finalize",
-        script=build_sbatch_script(
-            job_name=safe_slurm_name(f"{recipe.name}.finalize", "job name", error=OffloadCompileError),
-            chdir=pinned.workspace,
-            stdout_path=log_dir / "finalize.out",
-            stderr_path=log_dir / "finalize.err",
-            sbatch_opts=options,
-            argv=final_argv,
-            error=OffloadCompileError,
-        ),
-        depends_on=[step.name for step in pinned.steps],
+    graph = CommandGraph(
+        workflow_id=plan.workflow_id,
+        recipe=recipe.name,
+        workspace=pinned.workspace,
+        submission=str(submission_dir),
+        steps=steps,
+        finalizer=CommandStep(name="finalize", argv=finalizer_argv(worker, submission_dir), depends_on=[step.name for step in pinned.steps]),
     )
+    return graph, execution_blocked_reason
+
+
+def _prepare_worker_slurm(
+    bundle,
+    *,
+    submission_root: Path,
+    worker_python: Path | None = None,
+    sbatch_opts: dict[str, str] | None = None,
+    step_sbatch_opts: dict[str, dict[str, str]] | None = None,
+    dataset_storage_qualification: Path | None = None,
+    staged: list[Path],
+) -> WorkerSlurmWorkflow:
+    graph, execution_blocked_reason = _prepare_worker(
+        bundle,
+        submission_root=submission_root,
+        worker_python=worker_python,
+        dataset_storage_qualification=dataset_storage_qualification,
+        engine="slurm-worker",
+        staged=staged,
+    )
+    options = dict(sbatch_opts or {})
+    options.setdefault("kill-on-invalid-dep", "yes")
+    per_step = step_sbatch_opts or {}
+    unknown_steps = per_step.keys() - {step.name for step in graph.steps}
+    if unknown_steps:
+        raise OffloadCompileError(f"step-specific sbatch options name unknown steps: {sorted(unknown_steps)}")
+    submission_dir = Path(graph.submission)
+
+    def job(step, job_name: str, sbatch_opts: dict[str, str]) -> SlurmJob:
+        script = build_sbatch_script(
+            job_name=job_name,
+            chdir=graph.workspace,
+            stdout_path=submission_dir / "logs" / f"{step.name}.out",
+            stderr_path=submission_dir / "logs" / f"{step.name}.err",
+            sbatch_opts=sbatch_opts,
+            argv=list(step.argv),
+            error=OffloadCompileError,
+        )
+        return SlurmJob(name=step.name, script=script, depends_on=list(step.depends_on), access_reasons=list(step.access_reasons))
+
     return WorkerSlurmWorkflow(
         submission_dir=submission_dir,
-        jobs=jobs,
-        finalizer=finalizer,
+        jobs=[
+            job(step, safe_slurm_name(step.name, "step name", error=OffloadCompileError), {**sbatch_resource_opts(step.resources), **options, **per_step.get(step.name, {})})
+            for step in graph.steps
+        ],
+        finalizer=job(graph.finalizer, safe_slurm_name(f"{graph.recipe}.finalize", "job name", error=OffloadCompileError), options),
         execution_blocked_reason=execution_blocked_reason,
     )
 
@@ -1080,45 +1095,31 @@ def prepare_worker_slurm(
         raise
 
 
-def submit_worker_slurm(workflow: WorkerSlurmWorkflow) -> WorkerSlurmHandle:
-    """Submit a worker workflow, durably recording every accepted job id.
+def _claim_submission(directory: Path, *, engine: str):
+    """Take a prepared submission's one-shot claim, publish its pointer and
+    acquire workspace ownership, in that order.
 
-    Before the first `sbatch`, and before workspace ownership is taken, a
-    `WorkerPointer` is published no-replace at
-    `tracking.pointer_path(<workspace>, workflow_id)`, so the submission is
-    discoverable by `ninja runs` even if this process dies part-way. If the
-    pointer cannot be published, or ownership cannot be acquired, the
-    one-shot claim and the pointer are withdrawn and nothing is submitted.
-
-    A later failure before any `sbatch` ran also withdraws both, unless
-    workspace ownership is held by then: the lease is not released here, and
-    the pointer is what leads back to it. Once an `sbatch` has run its
-    outcome may be unknown, so both always stay; one that could not be
-    executed at all (no Slurm on this host) did not run.
-
-    Whenever both are withdrawn the claim goes last: it is what keeps a
-    concurrent retry out until this call has stopped touching the pointer.
+    A failure before ownership is held withdraws the claim and the pointer; a
+    later one keeps both, and the claim file is what tells a caller which it
+    was. Returns the submission, bundle and plan, the claim's path, and a
+    function that withdraws the pointer.
     """
-    if workflow.execution_blocked_reason is not None:
-        raise DatasetLifecycleUnavailableError(workflow.execution_blocked_reason)
     from shinobi.offload.bundle import RecipeBundle, Submission, write_new
     from shinobi.offload.tracking import pointer_path
-    from shinobi.offload.worker import ExecutionPlan, SubmissionClaim, SubmittedFinalizer, SubmittedJob, WorkerHandleRecord, WorkerPointer
+    from shinobi.offload.worker import ExecutionPlan, SubmissionClaim, WorkerPointer
     from shinobi.storage import publish_new_file
 
-    directory = workflow.submission_dir
     submission = Submission.model_validate_json((directory / "submission.json").read_text())
     bundle = RecipeBundle.read(directory / "bundle.json")
     plan = ExecutionPlan.model_validate_json((directory / "execution.json").read_text())
-    recipe_name = bundle.declaration().name
+    if plan.engine != engine:
+        raise OffloadCompileError(f"submission {directory} was prepared for engine {plan.engine!r}, not {engine!r}")
     pointer = pointer_path(bundle.workspace, str(plan.workflow_id))
     if pointer.parent.resolve() == directory.resolve():
         # The pointer would be the submission's own handle.json: a submission
         # root of `<workspace>/.shinobi` itself puts both at one path.
         raise OffloadCompileError(f"submission {directory} is the workflow's pointer directory; use a submission root other than the workspace's .shinobi directory")
-    pointer_record = WorkerPointer(workflow_id=plan.workflow_id, recipe=recipe_name, submission=str(directory.absolute()))
-    (directory / "logs").mkdir(parents=True, exist_ok=True)
-    (directory / "jobs").mkdir(parents=True, exist_ok=True)
+    pointer_record = WorkerPointer(engine=plan.engine, workflow_id=plan.workflow_id, recipe=bundle.declaration().name, submission=str(directory.absolute()))
     claim = directory / "submission-claim.json"
     try:
         write_new(claim, SubmissionClaim(workflow_id=plan.workflow_id, bundle_digest=plan.bundle_digest))
@@ -1157,6 +1158,9 @@ def submit_worker_slurm(workflow: WorkerSlurmWorkflow) -> WorkerSlurmHandle:
             lease = acquire_workspace(
                 Path(plan.ownership_workspace or bundle.workspace),
                 str(plan.workflow_id),
+                # "slurm" for every detached submission: an older Shinobi
+                # sharing the ownership registry refuses a kind it does not
+                # know on every acquisition. The plan's engine tells them apart.
                 kind="slurm",
                 submission=directory,
                 accesses=((Path(access.path), access.writes) for access in plan.accesses),
@@ -1180,6 +1184,37 @@ def submit_worker_slurm(workflow: WorkerSlurmWorkflow) -> WorkerSlurmHandle:
                 if required == lease.owner
                 else "the staged workspace-ownership requirement disagrees with the active owner"
             ) from None
+    return submission, bundle, plan, claim, withdraw_pointer
+
+
+def submit_worker_slurm(workflow: WorkerSlurmWorkflow) -> WorkerSlurmHandle:
+    """Submit a worker workflow, durably recording every accepted job id.
+
+    Before the first `sbatch`, and before workspace ownership is taken, a
+    `WorkerPointer` is published no-replace at
+    `tracking.pointer_path(<workspace>, workflow_id)`, so the submission is
+    discoverable by `ninja runs` even if this process dies part-way. If the
+    pointer cannot be published, or ownership cannot be acquired, the
+    one-shot claim and the pointer are withdrawn and nothing is submitted.
+
+    A later failure before any `sbatch` ran also withdraws both, unless
+    workspace ownership is held by then: the lease is not released here, and
+    the pointer is what leads back to it. Once an `sbatch` has run its
+    outcome may be unknown, so both always stay; one that could not be
+    executed at all (no Slurm on this host) did not run.
+
+    Whenever both are withdrawn the claim goes last: it is what keeps a
+    concurrent retry out until this call has stopped touching the pointer.
+    """
+    if workflow.execution_blocked_reason is not None:
+        raise DatasetLifecycleUnavailableError(workflow.execution_blocked_reason)
+    from shinobi.offload.bundle import write_new
+    from shinobi.offload.worker import SubmittedFinalizer, SubmittedJob, WorkerHandleRecord
+
+    directory = workflow.submission_dir
+    (directory / "logs").mkdir(parents=True, exist_ok=True)
+    (directory / "jobs").mkdir(parents=True, exist_ok=True)
+    submission, bundle, plan, claim, withdraw_pointer = _claim_submission(directory, engine="slurm-worker")
     sbatch_ran = False
 
     def sbatch(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -1256,7 +1291,7 @@ def submit_worker_slurm(workflow: WorkerSlurmWorkflow) -> WorkerSlurmHandle:
     write_new(
         directory / "handle.json",
         WorkerHandleRecord(
-            recipe=recipe_name,
+            recipe=bundle.declaration().name,
             submission=str(directory),
             jobs=job_ids,
             finalizer=finalizer_id,
