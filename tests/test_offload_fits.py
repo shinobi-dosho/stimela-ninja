@@ -21,6 +21,9 @@ from tests._shared_storage import qualified_storage
 from tests._dataset_worker import _record
 from tests._worker import prepare_qualified
 
+# Some of these run ninja in a process of its own.
+pytestmark = pytest.mark.usefixtures("child_home")
+
 fits = pytest.importorskip("astropy.io.fits")
 from tests.test_fits import image  # noqa: E402
 

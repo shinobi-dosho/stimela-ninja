@@ -16,6 +16,9 @@ from shinobi.steps.dispatch import _dispatch
 from tests._dataset_fixtures import ROWS, make_ms, scans
 from tests.test_derived_mutations_live import cab
 
+# Some of these run ninja in a process of its own.
+pytestmark = pytest.mark.usefixtures("child_home")
+
 
 @pytest.mark.parametrize("stage", ["S1", "S2", "S3", "S4", "S5"])
 def test_dispatch_recovers_ms_and_model_after_process_death(tmp_path, monkeypatch, stage):

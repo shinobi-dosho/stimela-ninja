@@ -208,10 +208,12 @@ run. If something could not be stopped, it exits 1 and says which step is
 still running. It names, there or in the log, the pid it started or, if that
 has exited, the rest of its process group, which ``pgrep -g <group>`` lists.
 Once that is gone too, only the step's container can be left, and the message
-says so without naming it: look for it in the runtime's own ``ps``, where
-ninja's containers are named ``shinobi-...``. For a step run in a
-container, a message that names a pid or a process group also says to check
-the runtime.
+gives its name, ``shinobi-...``, to look for in the runtime's own ``ps``. For a
+docker or podman step, a message that names a pid or a process group gives the
+container's name too. A container counts as stopped only when the runtime says
+it is: if ``ps`` fails, ninja keeps asking until the grace period after the
+kill runs out, then reports the container as not confirmed gone. If ``ps``
+hangs, each attempt is given up after 30 seconds, so this can take minutes.
 
 ``ninja cancel`` sends the same SIGTERM to a detached ``--remote`` run, so the
 teardown and the exit statuses are the same (see :ref:`cli-cancel`).
@@ -227,8 +229,11 @@ ever inspect a run by hand: their containers are **not** descendants of the
 client. containerd-shim or conmon owns them, so killing the client (or its
 whole process group) leaves the container running. ninja therefore names
 every container it starts ``shinobi-<random>`` and stops it with
-``<engine> rm -f``. A container left over from something that bypassed this
-is findable and removable directly::
+``<engine> rm -f``, after a ``podman kill`` for podman, whose ``rm -f`` would
+otherwise wait 10 seconds for the tool to stop by itself. A tool in either
+kind of container is therefore killed without a SIGTERM grace period of its
+own. A container left over from something that bypassed this is findable and
+removable directly::
 
     docker rm -f $(docker ps -qf name=shinobi-)
 

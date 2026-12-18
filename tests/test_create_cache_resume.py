@@ -14,6 +14,9 @@ from shinobi.exceptions import DatasetLifecycleUnavailableError
 from shinobi.steps.schema import InputRef, OutputRef
 from tests._dataset_fixtures import make_ms, ms_fixture_tables, scans, set_scans
 
+# Some of these run ninja in a process of its own.
+pytestmark = pytest.mark.usefixtures("child_home")
+
 # Skip before dispatch: a skip raised inside a task becomes a workflow failure.
 ms_fixture_tables()
 

@@ -1,7 +1,18 @@
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
+from shinobi import config
 from shinobi.config import AppConfig, ProvenanceConfig
+
+
+def test_the_hosts_own_config_file_is_never_read():
+    """By a test, that is (see `_no_host_config`): with or without `load()`,
+    which picks the default file itself."""
+    AppConfig.load()
+    for path in (config.DEFAULT_CONFIG_FILE, AppConfig._config_file):
+        assert not path.exists() and not path.is_relative_to(Path.home() / ".shinobi")
 
 
 def test_defaults_when_no_file_or_env(tmp_path, monkeypatch):

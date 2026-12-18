@@ -14,6 +14,9 @@ from shinobi.offload._codec import BundleError
 from shinobi.offload.bundle import RecipeBundle
 from shinobi.offload.mixed import freeze_mixed, plan_mixed, prepare_mixed
 
+# Some of these run ninja in a process of its own.
+pytestmark = pytest.mark.usefixtures("child_home")
+
 SOURCE = """from pathlib import Path
 from pydantic import BaseModel
 from shinobi import Recipe, pystep, SlurmPlacement

@@ -12,6 +12,9 @@ from shinobi.steps.dispatch import _dispatch
 from shinobi.steps.schema import InputRef, OutputRef
 from tests.test_cache import _cab
 
+# Some of these run ninja in a process of its own.
+pytestmark = pytest.mark.usefixtures("child_home")
+
 
 def test_required_cache_exact_hit_and_misses(tmp_path):
     cab, recorder = _cab(tmp_path / "cache")

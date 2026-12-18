@@ -17,6 +17,9 @@ from shinobi.provenance import build_manifest, load_manifest
 from shinobi.results import StepResult
 from shinobi.steps.schema import Scope
 
+# Some of these run ninja in a process of its own.
+pytestmark = pytest.mark.usefixtures("child_home")
+
 
 class Values(BaseModel):
     path: Path

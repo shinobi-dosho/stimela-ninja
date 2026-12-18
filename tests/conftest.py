@@ -66,6 +66,28 @@ def _isolate_runtime_paths(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_host_config(tmp_path_factory, monkeypatch):
+    # The developer's own ~/.shinobi/config.yml must not decide what a test
+    # sees. Both names, because `AppConfig.load()` without a file rebinds the
+    # second to the first; this also undoes the rebinding `load(config_file=)`
+    # leaves behind, which the next test would otherwise inherit.
+    from shinobi import config
+
+    missing = tmp_path_factory.getbasetemp() / "no-host-config" / "config.yml"
+    monkeypatch.setattr(config, "DEFAULT_CONFIG_FILE", missing)
+    monkeypatch.setattr(config.AppConfig, "_config_file", missing)
+
+
+@pytest.fixture
+def child_home(tmp_path_factory, monkeypatch):
+    # `_no_host_config` for a test that runs ninja in a process of its own,
+    # which no monkeypatch reaches. Not autouse: a live container test needs
+    # the real home, where podman keeps its images and apptainer its cache.
+    # CI puts an unreadable config in the real one, so forgetting this fails.
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+
+
+@pytest.fixture(autouse=True)
 def _offline_digest_resolution(monkeypatch):
     # Image-digest resolution shells out to a registry/daemon. Neutralize all
     # resolvers by default so the suite never touches the network (steps run

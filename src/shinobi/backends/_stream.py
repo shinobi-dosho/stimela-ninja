@@ -161,10 +161,16 @@ class RuntimeStop:
     window is wide enough to leak a real container. `running()` is what turns
     "we asked" into "it is gone", and it is why `stop()` is retried rather
     than called once.
+
+    `running()` must raise when it could not find out, never guess: `False`
+    is taken as confirmation, and the workspace is deleted on the strength of
+    it. `container` is the name to look for in the runtime, for the message
+    about a container that could not be confirmed gone.
     """
 
     stop: Callable[[], None]
     running: Callable[[], bool]
+    container: str | None = None
 
 
 @dataclass
@@ -198,6 +204,9 @@ class _Child:
     # When the child was first sent SIGTERM, which starts its one grace period
     # (see `_send_term`); None until then.
     term_sent_at: float | None = field(init=False, default=None)
+    # Whether the log already says the runtime could not be asked about the
+    # container. `_stopped` is polled, and would repeat it at every look.
+    told_cannot_ask: bool = field(init=False, default=False)
 
     def __post_init__(self) -> None:
         self.pgid = _pgid_of(self.proc)
@@ -472,7 +481,10 @@ def _stopped(child: _Child, *, throttle: bool = False) -> bool:
     if child.runtime_stop is not None:
         try:
             return not child.runtime_stop.running()
-        except Exception:  # cannot ask -> cannot claim it stopped
+        except Exception as exc:  # cannot ask -> cannot claim it stopped
+            if not child.told_cannot_ask:
+                child.told_cannot_ask = True
+                logger.warning("teardown: could not ask the runtime whether %s's container is gone: %s", child.label, exc)
             return False
     return True
 
@@ -647,18 +659,20 @@ def _left_running(child: _Child) -> tuple[str, str]:
     process group or, once that is gone too, a container the runtime has not
     confirmed gone -- which no pid of ours leads to. Not confirmed, rather
     than reported running: `_stopped` counts a runtime it could not ask (a
-    hung daemon timing out `ps`, say) as not stopped.
+    hung daemon timing out `ps`, or a `ps` that fails) as not stopped.
 
     Both halves come from one look at the child: a worker polling it may mark
     its group gone at any moment, and a message assembled from two looks
     could name the group yet drop the runtime.
     """
     reaped, group_gone, in_a_container = child.proc.returncode is not None, child.pgid is None or child.group_gone, child.runtime_stop is not None
-    runtime_too = " and your container runtime" if in_a_container else ""
+    name = child.runtime_stop.container if in_a_container else None
+    runtime_too = (" and your container runtime" + (f" for {name}" if name else "")) if in_a_container else ""
     if reaped and not group_gone:
         return f"process group {child.pgid}, whose leader has exited", f"`pgrep -g {child.pgid}`{runtime_too}"
     if reaped and in_a_container:
-        return "its container, which the runtime has not confirmed gone", "your container runtime's `ps`"
+        container = f"its container {name}" if name else "its container"
+        return f"{container}, which the runtime has not confirmed gone", "your container runtime's `ps`"
     return f"pid {child.proc.pid}", f"`ps -p {child.proc.pid}`{runtime_too}"
 
 
