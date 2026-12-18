@@ -6,11 +6,19 @@ and pystep code is imported only from the source snapshot staged beside it.
 Strict dataset leaves additionally re-resolve the frozen shared-storage plan,
 observe and recover on the compute node, and embed terminal lifecycle evidence
 in the immutable attempt record before ownership can be released.
+
+The plan's `engine` says who starts the steps. For ``slurm-worker`` the
+scheduler's records are the evidence that they have stopped. For ``worker``
+another engine runs exported commands (`shinobi.offload.commands`) and the
+evidence is `run_lock`: every step command, and the tool it starts, holds it
+shared while it runs, and the finalizer settles the run only while holding it
+exclusively.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import logging
 import os
@@ -29,6 +37,8 @@ from uuid import UUID, uuid5
 from pydantic import Field, model_serializer, model_validator
 
 from shinobi import __version__
+from shinobi.backends._stream import TeardownIncomplete, children_inherit, install_signal_handlers
+from shinobi.backends.container import _DOCKER_LIKE
 from shinobi.backends.slurm_script import SLURM_ACTIVE_STATES, SLURM_FAILED_STATES, is_slurm_job_id, safe_slurm_name, slurm_state_name
 from shinobi.cache import ExecutionIdentity, get_cache_manifest, resolve_input_keys
 from shinobi.config import AppConfig
@@ -44,14 +54,14 @@ from shinobi.fits_access import ResolvedFITSAccess
 from shinobi.fits_lifecycle import FITSBackendCapability, FITSSnapshot, worker_fits_backend_capability
 from shinobi.dataset_lifecycle import DatasetLifecycleSnapshot
 from shinobi.offload._codec import BundleError, WireModel, unpack
-from shinobi.offload.bundle import RecipeBundle, Submission, write_new
+from shinobi.offload.bundle import FrozenStep, RecipeBundle, Submission, write_new
 from shinobi.offload.code import source_tree_digest
 from shinobi.offload.records import AttemptRecord, attempt_record_version, lifecycle_fields
 from shinobi.ownership import WorkspaceAccess
 from shinobi.provenance import RunManifest, build_manifest
 from shinobi.results import StepResult
 from shinobi.snapshots import faults, mutation_paths, reconcile
-from shinobi.storage import SharedFileLock, read_regular_file
+from shinobi.storage import SharedFileLock, SharedStorageError, lock_held, read_regular_file
 from shinobi.steps.dispatch import _dispatch, _prepare_inputs
 from shinobi.steps.loops import passthrough_result, should_skip
 from shinobi.steps.pyfunc import PystepCallable, _make_adapter
@@ -177,6 +187,11 @@ class FITSWorkerPlan(DatasetWorkerPlan):
     steps: tuple[FITSStepPlan, ...]
 
 
+# Who starts a submission's step commands: the compiled Slurm jobs, or an
+# engine given the exported commands.
+WorkerEngine = Literal["slurm-worker", "worker"]
+
+
 class ExecutionPlan(WireModel):
     schema_version: Literal[1, 2, 3] = 1
     workflow_id: UUID
@@ -191,6 +206,10 @@ class ExecutionPlan(WireModel):
     dataset_lifecycle: DatasetWorkerPlan | None = None
     fits_lifecycle: FITSWorkerPlan | None = None
     product_candidates: dict[str, dict[str, tuple[str, ...]]] = Field(default_factory=dict)
+    engine: WorkerEngine = "slurm-worker"
+    # Each step's predecessors, inferred ones included, for the step command
+    # to check. Slurm enforces them itself, so its plans record none.
+    dependencies: dict[str, tuple[str, ...]] = Field(default_factory=dict)
 
     @model_serializer(mode="wrap")
     def _omit_empty_product_candidates(self, serializer):
@@ -199,7 +218,23 @@ class ExecutionPlan(WireModel):
             data.pop("fits_lifecycle", None)
         if not self.product_candidates:
             data.pop("product_candidates", None)
+        if self.engine == "slurm-worker":
+            data.pop("engine", None)
+            data.pop("dependencies", None)
         return data
+
+    @model_validator(mode="after")
+    def _engine_contract(self) -> "ExecutionPlan":
+        if self.engine == "slurm-worker":
+            if self.dependencies:
+                raise BundleError("a Slurm execution plan leaves its dependencies to the scheduler")
+            return self
+        if self.lifecycle is not None:
+            raise BundleError("a dataset worker lifecycle requires the Slurm worker route")
+        planned = {attempt.step_path for attempt in self.attempts}
+        if self.dependencies.keys() != planned or any(not planned.issuperset(parents) or step in parents for step, parents in self.dependencies.items()):
+            raise BundleError("execution-plan dependencies disagree with its planned steps")
+        return self
 
     @model_validator(mode="after")
     def _dataset_contract(self) -> "ExecutionPlan":
@@ -268,8 +303,8 @@ class WorkerHandleRecord(WireModel):
 class WorkerPointer(WireModel):
     """The discoverable pointer to a worker submission, published at
     `tracking.pointer_path(<workspace>, workflow_id)` before the first
-    `sbatch`, so `ninja runs` lists the submission even if the submitter
-    dies part-way.
+    `sbatch`, or before exported commands are returned, so `ninja runs` lists
+    the submission even if the submitter dies part-way.
 
     It names the submission and nothing more: state always comes from the
     submission's own records (`worker_status`). `jobs` is always empty; it
@@ -278,7 +313,7 @@ class WorkerPointer(WireModel):
     """
 
     schema_version: Literal[1] = 1
-    engine: Literal["slurm-worker"] = "slurm-worker"
+    engine: WorkerEngine = "slurm-worker"
     workflow_id: UUID
     recipe: str
     submission: str
@@ -294,13 +329,24 @@ class WorkerPointer(WireModel):
         return self
 
 
+def _worker_argv(worker: WorkerEnvironment, command: str, submission_dir: Path) -> list[str]:
+    return ["env", f"PYTHONPATH={worker.source}", worker.python, "-m", "shinobi.offload.worker", command, "--submission", str(submission_dir)]
+
+
+def step_argv(worker: WorkerEnvironment, submission_dir: Path, attempt: PlannedAttempt) -> list[str]:
+    """The exec-form argv that executes one planned step with the staged
+    worker: what a compiled Slurm job runs, and what another engine is given.
+    """
+    return [*_worker_argv(worker, "run", submission_dir), "--step", attempt.step_path, "--attempt-id", str(attempt.attempt_id)]
+
+
 def finalizer_argv(worker: WorkerEnvironment, submission_dir: Path) -> list[str]:
     """The exec-form argv that finalizes `submission_dir` with its staged
     worker: the command the detached finalizer job runs, and the one
     `worker_status` suggests when no finalization has been published. One
     definition, so the two cannot drift.
     """
-    return ["env", f"PYTHONPATH={worker.source}", worker.python, "-m", "shinobi.offload.worker", "finalize", "--submission", str(submission_dir)]
+    return _worker_argv(worker, "finalize", submission_dir)
 
 
 def checked_job_records(jobs: Iterable[SubmittedJob], *, workflow_id: UUID, bundle_digest: str, attempts: Iterable[PlannedAttempt]) -> dict[str, SubmittedJob]:
@@ -426,8 +472,68 @@ def _record_path(submission_dir: Path, attempt_id: UUID, phase: str = "final") -
     return submission_dir / "attempts" / str(attempt_id) / f"{phase}.json"
 
 
+def _read_record(submission_dir: Path, plan: ExecutionPlan, planned: PlannedAttempt, phase: str = "final") -> AttemptRecord:
+    return AttemptRecord.read(
+        _record_path(submission_dir, planned.attempt_id, phase),
+        workflow_id=plan.workflow_id,
+        attempt_id=planned.attempt_id,
+        step_path=planned.step_path,
+        bundle_digest=plan.bundle_digest,
+    )
+
+
+def _entries(submission_dir: Path, *below: str) -> set[str]:
+    """The names in a directory of a submission, empty if it does not exist.
+
+    Lists every directory from the submission down, where `exists()` would do
+    locally: an NFS client may answer that from a cached failed lookup and miss
+    a record another node has just published, or the directory holding it.
+    Opening a directory makes the client revalidate it.
+    """
+    directory, names = submission_dir, set(os.listdir(submission_dir))
+    for name in below:
+        if name not in names:
+            return set()
+        directory /= name
+        names = set(os.listdir(directory))
+    return names
+
+
+def _final_record(submission_dir: Path, plan: ExecutionPlan, planned: PlannedAttempt) -> AttemptRecord | None:
+    """A planned attempt's terminal record, or None if it has none."""
+    if "final.json" not in _entries(submission_dir, "attempts", str(planned.attempt_id)):
+        return None
+    return _read_record(submission_dir, plan, planned)
+
+
+def _reached_phase(submission_dir: Path, planned: PlannedAttempt) -> str | None:
+    """The strongest record of an externally run step, None if it has none.
+
+    A duplicate's `requeue.json` does not count: it sits beside the original's
+    `started.json`, and the run lock shows whether either is alive.
+    """
+    recorded = _entries(submission_dir, "attempts", str(planned.attempt_id))
+    return next((phase for phase in ("final", "publication-error", "started") if f"{phase}.json" in recorded), None)
+
+
+def _runs_in_daemon_container(frozen: FrozenStep) -> bool:
+    """Whether a step's tool is a Docker or Podman container: no descendant of
+    the step command, so neither its signals nor the run lock reach it.
+    """
+    return frozen.image_digest is not None and frozen.backend in _DOCKER_LIKE
+
+
 def _dataset_record_path(submission_dir: Path, attempt_id: UUID) -> Path:
     return submission_dir / "attempts" / str(attempt_id) / "dataset-lifecycle.json"
+
+
+def run_lock(submission_dir: Path, **options) -> SharedFileLock:
+    """The lock that tells whether an externally run submission has a live
+    step command, or tool of one. The kernel drops a hold when the last process
+    sharing it ends, however it ends, so nobody has to promise that the engine
+    has stopped.
+    """
+    return SharedFileLock(submission_dir / "run", **options)
 
 
 def _require_exact_owner(submission_dir: Path, plan: ExecutionPlan):
@@ -904,6 +1010,8 @@ def execute_step(submission_dir: Path, step_path: str, attempt_id: UUID) -> int:
     planned = plan.attempt(step_path)
     if planned.attempt_id != attempt_id:
         raise BundleError(f"attempt id for {step_path!r} does not match the execution plan")
+    if plan.engine == "worker":
+        return _execute_external_step(submission_dir, submission, bundle, plan, planned)
     attempt_id = _invocation_attempt(submission_dir, planned)
     if plan.lifecycle is None:
         return _execute_step_invocation(submission_dir, step_path, attempt_id, submission, bundle, plan, planned)
@@ -915,6 +1023,54 @@ def execute_step(submission_dir: Path, step_path: str, attempt_id: UUID) -> int:
     invocation_lock = submission_dir / "attempts" / str(planned.attempt_id) / "invocation"
     with SharedFileLock(invocation_lock):
         return _execute_step_invocation(submission_dir, step_path, attempt_id, submission, bundle, plan, planned)
+
+
+def _execute_external_step(submission_dir: Path, submission: Submission, bundle: RecipeBundle, plan: ExecutionPlan, planned: PlannedAttempt) -> int:
+    """Execute a step another engine started, at most once per submission.
+
+    The run lock is held until the step is over, and everything is decided
+    under it: once the finalizer has held it exclusively the run is closed,
+    and `finalization.json` refuses this step for good. The tool inherits it,
+    and so keeps it when this process is killed. The invocation lock excludes a
+    simultaneous copy of this command and is not inherited. A refusal records
+    nothing, so a step started before its predecessors committed can still
+    run later. Slurm's requeue generation is ignored: a surrounding
+    allocation's says nothing about this step.
+    """
+    step, attempt_id = planned.step_path, planned.attempt_id
+    with contextlib.ExitStack() as held:
+        try:
+            lock = held.enter_context(run_lock(submission_dir, shared=True))
+            held.enter_context(SharedFileLock(submission_dir / "attempts" / str(attempt_id) / "invocation", lock_timeout=0))
+        except SharedStorageError as exc:
+            logger.error("step %r was not run: another copy of its command is running, or the run is being finalized or cannot be locked: %s", step, exc)
+            return 1
+        record = _final_record(submission_dir, plan, planned)
+        if record is not None:
+            logger.warning("step %r already has a %s result; it was not run again", step, record.state)
+            return 0 if record.committed else 1
+        if "finalization.json" in _entries(submission_dir):
+            refusal = "the run has been finalized"
+        elif "started.json" in _entries(submission_dir, "attempts", str(attempt_id)):
+            refusal = "it was already started; finalize this run and export the recipe again to retry it"
+        else:
+            parents = {name: _final_record(submission_dir, plan, plan.attempt(name)) for name in plan.dependencies[step]}
+            waiting = [name for name, parent in parents.items() if parent is None or not parent.committed]
+            refusal = f"it must follow {', '.join(waiting)}, which has no committed result" if waiting else None
+        if refusal is None:
+            try:
+                _require_exact_owner(submission_dir, plan)
+            except Exception as exc:  # noqa: BLE001 -- whatever the reason, the claim is not shown to be held
+                refusal = f"its workspace claim is not confirmed: {exc}"
+        if refusal is not None:
+            logger.error("step %r was not run: %s", step, refusal)
+            return 1
+        with children_inherit(lock.fileno()):
+            code = _execute_step_invocation(submission_dir, step, attempt_id, submission, bundle, plan, planned)
+        phase = _reached_phase(submission_dir, planned)
+        if code and phase in ("final", "publication-error"):
+            logger.error("step %r failed; see its record %s", step, _record_path(submission_dir, attempt_id, phase))
+        return code
 
 
 def _execute_step_invocation(
@@ -1215,6 +1371,11 @@ def _execute_step_invocation(
             # failure or make Slurm discard successful dependants.
             logger.exception("step %s raised after its terminal result committed; preserving the committed result", step_path)
             return 0
+        if plan.engine == "worker" and isinstance(exc, TeardownIncomplete) and _runs_in_daemon_container(frozen):
+            # `started.json` without a terminal record is what keeps the
+            # finalizer from settling over a container nothing else shows.
+            logger.error("step %s: its container may still be running, so no result is recorded: %s", step_path, exc)
+            return 1
         if dataset_runtime is not None:
             try:
                 dataset_runtime.fail(exc)
@@ -1427,18 +1588,32 @@ def _settle_dataset_submission(
     return safe
 
 
+def _published_finalization(submission_dir: Path, plan: ExecutionPlan) -> Finalization | None:
+    """The canonical finalization, if one has been published."""
+    path = submission_dir / "finalization.json"
+    if not path.exists():
+        return None
+    existing = Finalization.model_validate_json(path.read_text())
+    if (existing.workflow_id, existing.bundle_digest) != (plan.workflow_id, plan.bundle_digest):
+        raise BundleError("finalization record has the wrong workflow identity")
+    if existing.manifest is not None:
+        RunManifest.model_validate_json((submission_dir / existing.manifest).read_text())
+    return existing
+
+
 def finalize_submission(submission_dir: Path) -> Finalization:
-    """Reconstruct ordered status and, for a complete success, a run manifest."""
+    """Reconstruct ordered status and, for a complete success, a run manifest.
+
+    The result is canonical once `finalization.json` exists, and only an
+    observation until then.
+    """
     submission_dir = submission_dir.resolve()
     submission, bundle, plan = _load(submission_dir)
-    finalization_path = submission_dir / "finalization.json"
-    if finalization_path.exists():
-        existing = Finalization.model_validate_json(finalization_path.read_text())
-        if (existing.workflow_id, existing.bundle_digest) != (submission.workflow_id, bundle.digest):
-            raise BundleError("finalization record has the wrong workflow identity")
-        if existing.manifest is not None:
-            RunManifest.model_validate_json((submission_dir / existing.manifest).read_text())
+    existing = _published_finalization(submission_dir, plan)
+    if existing is not None:
         return existing
+    if plan.engine == "worker":
+        return _finalize_external(submission_dir, bundle, plan)
     from shinobi.offload.slurm import status_slurm
 
     jobs: dict[str, SubmittedJob] = {}
@@ -1518,8 +1693,110 @@ def finalize_submission(submission_dir: Path) -> Finalization:
             )
         )
 
+    return _publish_finalization(submission_dir, bundle, plan, tuple(finalized), results, complete=all_committed and settled, settled=settled)
+
+
+# How long the finalizer waits for the run lock: enough to outlast a status
+# probe, which holds it for an instant, not to wait for a step.
+_RUN_LOCK_WAIT = 5.0
+
+
+def _finalize_external(submission_dir: Path, bundle: RecipeBundle, plan: ExecutionPlan) -> Finalization:
+    """Settle a submission whose steps another engine ran.
+
+    Holding the run lock exclusively proves that no step command is alive,
+    and publishing `finalization.json` under it stops any from starting.
+    """
+    lock = run_lock(submission_dir, lock_timeout=_RUN_LOCK_WAIT)
+    if not lock.path.is_file():
+        # Acquiring would create a new inode, which excludes nobody who
+        # holds the lost one.
+        raise BundleError(f"{lock.path} is missing, so nothing can show that this run's step commands have ended")
+    try:
+        lock.acquire()
+    except SharedStorageError as exc:
+        logger.error(
+            "workflow %s was not settled: a step command, or a process it started, is still running, or the run lock cannot be checked (%s). "
+            "Nothing was changed; run this command again once they have all ended",
+            plan.workflow_id,
+            exc,
+        )
+        return _external_observation(submission_dir, bundle, plan)
+    try:
+        existing = _published_finalization(submission_dir, plan)
+        if existing is not None:
+            return existing
+        adrift = [frozen.name for frozen in bundle.steps if _runs_in_daemon_container(frozen) and _reached_phase(submission_dir, plan.attempt(frozen.name)) == "started"]
+        if adrift and plan.ownership_required:
+            from shinobi.ownership import inspect_workspace
+
+            workspace = plan.ownership_workspace or bundle.workspace
+            if inspect_workspace(Path(workspace), str(plan.workflow_id)) is not None:
+                logger.error(
+                    "workflow %s was not settled: step(s) %s were interrupted, and their container may still be running on the node that ran them. "
+                    "Nothing was changed; check there that it is gone, run `%s`, then run this command again",
+                    plan.workflow_id,
+                    ", ".join(adrift),
+                    _force_release_command(workspace, plan.workflow_id),
+                )
+                return _external_observation(submission_dir, bundle, plan)
+        steps, results = _external_steps(submission_dir, bundle, plan, quiescent=True)
+        return _publish_finalization(submission_dir, bundle, plan, steps, results, complete=len(results) == len(steps), settled=True)
+    finally:
+        lock.release()
+
+
+def _external_observation(submission_dir: Path, bundle: RecipeBundle, plan: ExecutionPlan) -> Finalization:
+    """What an unsettled submission shows so far; never published."""
+    steps, _results = _external_steps(submission_dir, bundle, plan, quiescent=False)
+    return Finalization(workflow_id=plan.workflow_id, bundle_digest=plan.bundle_digest, complete=False, steps=steps)
+
+
+def _external_steps(submission_dir: Path, bundle: RecipeBundle, plan: ExecutionPlan, *, quiescent: bool) -> tuple[tuple[FinalizedStep, ...], dict[str, StepResult]]:
+    """Each step's state from its own records, and the committed results.
+
+    `quiescent` says that the caller holds the run lock exclusively: then a
+    step without a terminal record was interrupted or will never start.
+    """
+    steps: list[FinalizedStep] = []
+    results: dict[str, StepResult] = {}
+    for frozen in bundle.steps:
+        planned = plan.attempt(frozen.name)
+        phase = _reached_phase(submission_dir, planned)
+        if phase in ("final", "publication-error"):
+            record = _read_record(submission_dir, plan, planned, phase)
+            state = record.state
+            if record.committed:
+                results[frozen.name] = record.result(frozen.scope.restore())
+        elif phase == "started":
+            state = "unknown" if quiescent else "running"
+        else:
+            state = "cancelled" if quiescent else "unknown"
+        steps.append(
+            FinalizedStep(
+                step_path=frozen.name,
+                attempt_id=planned.attempt_id,
+                state=state,
+                record=str(_record_path(submission_dir, planned.attempt_id, phase).relative_to(submission_dir)) if phase is not None else None,
+            )
+        )
+    return tuple(steps), results
+
+
+def _publish_finalization(
+    submission_dir: Path,
+    bundle: RecipeBundle,
+    plan: ExecutionPlan,
+    finalized: tuple[FinalizedStep, ...],
+    results: Mapping[str, StepResult],
+    *,
+    complete: bool,
+    settled: bool,
+) -> Finalization:
+    """Write the manifest of a complete run and, once settled, release
+    workspace ownership and publish the canonical finalization."""
     manifest_name = None
-    if all_committed and settled:
+    if complete:
         recipe = bundle.declaration()
         from shinobi.products import resolve_reference
 
@@ -1530,17 +1807,17 @@ def finalize_submission(submission_dir: Path) -> Finalization:
             inputs=recipe.inputs_model(**unpack(bundle.inputs)),
             outputs=recipe.outputs_model(**output_values),
             kind="recipe",
-            backend="slurm-worker",
+            backend=plan.engine,
             sub_results={step.name: results[step.name] for step in bundle.steps},
         )
-        manifest = build_manifest(root, backend="slurm-worker")
+        manifest = build_manifest(root, backend=plan.engine)
         manifest_path = submission_dir / "manifest.json"
         # ``generated_at`` is publication time, not run identity. Independent
         # finalizers reconstruct identical run content at different instants;
         # whichever atomically publishes first supplies the canonical time.
         _write_or_read(manifest_path, manifest, compare_exclude=frozenset({"generated_at"}))
         manifest_name = manifest_path.name
-    finalization = Finalization(workflow_id=submission.workflow_id, bundle_digest=bundle.digest, complete=all_committed and settled, steps=tuple(finalized), manifest=manifest_name)
+    finalization = Finalization(workflow_id=plan.workflow_id, bundle_digest=plan.bundle_digest, complete=complete, steps=finalized, manifest=manifest_name)
     # An early status observation is deliberately not canonical: scheduler
     # state changes and an absent final record may appear moments later. Once
     # every attempt is terminal, persist exactly one stable reconstruction.
@@ -1554,7 +1831,7 @@ def finalize_submission(submission_dir: Path) -> Finalization:
                 release_workspace(ownership_workspace, str(plan.workflow_id))
             elif owner is not None:
                 logger.warning("not releasing workspace ownership held by newer workflow %s", owner.workflow_id)
-        _write_or_read(finalization_path, finalization)
+        _write_or_read(submission_dir / "finalization.json", finalization)
     return finalization
 
 
@@ -1616,6 +1893,10 @@ def _status_identity(handle: Mapping[str, Any], workflow_id: str | None) -> tupl
     return directory, submission, plan
 
 
+def _force_release_command(workspace: str, workflow_id: UUID) -> str:
+    return f"ninja workspace release --workdir {shlex.quote(workspace)} --workflow-id {workflow_id} --force"
+
+
 def worker_status(handle: Mapping[str, Any], *, workflow_id: str | None = None) -> RunState:
     """What became of a worker submission, observed and never acted on.
 
@@ -1628,8 +1909,13 @@ def worker_status(handle: Mapping[str, Any], *, workflow_id: str | None = None) 
     saying what is missing -- a part-way submission, a job with no terminal
     state in accounting, or a finalization nobody has published.
 
-    Reads only `submission.json`, `execution.json`, `jobs/*.json`,
-    `finalizer-job.json` and `finalization.json`; never the bundle, and
+    For a plan another engine runs there are no jobs to query: it is
+    `RUNNING` while a step command, or its tool, holds the run lock, and
+    otherwise `UNKNOWN` with each step's progress and the finalize command.
+
+    Reads only `submission.json`, `execution.json` and `finalization.json`,
+    then `jobs/*.json` and `finalizer-job.json`, or for a plan another engine
+    runs which attempt records exist and the run lock; never the bundle, and
     never finalizes, releases ownership or writes anything. A record that
     does not belong to this workflow, will not parse, is not a regular file
     or may not be read by this user is `UNKNOWN` with the reason. Only an
@@ -1656,6 +1942,8 @@ def worker_status(handle: Mapping[str, Any], *, workflow_id: str | None = None) 
                 detail=", ".join(f"{step.step_path}={step.state}" for step in final.steps),
                 finished_at=info.st_mtime,
             )
+        if plan.engine == "worker":
+            return _external_status(directory, plan)
         jobs = checked_job_records(
             (SubmittedJob.model_validate_json(_status_record(path)[0]) for path in _job_record_paths(directory)),
             workflow_id=submission.workflow_id,
@@ -1702,16 +1990,32 @@ def worker_status(handle: Mapping[str, Any], *, workflow_id: str | None = None) 
             "squeue/sacct and cancel any that remain"
         )
         if plan.ownership_required:
-            workdir = shlex.quote(plan.ownership_workspace or str(directory))
+            workspace = plan.ownership_workspace or str(directory)
             hint += (
-                f", then `ninja workspace inspect --workdir {workdir} --workflow-id {submission.workflow_id}` and, once nothing is left running, "
-                f"`ninja workspace release --workdir {workdir} --workflow-id {submission.workflow_id} --force`"
+                f", then `ninja workspace inspect --workdir {shlex.quote(workspace)} --workflow-id {submission.workflow_id}` and, once nothing is left running, "
+                f"`{_force_release_command(workspace, submission.workflow_id)}`"
             )
     elif unsettled:
         hint = f"Slurm reports no recognised terminal state for {', '.join(unsettled)}; accounting must report one for every step before finalizing"
     else:
         hint = f"finalization.json not published; run: {shlex.join(finalizer_argv(plan.worker, directory))}"
     return RunState(UNKNOWN, detail=f"{detail}; {hint}")
+
+
+def _external_status(directory: Path, plan: ExecutionPlan) -> RunState:
+    """The unfinalized state of a submission another engine runs, from its
+    attempt records and run lock; there is no scheduler to ask.
+    """
+    from shinobi.offload.tracking import RUNNING, UNKNOWN, RunState
+
+    progress = {"final": "finished", "publication-error": "failed", "started": "started", None: "not started"}
+    detail = ", ".join(f"{attempt.step_path}={progress[_reached_phase(directory, attempt)]}" for attempt in plan.attempts)
+    held = lock_held(run_lock(directory).path)
+    if held:
+        return RunState(RUNNING, detail=detail)
+    running = "no step command is running" if held is False else "the run lock cannot be checked"
+    command = shlex.join(finalizer_argv(plan.worker, directory))
+    return RunState(UNKNOWN, detail=f"{detail}; {running}; finalization.json not published; once the engine will start no more steps, run: {command}")
 
 
 def follow_worker(
@@ -1739,6 +2043,8 @@ def follow_worker(
         directory, _submission, plan = _status_identity(handle, workflow_id)
     except (OSError, ValueError) as exc:
         raise BackendError(f"cannot follow worker submission: {exc}") from None
+    if plan.engine == "worker":
+        raise BackendError(f"this run has no log files: each step's output is in its record, {directory}/attempts/<attempt-id>/final.json")
     logs = directory / "logs"
     names: list[str] = []
     for attempt in plan.attempts:
@@ -1770,6 +2076,12 @@ def main(argv: list[str] | None = None) -> int:
     final.add_argument("--submission", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "run":
+        plan = ExecutionPlan.model_validate_json((args.submission / "execution.json").read_text())
+        if plan.engine == "worker":
+            # The tool has its own session, so an engine that cancels this
+            # command would leave it running and the run open. Slurm kills
+            # everything in a job itself.
+            install_signal_handlers()
         return execute_step(args.submission, args.step, args.attempt_id)
     finalized = finalize_submission(args.submission)
     return 0 if finalized.complete else 1

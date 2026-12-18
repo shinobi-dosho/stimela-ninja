@@ -518,7 +518,10 @@ What it prints depends on the route:
   a hint saying what is missing: jobs the submitter never recorded, a job for
   which Slurm reports no recognised terminal state, or the exact finalize
   command to run. Another user's worker submission is ``UNKNOWN`` because its
-  records are readable only by their owner.
+  records are readable only by their owner. A submission whose steps another
+  engine runs (:ref:`offload-commands`) has no jobs to query: it is ``RUNNING``
+  while a step command is, and otherwise ``UNKNOWN`` with each step's progress
+  and the finalize command, to be run once the engine will start no more steps.
 
 ``ninja status`` only observes: it never finalizes a submission, releases
 workspace ownership or writes anything. A worker submission from before
@@ -622,7 +625,9 @@ everything under its ``logs/``. Files that appear while following are shown
 from their first line. Because a brief scheduler outage or slow accounting
 also reads as ``UNKNOWN``, following one of these submissions ends on that
 state only once it has lasted about half a minute, and goes on for as long as
-the scheduler cannot be reached at all. A plain ``compile --submit`` workflow has no single log to follow
+the scheduler cannot be reached at all. A submission whose steps another
+engine runs has no logs there: each tool's output is in its step's record,
+``attempts/<attempt-id>/final.json`` under the submission. A plain ``compile --submit`` workflow has no single log to follow
 -- its output is per-job, under its launch directory -- so ``ninja logs``
 reports that rather than guessing. ``ninja runs`` still tracks it.
 

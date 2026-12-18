@@ -7,7 +7,9 @@ a *sibling* of the live executor in
 and only accepts recipes that pass `shinobi.graph.check_offloadable`.
 
 v1 targets Slurm dependency chains (`sbatch --dependency=afterok`). Argo
-and HyperQueue are documented future targets, not built.
+and HyperQueue are documented future targets, not built. Any other engine can
+run a recipe's frozen worker DAG from `export_command_graph`, which returns it
+as step commands with their dependencies.
 
 `shinobi.offload.ssh` is a simpler sibling: no DAG compilation, just
 "rsync the target file + its cab deps, SSH in, launch `ninja run`
@@ -16,6 +18,7 @@ detached" for `ninja run TARGET --remote user@host:/path`.
 
 from __future__ import annotations
 
+from shinobi.offload.commands import CommandGraph, CommandStep, export_command_graph
 from shinobi.offload.slurm import (
     OffloadCompileError,
     SlurmJob,
@@ -59,6 +62,8 @@ from shinobi.offload.ssh import (
 __all__ = [
     "AmbiguousLaunchError",
     "CancelResult",
+    "CommandGraph",
+    "CommandStep",
     "Launch",
     "OffloadCompileError",
     "RemoteHandle",
@@ -73,6 +78,7 @@ __all__ = [
     "cancel_ssh",
     "compile_slurm",
     "discover",
+    "export_command_graph",
     "find",
     "find_cab_deps",
     "follow",

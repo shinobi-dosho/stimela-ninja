@@ -18,7 +18,7 @@ import shinobi.storage as storage
 from shinobi.cache import CacheManifest
 from shinobi.results import StepResult
 from shinobi.snapshots import Chain, ChainJournal
-from shinobi.storage import JsonFileStore, SharedStorageError, ofd_lock
+from shinobi.storage import JsonFileStore, SharedFileLock, SharedStorageError, lock_held, ofd_lock
 
 
 class _NoInputs(BaseModel):
@@ -393,6 +393,26 @@ def test_lock_wait_has_a_finite_timeout(tmp_path):
     finally:
         release.set()
         thread.join(timeout=10)
+
+
+def test_shared_holders_coexist_and_exclude_only_an_exclusive_one(tmp_path):
+    identity = tmp_path / "run"
+    with pytest.raises(SharedStorageError, match="does not exist"):
+        SharedFileLock(identity, shared=True).acquire()
+    assert lock_held(tmp_path / "run.lock") is None
+    assert list(tmp_path.iterdir()) == []
+
+    with SharedFileLock(identity) as exclusive:
+        assert lock_held(exclusive.path) is True
+        with pytest.raises(SharedStorageError, match="timed out"):
+            SharedFileLock(identity, lock_timeout=0.05, shared=True).acquire()
+    with SharedFileLock(identity, shared=True), SharedFileLock(identity, shared=True):
+        assert lock_held(exclusive.path) is True
+        with pytest.raises(SharedStorageError, match="timed out"):
+            SharedFileLock(identity, lock_timeout=0.05).acquire()
+    assert lock_held(exclusive.path) is False
+    with SharedFileLock(identity, lock_timeout=0.05):
+        pass  # the probe kept nothing
 
 
 def test_reset_preserves_lock_inode_and_recovers_corruption(tmp_path):

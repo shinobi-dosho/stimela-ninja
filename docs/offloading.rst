@@ -536,7 +536,9 @@ invocation cannot validate the retry. No elapsed-time timeout steals an owner.
 
 Use ``ninja workspace inspect --workdir PATH`` for a read-only report and
 ``ninja workspace reconcile --workdir PATH`` to release only an owner proven
-dead by its local liveness lock or terminal Slurm accounting. Missing or
+dead by its local liveness lock or terminal Slurm accounting. A run whose
+steps another engine starts is released by its finalizer alone (see
+:ref:`offload-commands`). Missing or
 unavailable evidence is reported as uncertain and is not released. If even one
 planned job lacks a durable accepted-job record, the submission is likewise
 uncertain even when every recorded job is terminal: the submitter may have
@@ -585,6 +587,166 @@ not publish ``finalization.json``. Once all jobs are terminal, finalization is
 written once; a successful workflow additionally publishes ``manifest.json``.
 Repeating finalization returns that stable record without depending on later
 ``sacct`` availability.
+
+.. _offload-commands:
+
+Running the steps with another engine
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``export_command_graph`` returns the same frozen DAG as data, for an engine
+other than Slurm's own dependency chain to run, such as one that already holds
+an allocation. It prepares the submission exactly as ``prepare_worker_slurm``
+does, inferred ordering included, but writes no scripts and calls no
+scheduler. Given a ``recipe``, its ``inputs``, an ``AppConfig`` named
+``config`` and the ``workspace`` as a ``Path``::
+
+    from pathlib import Path
+
+    from shinobi.offload import export_command_graph
+    from shinobi.offload.bundle import freeze_recipe
+
+    bundle = freeze_recipe(recipe, inputs, config=config, workspace=workspace)
+    graph = export_command_graph(
+        bundle,
+        submission_root=workspace / ".shinobi" / "submissions",
+        worker_python=Path("/data/worker-env/bin/python"),
+    )
+    for step in graph.steps:      # in topological order
+        print(step.name, step.argv, step.depends_on, step.resources)
+    print(graph.finalizer.argv)
+
+The graph is also written to ``<submission>/commands.json``, so an engine can
+run it without importing Shinobi:
+
+.. code-block:: json
+
+    {
+      "schema_version": 1,
+      "workflow_id": "<uuid>",
+      "recipe": "pipe",
+      "workspace": "/data/project",
+      "submission": "<submission>",
+      "steps": [
+        {
+          "name": "copy",
+          "argv": ["env", "PYTHONPATH=<submission>/worker-src", "/data/worker-env/bin/python",
+                   "-m", "shinobi.offload.worker", "run", "--submission", "<submission>",
+                   "--step", "copy", "--attempt-id", "<uuid>"],
+          "depends_on": ["write"],
+          "access_reasons": [],
+          "resources": {"cpus": 4.0, "memory": 8000000000}
+        }
+      ],
+      "finalizer": {
+        "name": "finalize",
+        "argv": ["env", "PYTHONPATH=<submission>/worker-src", "/data/worker-env/bin/python",
+                 "-m", "shinobi.offload.worker", "finalize", "--submission", "<submission>"],
+        "depends_on": ["write", "copy"],
+        "access_reasons": [],
+        "resources": null
+      }
+    }
+
+``resources`` is the step's declared footprint: ``cpus`` is a number or
+``"all"``, ``memory`` is in bytes, and either may be ``null``.
+``access_reasons`` says why ``depends_on`` names a step the recipe does not
+wire, such as one that rewrites this step's input in place.
+
+The engine must:
+
+#. Run each ``argv`` as it stands, in exec form and never through a shell, on
+   nodes that mount the workspace, submission, cache, ownership registry and
+   worker environment at the same absolute paths. The environment is
+   inherited. Any working directory will do, except one holding its own
+   ``shinobi`` or ``dosho`` package, which Python would import instead.
+#. Start a step only once every command in its ``depends_on`` has exited 0.
+   Steps that do not depend on each other may run at the same time.
+#. Not retry. Each step executes at most once per export. Exit status 0 means
+   that its result is committed, so repeating a committed step exits 0 without
+   running it; repeating one that failed or was interrupted is refused.
+#. Run ``finalizer.argv`` once every step command has exited or will not be
+   started, whatever failed. It exits 0 only if every step committed.
+
+A step command refuses to run, and records nothing, while one of its
+dependencies has no committed result, so an engine that starts it too early can
+start it again. That does not replace waiting for the dependency's command to
+exit.
+
+If the recipe declares any write, the export takes workspace ownership before it
+returns, and only the finalizer gives it back. Every step command, and the tool
+it starts, holds a shared lock on ``<submission>/run.lock`` until it ends; the
+finalizer settles the run only while it holds that lock exclusively. The lock
+shows on every node that no step command or tool is alive, even after the engine
+itself was killed, and once ``finalization.json`` is published under it no step
+command will start. The run is settled exactly when that file exists:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - What happened
+     - What the finalizer does
+   * - Every step committed
+     - Writes ``manifest.json``, releases ownership and exits 0.
+   * - A step failed
+     - Records it as ``failed`` and the steps never started as ``cancelled``;
+       releases ownership, writes no manifest and exits 1.
+   * - The engine died, and its step commands with it
+     - Records an interrupted step as ``unknown``, and otherwise as above.
+   * - A step command, or a process it started, is still running
+     - Changes nothing, says so and exits 1. Run it again later.
+   * - A Docker or Podman step was interrupted, and its container was not seen
+       to stop
+     - Changes nothing, names the step and exits 1. See the limits below.
+   * - It ran before the engine was done
+     - Ends the run: later step commands refuse to start.
+
+To retry after a failure, finalize, then freeze and export the recipe again.
+With caching enabled the new run skips the steps whose results are still valid.
+If a worker hangs, or its storage is lost, the run cannot be settled, and
+``ninja workspace release --force`` is the way out, as for a Slurm run.
+
+A step command stopped with SIGTERM, SIGHUP or SIGINT stops its tool before it
+exits; if the tool will not stop, the command logs that. SIGKILL gives it no
+chance to, and the tool has its own session, so killing the command's process
+group does not reach the tool either. A tool that is left running keeps the run
+open until it ends, and so does any helper process it leaves behind.
+
+Some limits follow from the evidence being a lock held by these processes:
+
+- A Docker or Podman container is started by its daemon or monitor, not by the
+  step command, and does not hold the lock. If such a step was started but has
+  no result, the finalizer therefore refuses to settle a run that owns its
+  workspace. Check that the container is gone on the node that ran it, run the
+  ``ninja workspace release --force`` command that the finalizer prints, then
+  run the finalizer again; it records the step as ``unknown``.
+- Processes that a Python step starts on its own are not covered when that step
+  runs inside the step command itself (native backend, no venv or image).
+- The submission must be on storage whose locks exclude across nodes, which is
+  what the M2 probe below establishes. A node cut off from such storage for long
+  enough loses its locks while its processes still run.
+
+Strict ``MeasurementSetV2`` and FITS contracts are refused before anything is
+staged. Settling them relies on the scheduler's evidence of when each job ended
+and on requeue fences that a bare command does not have. Submit such a recipe
+through the Slurm worker route, or declare the dataset as a plain path with
+``Mutability.MUTABLE`` or ``Mutability.IMMUTABLE``. Steps are still ordered by
+how they use a plain path, and the workspace is still claimed, but the dataset
+is neither observed nor recovered: a write that fails part-way is not rolled
+back when the run settles.
+
+``ninja runs``, ``ninja status`` and ``ninja workspace inspect`` show such a run
+(engine ``worker``) from its records and its run lock, without asking any
+scheduler. Between steps, and when the engine has died, the state is
+``UNKNOWN`` with the finalize command: only the engine knows whether it will
+start another step. ``ninja workspace reconcile`` never releases the run.
+``ninja logs`` has nothing to show. A tool's output, trimmed as everywhere in
+Shinobi, is in its step's record,
+``<submission>/attempts/<attempt-id>/final.json``; the engine sees only Shinobi's
+own messages, which name that record when a step fails. ``ninja workspace
+inspect`` reports the owner's kind as ``slurm``, as for every detached run, and
+when the engine runs inside a Slurm allocation the attempt records carry that
+allocation's job id.
 
 Supported deployment workflow
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -305,12 +305,18 @@ def publish_handle(base: Path | str, handle: Mapping[str, Any]) -> Path:
     return publish_new_file(path, lambda stream: stream.write(payload), durability="parent", exclusive_fallback=True, mode=0o666)
 
 
+# A worker submission's pointer, whoever runs its steps: the compiled Slurm
+# jobs, or an engine given its exported commands. A tuple, because a handle's
+# `engine` can be any JSON value and a set cannot be asked about a list.
+WORKER_ENGINES = ("slurm-worker", "worker")
+
+
 def _is_submission_pointer(data: dict[str, Any]) -> bool:
     """A mixed submission's handle, or a worker submission's pointer or its
     in-submission `handle.json` -- each named by its recipe, never by a
     launch id.
     """
-    return (data.get("engine") == "slurm" and bool(data.get("mixed"))) or data.get("engine") == "slurm-worker"
+    return (data.get("engine") == "slurm" and bool(data.get("mixed"))) or data.get("engine") in WORKER_ENGINES
 
 
 def _handle_name(data: dict[str, Any], directory: str) -> str:
@@ -589,7 +595,7 @@ def probe(launch: Launch) -> RunState:
         return probe_ssh(launch.handle)
     if launch.engine == "slurm":
         return probe_slurm(launch.handle)
-    if launch.engine == "slurm-worker":
+    if launch.engine in WORKER_ENGINES:
         from shinobi.offload.worker import worker_status
 
         return worker_status(launch.handle, workflow_id=launch.workflow_id)
@@ -927,7 +933,7 @@ def follow(launch: Launch, *, lines: int = 40, wait: bool = True, stop: threadin
 
         yield from follow_mixed(launch.handle, lines=lines, wait=wait, stop=stop)
         return
-    if launch.engine == "slurm-worker":
+    if launch.engine in WORKER_ENGINES:
         from shinobi.offload.worker import follow_worker
 
         yield from follow_worker(launch.handle, workflow_id=launch.workflow_id, lines=lines, wait=wait, stop=stop)

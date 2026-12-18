@@ -392,6 +392,16 @@ def test_a_worker_pointer_is_listed_by_recipe_under_its_workflow_id(tmp_path):
         assert find(ref, tmp_path).handle_path == path
 
 
+@pytest.mark.parametrize("engine", [["worker"], {"worker": 1}, None, 1])
+def test_a_handle_whose_engine_is_not_a_name_does_not_hide_the_others(tmp_path, engine):
+    workflow_id = new_launch_id()
+    _write_handle(tmp_path, workflow_id, {**_WORKER, "engine": "worker", "workflow_id": workflow_id})
+    _write_handle(tmp_path, "odd", {"engine": engine})
+    launches = {launch.name: launch for launch in discover(tmp_path)}
+    assert launches.keys() == {"pipe", "odd"}
+    assert launches["pipe"].workflow_id == workflow_id
+
+
 def test_a_worker_pointer_whose_workflow_id_disagrees_with_its_directory_is_skipped(tmp_path):
     directory = new_launch_id()
     path = _write_handle(tmp_path, directory, {**_WORKER, "workflow_id": new_launch_id()})

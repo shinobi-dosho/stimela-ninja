@@ -383,6 +383,20 @@ def test_compute_worker_rejects_changed_storage_qualification(monkeypatch, tmp_p
         lease.release()
 
 
+def test_a_strict_dataset_plan_cannot_be_run_by_another_engine(monkeypatch, tmp_path):
+    root = tmp_path / "data.ms"
+    root.mkdir()
+    (root / "table.dat").write_text("raw")
+    _install_dataset(monkeypatch, tmp_path, root)
+    _workflow, plan, lease = _prepared(tmp_path, _recipe(tmp_path, read=True), root)
+    lease.release()
+    data = plan.model_dump(mode="json")
+    dependencies = {attempt.step_path: [] for attempt in plan.attempts}
+    assert ExecutionPlan.model_validate(data) == plan
+    with pytest.raises(ValueError, match="requires the Slurm worker route"):
+        ExecutionPlan.model_validate({**data, "engine": "worker", "dependencies": dependencies})
+
+
 def test_stale_invocation_is_fenced_before_strict_commit(monkeypatch, tmp_path):
     root = tmp_path / "data.ms"
     root.mkdir()

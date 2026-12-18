@@ -56,9 +56,11 @@ import subprocess
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import FrameType
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
 import click
 
@@ -126,6 +128,26 @@ def set_capture_limits(head: int, tail: int) -> None:
     global _head_limit, _tail_limit
     _head_limit = max(0, head)
     _tail_limit = max(0, tail)
+
+
+# Descriptors every tool started here keeps open; see `children_inherit`.
+_inherited_fds: tuple[int, ...] = ()
+
+
+@contextmanager
+def children_inherit(fd: int) -> Iterator[None]:
+    """Have every tool `run_streaming` starts inherit `fd`, in this process.
+
+    For a lock that must stay held while a tool runs, even one that outlives
+    this process: the kernel drops it only with the last copy of `fd`. Process
+    state for the same reason as the capture limits above.
+    """
+    global _inherited_fds
+    previous, _inherited_fds = _inherited_fds, (fd,)
+    try:
+        yield
+    finally:
+        _inherited_fds = previous
 
 
 def display_label(cache_path: str) -> str:
@@ -1249,6 +1271,7 @@ def run_streaming(
                 # POSIX only; on anything else the child stays in our group and
                 # teardown falls back to signalling the process itself.
                 start_new_session=os.name == "posix",
+                pass_fds=_inherited_fds,
                 **popen_kwargs,
             )
             child = _Child(proc=proc, label=label, runtime_stop=stop)

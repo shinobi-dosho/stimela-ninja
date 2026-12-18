@@ -13,6 +13,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import shlex
 import threading
 import time
 from dataclasses import dataclass
@@ -23,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from shinobi._input_schema import validate_scope_input_models
 from shinobi.exceptions import ShinobiError
-from shinobi.storage import JsonFileStore, SharedStorageError, ofd_lock
+from shinobi.storage import JsonFileStore, SharedStorageError, lock_held, ofd_lock
 from shinobi.steps.schema import (
     Cab,
     _path_access_contributors,
@@ -1035,24 +1036,7 @@ def local_owner_live(owner: WorkspaceOwner) -> bool | None:
     if owner.kind != "local":
         return None
     store = WorkspaceOwnershipStore(Path(owner.workspace))
-    path = store.path.with_name(f"workspace-owner.{owner.workflow_id}.live")
-    try:
-        fd = os.open(path, os.O_RDWR)
-    except OSError:
-        return None
-    try:
-        try:
-            ofd_lock(fd, fcntl.F_WRLCK, blocking=False)
-        except BlockingIOError:
-            return True
-        except SharedStorageError:
-            return None
-        ofd_lock(fd, fcntl.F_UNLCK, blocking=False)
-        return False
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
+    return lock_held(store.path.with_name(f"workspace-owner.{owner.workflow_id}.live"))
 
 
 def release_workspace(workspace: Path, workflow_id: str) -> bool:
@@ -1144,7 +1128,7 @@ def inspect_ownership(workspace: Path, workflow_id: str | None = None) -> Owners
     submission = Path(owner.submission)
     try:
         from shinobi.offload.bundle import RecipeBundle, Submission
-        from shinobi.offload.worker import ExecutionPlan, SubmittedJob, checked_job_records
+        from shinobi.offload.worker import ExecutionPlan, SubmittedJob, checked_job_records, finalizer_argv, run_lock
 
         submitted = Submission.model_validate_json((submission / "submission.json").read_text())
         bundle = RecipeBundle.read(submission / "bundle.json")
@@ -1159,6 +1143,16 @@ def inspect_ownership(workspace: Path, workflow_id: str | None = None) -> Owners
             raise ValueError("execution ownership registry does not match the recorded owner")
         if not execution.ownership_required or execution.accesses != owner.accesses:
             raise ValueError("execution plan ownership requirement does not match the recorded owner")
+        if execution.engine == "worker":
+            # Only the finalizer may release this owner: it closes the run
+            # against later step commands, which no observation here can.
+            if lock_held(run_lock(submission).path):
+                return OwnershipInspection(owner, "live", "a step command of this externally run workflow, or a process it started, is running")
+            return OwnershipInspection(
+                owner,
+                "uncertain",
+                f"another engine runs this workflow's step commands and may still start one; once it will not, run: {shlex.join(finalizer_argv(execution.worker, submission))}",
+            )
         planned = {attempt.step_path: attempt for attempt in execution.attempts}
         job_files = sorted((submission / "jobs").glob("*.json"))
         jobs = [SubmittedJob.model_validate_json(path.read_text()) for path in job_files]
