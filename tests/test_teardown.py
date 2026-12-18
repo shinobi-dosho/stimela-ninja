@@ -26,6 +26,7 @@ from click.testing import CliRunner
 
 from shinobi.backends import _stream
 from shinobi.backends._stream import run_streaming, terminate_all
+from shinobi.backends.container import container_stopper
 from shinobi.cli import main
 
 # A payload that ignores the polite signals, standing in for a tool sitting in
@@ -1346,6 +1347,7 @@ def _line_with(proc: subprocess.Popen, marker: str, timeout: float = 60.0) -> st
 
 @pytest.mark.parametrize("target", ["tool", "pipe"])
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.usefixtures("child_home")
 def test_interrupted_ninja_run_exits_130(tmp_path, target, signum):
     """A caller that sees only the exit status -- a shell `&&`, a batch
     script, the exit file `--remote` leaves behind -- must not read an
@@ -1414,6 +1416,7 @@ QUIET, HOLDS_OUTPUT = " >/dev/null 2>&1", ""
     [("tool", QUIET, signal.SIGINT), ("tool", QUIET, signal.SIGTERM), ("pipe", QUIET, signal.SIGTERM), ("tool", HOLDS_OUTPUT, signal.SIGINT)],
     ids=["tool-sigint", "tool-sigterm", "pipe-sigterm", "tool-holds-output"],
 )
+@pytest.mark.usefixtures("child_home")
 def test_interrupted_ninja_run_kills_what_its_step_left_behind(tmp_path, target, output, signum):
     ninja, member = _ninja_leaving_one_behind(tmp_path, FAST_NINJA, target, output)
     try:
@@ -1428,6 +1431,7 @@ def test_interrupted_ninja_run_kills_what_its_step_left_behind(tmp_path, target,
         _kill(member)
 
 
+@pytest.mark.usefixtures("child_home")
 def test_interrupted_ninja_run_exits_1_while_its_steps_group_runs_on(tmp_path):
     """Its member holding the output open must not keep ninja from saying so,
     although the threads reading that output never finish. (A recipe's step
@@ -1452,6 +1456,7 @@ PATIENT_NINJA = "from shinobi.backends import _stream\n_stream.TERM_GRACE_SECOND
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="finds the tool's group through /proc")
+@pytest.mark.usefixtures("child_home")
 def test_a_second_interrupt_during_the_sigterm_grace_exits_130_with_nothing_left(tmp_path):
     """The common case with a member that ignores SIGTERM: its grace always
     runs out, so that is where the user presses Ctrl-C again."""
@@ -1505,6 +1510,7 @@ threading.Thread(target=send, daemon=True).start()
     [("tool", ""), ("tool", " >/dev/null 2>&1"), ("pipe", ""), ("mixed", "")],
     ids=["tool", "tool-without-output", "pipe", "mixed"],
 )
+@pytest.mark.usefixtures("child_home")
 def test_an_interrupt_that_did_not_break_the_wait_is_acted_on(tmp_path, target, output):
     """Each case waits somewhere else: for a step's output, for its process
     once it has closed that, and in the two recipe schedulers."""
@@ -1537,6 +1543,7 @@ time.sleep(600)
 
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.usefixtures("child_home")
 def test_ninja_run_interrupted_while_importing_its_target_exits_130(tmp_path, signum):
     """Nothing has started, so exit 1 -- "a step may still be running" to
     `ninja cancel` -- would be a false alarm."""
@@ -1651,6 +1658,7 @@ _stream.TERM_GRACE_SECONDS = _stream.KILL_GRACE_SECONDS = 0.5
     [("running", 1, "Error: 'pipe' interrupted, but tool could not be stopped; see the log\n"), ("gone", 130, "'pipe' interrupted\n")],
     ids=["running", "gone"],
 )
+@pytest.mark.usefixtures("child_home")
 def test_an_interrupted_recipe_exits_130_only_if_its_steps_container_is_gone(tmp_path, container, code, said):
     """The step is on a worker thread, where killing the client looks like the
     step ending: nothing is raised for a container that outlived it."""
@@ -1720,6 +1728,89 @@ def test_a_container_outliving_its_client_is_what_is_reported_left(monkeypatch, 
     with pytest.raises(_stream.TeardownIncomplete) as caught:
         run_streaming([sys.executable, "-c", ""], label="t", stream=False, stop=stop)
     assert str(caught.value) == (f"'t' could not be stopped ({left[0]}; check {left[1]}); leaving its workspace untouched. See the log above.")
+
+
+FAKE_RUNTIME = """#!/bin/sh
+echo "$@" >> "$0.log"
+[ "$1" = ps ] || exit 0
+[ -s "$0.failures" ] || exit 0
+tail -n +2 "$0.failures" > "$0.rest" && mv "$0.rest" "$0.failures"
+echo "storage is locked" >&2
+exit 125
+"""
+
+
+def _fake_runtime(monkeypatch, tmp_path, runtime: str, ps_failures: int = 0):
+    """Put a stand-in `runtime` on PATH whose first `ps_failures` calls to
+    `ps` fail, and which then reports nothing running. Returns its stopper
+    and a function giving the commands it was sent."""
+    tool = tmp_path / runtime
+    tool.write_text(FAKE_RUNTIME)
+    tool.chmod(0o755)
+    (tmp_path / f"{runtime}.failures").write_text("x\n" * ps_failures)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    log = tmp_path / f"{runtime}.log"
+    return container_stopper(runtime, "shinobi-x"), lambda: log.read_text().splitlines()
+
+
+@pytest.mark.parametrize("runtime", ["docker", "podman"])
+def test_a_container_is_not_stopped_while_the_runtime_cannot_be_asked(monkeypatch, tmp_path, caplog, runtime):
+    """A failing `ps` says nothing about the container, which may be running
+    behind a locked store or a socket we may not open. Taken as "gone", it had
+    the workspace deleted under whatever was still writing it."""
+    monkeypatch.setattr(_stream, "TERM_GRACE_SECONDS", 0.2)
+    monkeypatch.setattr(_stream, "KILL_GRACE_SECONDS", 0.3)
+    stop, _ = _fake_runtime(monkeypatch, tmp_path, runtime, ps_failures=10_000)
+    child = _container_outliving_its_client(stop.running, stop=stop.stop)
+    child.runtime_stop = stop
+
+    assert _stream._teardown(child) is False
+    assert _stream._left_running(child)[0] == "its container shinobi-x, which the runtime has not confirmed gone"
+    assert "its container shinobi-x, which" in caplog.text
+    # Why is said, and said once however often it was asked.
+    assert caplog.text.count(f"`{runtime} ps` exited 125 for container shinobi-x: storage is locked") == 1
+
+
+def test_a_passing_failure_to_ask_the_runtime_does_not_fail_the_stop(monkeypatch, tmp_path):
+    stop, sent = _fake_runtime(monkeypatch, tmp_path, "podman", ps_failures=2)
+    child = _container_outliving_its_client(stop.running, stop=stop.stop)
+    assert _stream._teardown(child) is True
+    assert sum(line.startswith("ps ") for line in sent()) == 3
+
+
+def test_podman_is_told_to_kill_before_it_removes(monkeypatch, tmp_path):
+    """Its `rm -f` alone waits out the container's 10 s stop timeout; docker's
+    does not, and needs nothing first."""
+    for runtime, expected in (("docker", ["rm -f shinobi-x"]), ("podman", ["kill shinobi-x", "rm -f shinobi-x"])):
+        stop, sent = _fake_runtime(monkeypatch, tmp_path, runtime)
+        stop.stop()
+        assert sent() == expected
+
+
+def test_a_hung_podman_kill_does_not_prevent_the_removal(monkeypatch):
+    sent = []
+
+    def _run(argv, **kwargs):
+        sent.append(argv[1])
+        if argv[1] == "kill":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    stop = container_stopper("podman", "shinobi-x")
+    monkeypatch.setattr(subprocess, "run", _run)
+    stop.stop()
+    assert sent == ["kill", "rm"]
+
+
+@pytest.mark.parametrize("name, where", [(None, ""), ("shinobi-x", " for shinobi-x")], ids=["unnamed", "named"])
+def test_a_containers_name_is_given_with_the_pid(name, where):
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"], start_new_session=True)
+    try:
+        stop = _stream.RuntimeStop(stop=lambda: None, running=lambda: True, container=name)
+        child = _stream._Child(proc=proc, label="t", runtime_stop=stop)
+        assert _stream._left_running(child) == (f"pid {proc.pid}", f"`ps -p {proc.pid}` and your container runtime{where}")
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 class _GroupGoneOnceAsked(_stream._Child):
@@ -1850,7 +1941,7 @@ def test_live_interrupt_leaves_no_container_running(runtime, monkeypatch):
     monkeypatch.setattr(_stream, "TERM_GRACE_SECONDS", 2.0)
     monkeypatch.setattr(_stream, "KILL_GRACE_SECONDS", 5.0)
 
-    from shinobi.backends.container import container_stopper, new_container_name
+    from shinobi.backends.container import new_container_name
 
     marker = SLEEP_MARKERS[runtime]
     assert not _payload_running(marker), f"a {marker} payload leaked from an earlier run -- kill it before trusting this test"
@@ -1931,8 +2022,6 @@ def test_live_container_is_named_so_it_can_be_stopped(runtime):
 def test_apptainer_likes_get_no_stopper():
     """They need no handle: the runtime parent and payload stay in our
     process group, where signalling the group does tear the container down."""
-    from shinobi.backends.container import container_stopper
-
     assert container_stopper("apptainer", "shinobi-x") is None
     assert container_stopper("singularity", "shinobi-x") is None
     assert container_stopper("docker", "shinobi-x") is not None

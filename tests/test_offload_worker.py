@@ -38,6 +38,9 @@ from shinobi.snapshots import Chain, HeadStatus, Marker, chain_id, faults, get_j
 from shinobi.steps.schema import Cab, InputRef, Mutability, OutputRef, ParamMeta, Recipe, StepRef
 from tests._worker import _activate_worker, execute_step, prepare_cached
 
+# Some of these run ninja in a process of its own.
+pytestmark = pytest.mark.usefixtures("child_home")
+
 
 class RootIn(BaseModel):
     first: str = "first.txt"

@@ -72,6 +72,10 @@ jobs:
       - name: Format (ruff)
         run: uv run --no-sync ruff format --check .
 
+      # No test may read the config of whoever runs it: one that does fails here.
+      - name: Put an unreadable user config in place
+        run: mkdir -p ~/.shinobi && echo '[' > ~/.shinobi/config.yml
+
       - name: Run tests
         run: uv run --no-sync pytest -q --durations=25 -o pythonpath=
 
@@ -157,6 +161,10 @@ jobs:
           from shinobi._state_adapter import runtime
           print(runtime())
           PY
+
+      # No test may read the config of whoever runs it: one that does fails here.
+      - name: Put an unreadable user config in place
+        run: mkdir -p ~/.shinobi && echo '[' > ~/.shinobi/config.yml
 
       # Run each module containing a casacore-gated test, rather than naming
       # one fixture test and leaving the closure/access cases silently skipped

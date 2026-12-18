@@ -11,6 +11,9 @@ from shinobi.config import AppConfig
 from shinobi.offload._codec import BundleError
 from shinobi.offload.branch import BranchCase, prepare_branch_array
 
+# Some of these run ninja in a process of its own.
+pytestmark = pytest.mark.usefixtures("child_home")
+
 SOURCE = """from pathlib import Path
 import os
 import startup_values

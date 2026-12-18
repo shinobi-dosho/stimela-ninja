@@ -11,6 +11,9 @@ from shinobi.snapshots import chain_id, faults, get_journal, reconcile, state_na
 from shinobi.steps.schema import InputRef, OutputRef
 from tests._dataset_fixtures import attempts, make_ms, scans, set_scans
 
+# Some of these run ninja in a process of its own.
+pytestmark = pytest.mark.usefixtures("child_home")
+
 WRITE = DatasetAccess(field="ms", mode="write", columns=DatasetColumns(write=("SCAN_NUMBER",)))
 
 

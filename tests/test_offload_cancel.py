@@ -29,6 +29,9 @@ from shinobi.offload import ssh, tracking
 from shinobi.offload.ssh import WRAPPER_VERSION, RemoteSpec, cancel_command, cancel_ssh, launch_remote
 from shinobi.offload.tracking import FINISHED, REQUESTED, STOPPED, CancelResult, Launch
 
+# Some of these run ninja in a process of its own.
+pytestmark = pytest.mark.usefixtures("child_home")
+
 ID = "0b7c2f1e-5d8a-4c1b-9e3f-2a6d4b8c1e07"
 OTHER = "11111111-2222-4333-8444-555555555555"
 TOKEN = f": shinobi-launch={ID}; "

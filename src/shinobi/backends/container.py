@@ -1026,7 +1026,8 @@ def container_stopper(runtime: str, container_name: str | None) -> RuntimeStop |
     containerd-shim (root-owned, in its own session) or conmon supervises the
     payload, so nothing ninja can signal -- the client, its process group,
     its session -- reaches it. Verified: SIGKILL to the client and `killpg`
-    on its group both leave the container up. `rm -f` is the whole mechanism.
+    on its group both leave the container up. `rm -f` is the whole mechanism
+    (after a `kill` for podman, whose `rm -f` is slow on its own).
 
     The `running` half is not symmetry for its own sake. `rm -f` on a
     container the daemon has not created *yet* exits 0, and an interrupt can
@@ -1044,9 +1045,20 @@ def container_stopper(runtime: str, container_name: str | None) -> RuntimeStop |
         return None
 
     def _stop() -> None:
-        # Short timeout: this runs on the interrupt path, and a wedged daemon
+        # Short timeouts: this runs on the interrupt path, and a wedged daemon
         # must not turn "stop my run" into a second thing that hangs. `rm -f`
         # is idempotent -- a container that already exited is simply gone.
+        if runtime == "podman":
+            # docker's `rm -f` kills at once, but podman's sends SIGTERM and
+            # gives the container its stop timeout (10 s) first, all of it
+            # spent whenever PID 1 has no SIGTERM handler. `rm --time 0` would
+            # skip that, but only podman 4 and later have it. This fails when
+            # there is no running container, which leaves `rm -f` to do what
+            # it does, so neither its exit code nor its timing out matters.
+            try:
+                subprocess.run([runtime, "kill", container_name], capture_output=True, timeout=10, check=False)
+            except subprocess.TimeoutExpired:
+                logger.warning("teardown: `podman kill %s` timed out", container_name)
         subprocess.run([runtime, "rm", "-f", container_name], capture_output=True, timeout=30, check=False)
 
     def _running() -> bool:
@@ -1060,15 +1072,15 @@ def container_stopper(runtime: str, container_name: str | None) -> RuntimeStop |
             check=False,
         )
         if proc.returncode != 0:
-            # Cannot ask (daemon down, socket gone). Report "not running"
-            # rather than blocking teardown forever on a question nobody can
-            # answer -- a daemon we cannot reach is also one we cannot leak
-            # a container through under our own name.
-            logger.warning("teardown: could not query %s for container %s: %s", runtime, container_name, proc.stderr.strip())
-            return False
+            # Cannot ask, which is not "not running": the container may well
+            # be up behind a storage lock, a socket we may not open or a
+            # daemon that is restarting. Teardown asks again until its grace
+            # runs out, so this cannot block it, and a passing failure does
+            # not fail the stop.
+            raise RuntimeError(f"`{runtime} ps` exited {proc.returncode} for container {container_name}: {proc.stderr.strip()}")
         return bool(proc.stdout.strip())
 
-    return RuntimeStop(stop=_stop, running=_running)
+    return RuntimeStop(stop=_stop, running=_running, container=container_name)
 
 
 def build_container_argv(

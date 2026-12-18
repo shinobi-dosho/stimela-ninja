@@ -16,6 +16,9 @@ from shinobi.cache import get_cache_manifest
 from shinobi.fits_lifecycle import FITSLifecycleStore
 from shinobi.snapshots import faults, reconcile, get_journal, chain_id
 
+# Some of these run ninja in a process of its own.
+pytestmark = pytest.mark.usefixtures("child_home")
+
 
 @pytest.fixture(autouse=True)
 def workspace(tmp_path, monkeypatch):
