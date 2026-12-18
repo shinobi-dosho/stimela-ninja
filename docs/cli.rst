@@ -671,9 +671,9 @@ instant before the run starts, if the launcher ignores SIGTERM, or if the host's
 ``ninja`` is older than this command and was just starting a step. A recipe that
 was still preparing a step when the signal came also runs that step to its end.
 Cancelling it again repeats the signal; if ninja is already stopping, it
-then kills its steps without waiting out their grace periods. Nothing is ever
-sent SIGKILL directly, because only the remote ninja can stop steps running in
-sessions of their own.
+then kills its steps without waiting out the SIGTERM grace period. Nothing
+is ever sent SIGKILL directly, because only the remote ninja can stop steps
+running in sessions of their own.
 
 What it says and its own exit status depend on what became of the run:
 
@@ -719,14 +719,15 @@ run's process is still going, the command says so and exits 1.
 
 130 is an interrupted ``ninja run``, even one still importing its target; 143
 is one cancelled before ninja had started, or a launcher that does not handle
-SIGTERM, whose own steps may then still be running. A ``ninja`` on the host that
-is older than this command can also exit 130 with a container still running, so
-check the container runtime there if that matters. If the host gives no
-usable answer, for example because the connection was lost while waiting, the
-run may or may not have been signalled: the command says so and exits 1, and
-``ninja status`` shows what became of it. The same is true if you interrupt
-``ninja cancel`` itself while it waits, which exits 130 and does not undo the
-cancel. A usage error exits 2.
+SIGTERM, whose own steps may then still be running. A ``ninja`` on the host
+that is older than this command can also exit 130 with a container still
+running, or with a process that a step's tool started still running after the
+tool exited, so check the container runtime and process list there if that
+matters. If the host gives no usable answer, for example because the connection
+was lost while waiting, the run may or may not have been signalled: the command
+says so and exits 1, and ``ninja status`` shows what became of it. The same is
+true if you interrupt ``ninja cancel`` itself while it waits, which exits 130
+and does not undo the cancel. A usage error exits 2.
 
 ``ninja status`` and ``ninja runs`` have no state for a cancelled run: it shows
 as ``RUNNING`` until it has stopped and as ``FINISHED (exit 130)`` afterwards.

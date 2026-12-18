@@ -160,20 +160,58 @@ Interrupting a run
 
 Ctrl-C stops the work, not just the client -- for every backend that runs the
 work *here* (``native``, ``venv``, and the four container runtimes). Each
-step's process gets its own session, so the interrupt goes to ninja alone,
-and ninja then tears the step down deliberately: SIGTERM, a grace period,
-SIGKILL, and it does not return until the process and its process group are
-confirmed gone. ``SIGTERM`` and ``SIGHUP`` do the same thing as Ctrl-C, which
-matters because giving the child its own session is exactly what stopped a
-dropped ssh connection from reaching it by accident. During a parallel recipe
-the same teardown reaches *every* in-flight step -- an interrupt is delivered
-only to the main thread, while the workers sit blocked on children that would
-otherwise never hear about it.
+step's process gets its own session, so the interrupt goes to ninja alone, and
+ninja then tears the step down deliberately: SIGTERM, a grace period, SIGKILL,
+and it does not return until the process and its process group are confirmed
+gone. A second interrupt skips the rest of the grace period and goes straight
+to SIGKILL. It still waits for each killed step to be gone, so that it can say
+it is: no time at all for a step that dies at once, and up to a few seconds
+each for one that does not. Both signals go to the whole group, so a process
+the tool started is stopped even when the tool itself exited on SIGTERM and it
+did not -- an MPI rank, say, or a helper that ignores the signal. A member
+that has exited but that nothing reaps, as under a container whose PID 1 is
+not an init, counts as gone -- on Linux, where ninja can read ``/proc``, and
+only if ``/proc`` is not mounted with ``hidepid``. Without ``/proc`` (macOS,
+for one) or with ``hidepid``, ninja cannot tell such a group from one still
+running, so it counts as running and the run exits 1. ``SIGTERM`` and
+``SIGHUP`` do the same thing as Ctrl-C, which matters because giving the child
+its own session is exactly what stopped a dropped ssh connection from reaching
+it by accident. During a parallel recipe the same teardown reaches *every*
+in-flight step, which matters because an interrupt is delivered only to the
+main thread while the workers sit blocked on children that would otherwise
+never hear about it. Every step is sent SIGTERM in the same sweep, so their
+grace periods run together rather than one after another.
+
+When a single step runs on its own, an interrupt that arrives while its
+process is being started is held for the moment it takes to record it, then
+acted on, so it cannot leave behind a process ninja did not yet know about.
+That holds even if the start fails: the interrupt is still acted on. While it
+is held, nothing interrupts the start itself, so one that hangs -- on a hung
+filesystem, say -- cannot be interrupted until it returns. Only signals with a
+Python-level handler are held, which ``ninja`` sets up; a program that uses
+shinobi as a library and leaves ``SIGTERM`` at its default gets no such
+holding for it. A recipe's steps are not covered: each runs on a worker
+thread, even with one worker, and an interrupt that lands while a worker is
+starting a step can still miss that step. Closing that gap is a matter of how
+a recipe unwinds, tracked in `issue #312
+<https://github.com/shinobi-dosho/stimela-ninja/issues/312>`_.
+
+The process group is the limit of what ninja stops. A process that left it,
+for example a daemon that started a session of its own, is not part of the
+step and is not stopped. If it still holds the step's output open when the
+step is interrupted, ninja logs a warning, stops echoing that output, and
+stops waiting for it after a couple of seconds.
 
 An interrupted ``ninja run`` exits with status 130, whichever of the three
 signals stopped it, so a script or batch job never mistakes it for a finished
-run. If something could not be stopped, it exits 1 and says what is still
-running.
+run. If something could not be stopped, it exits 1 and says which step is
+still running. It names, there or in the log, the pid it started or, if that
+has exited, the rest of its process group, which ``pgrep -g <group>`` lists.
+Once that is gone too, only the step's container can be left, and the message
+says so without naming it: look for it in the runtime's own ``ps``, where
+ninja's containers are named ``shinobi-...``. For a step run in a
+container, a message that names a pid or a process group also says to check
+the runtime.
 
 ``ninja cancel`` sends the same SIGTERM to a detached ``--remote`` run, so the
 teardown and the exit statuses are the same (see :ref:`cli-cancel`).
@@ -223,9 +261,10 @@ does not appear. It is a safety net, not a guarantee.
 
 If a process cannot be killed -- almost always one blocked in uninterruptible
 I/O, or a container runtime that will not release it -- ninja says so, names
-the pid, and leaves that step's workspace in place rather than cleaning up
-around something still running. The run fails rather than reporting a clean
-cancellation, because something is still going.
+the pid, the process group or the container left, and leaves that step's
+workspace in place rather than cleaning up around something still running.
+The run fails rather than reporting a clean cancellation, because something
+is still going.
 
 Getting a backend directly
 --------------------------

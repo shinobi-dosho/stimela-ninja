@@ -1636,7 +1636,8 @@ def cancel_run(ctx: click.Context, run: str, latest: bool, wait: int, workdir: s
 
     The run's process is verified on its host and then sent SIGTERM, which
     makes ninja stop its steps and exit, as Ctrl-C does. Cancelling again
-    while it is still stopping skips the steps' grace periods.
+    while it is still stopping skips the steps' SIGTERM grace period; ninja
+    still waits briefly to confirm that each step it then kills has stopped.
 
     Exits 0 if the run stopped, had already finished, or was asked to stop with
     `--wait 0`, and 1 if it could not be cancelled, was not confirmed to have
@@ -1668,7 +1669,7 @@ def cancel_run(ctx: click.Context, run: str, latest: bool, wait: int, workdir: s
         if wait:
             raise click.ClickException(
                 f"asked {what} to stop, but it had recorded no exit status after {wait} s: it may still be stopping, or may have missed the signal. "
-                f"Check `ninja status {same}`. Cancelling again repeats the signal; if ninja is already stopping, it then kills its steps without further grace"
+                f"Check `ninja status {same}`. Cancelling again repeats the signal; if ninja is already stopping, it then kills its steps without waiting out the SIGTERM grace period"
             )
         click.echo(f"asked {what} to stop; not waiting for it")
     elif result.exit_code == 130:
