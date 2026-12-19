@@ -49,12 +49,19 @@ def _install(store, physical):
     return rep / "representation.json", physical
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
+@pytest.mark.parametrize("version", [1, 2, 3, "records"])
 def test_physical_manifest_read_once_and_formatting_keeps_digest(tmp_path, monkeypatch, physical, version):
     if version == 2:
         physical = state.StateRepresentationV2(**physical.model_dump(exclude={"schema_version"}), lossless_profile=LosslessProfile())
     elif version == 3:
         physical = state.StateRepresentationV3(**physical.model_dump(exclude={"schema_version"}), profile="fixed-shape-defined-or-empty/v2", native_model="msutils-native-model/v2")
+    elif version == "records":
+        physical = state.StateRepresentationV3(
+            **physical.model_dump(exclude={"schema_version", "preservation_schema"}),
+            profile="fixed-shape-defined-or-empty/v3",
+            native_model="msutils-native-model/v3",
+            preservation_schema="msutils-native-preservation/v3",
+        )
     store = state.DatasetStateStore(tmp_path / "store")
     path, physical = _install(store, physical)
     original = state._read

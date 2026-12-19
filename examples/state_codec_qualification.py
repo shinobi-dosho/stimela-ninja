@@ -180,7 +180,7 @@ def _metadata(tab, root: Path, model: str) -> dict:
         spec = dict(record["SPEC"])
         if record["TYPE"] == "StandardStMan":
             spec.pop("IndexLength", None)
-        if model.endswith("/v2"):
+        if not model.endswith("/v1"):
             record.pop("SEQNR", None)
             if record["TYPE"].startswith("Tiled"):
                 spec.pop("HYPERCUBES", None)
@@ -198,9 +198,15 @@ def _defined_counts(tab) -> dict[str, int]:
 
     if not tab.nrows():
         return dict.fromkeys(tab.colnames(), 0)
-    expressions = ", ".join(f"GSUM(INT(ISDEFINED(\\{column}))) AS D{i}" for i, column in enumerate(tab.colnames()))
+    # TaQL does not know record columns, so those are counted cell by cell.
+    records = [column for column in tab.colnames() if tab.getcoldesc(column)["valueType"] == "record"]
+    result = {column: sum(tab.iscelldefined(column, row) for row in range(tab.nrows())) for column in records}
+    others = [column for column in tab.colnames() if column not in records]
+    if not others:
+        return result
+    expressions = ", ".join(f"GSUM(INT(ISDEFINED(\\{column}))) AS D{i}" for i, column in enumerate(others))
     with taql(f"SELECT {expressions} FROM $1", tables=[tab]) as counts:
-        return {column: int(counts.getcell(f"D{i}", 0)) for i, column in enumerate(tab.colnames())}
+        return {**result, **{column: int(counts.getcell(f"D{i}", 0)) for i, column in enumerate(others)}}
 
 
 def _table_paths(root: Path) -> list[Path]:
@@ -213,6 +219,19 @@ def _same_values(left: np.ndarray, right: np.ndarray) -> bool:
     if left.dtype.kind in "biufc":
         return left.tobytes(order="C") == right.tobytes(order="C")
     return bool(np.array_equal(left, right))
+
+
+def _same_record(left, right) -> bool:
+    """Compare record cells: field order, nesting, dtypes, shapes and exact values.
+
+    python-casacore reads every scalar integer or float as one Python type, so
+    this cannot see a changed scalar width; the native logical ID covers that.
+    """
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return list(left) == list(right) and all(_same_record(left[key], right[key]) for key in left)
+    return _same_values(np.asarray(left), np.asarray(right))
 
 
 def _comparison_batch(tab, column: str, requested_rows: int) -> tuple[int, bool]:
@@ -279,6 +298,14 @@ def _compare_values(source: Path, restored: Path, block_rows: int, model: str) -
                     raise ValueError(f"mixed-definedness outside supported profile: {relative}/{column}")
                 if count and not defined_before[column]:
                     undefined.append(column)
+                    continue
+                if count and before.getcoldesc(column)["valueType"] == "record":
+                    # Record columns have no bulk read.
+                    for row in range(count):
+                        if not _same_record(before.getcell(column, row), after.getcell(column, row)):
+                            raise ValueError(f"value mismatch: {relative}/{column} rows {row}:{row + 1}")
+                        total_blocks += 1
+                    compared.append(column)
                     continue
                 rows = block_rows
                 empty = False

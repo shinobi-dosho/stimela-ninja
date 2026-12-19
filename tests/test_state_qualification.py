@@ -74,6 +74,31 @@ def test_qualification_independent_native_comparison_still_detects_changes(tmp_p
         qualification._compare_values(source, restored, 2, "msutils-native-model/v1")
 
 
+def test_qualification_compares_record_cells(tmp_path):
+    pytest.importorskip("casacore")
+    import shutil
+
+    import numpy as np
+    from casacore.tables import table
+    from tests._state_ms import make_state_ms
+
+    source = make_state_ms(tmp_path / "source.ms")
+    description = {"valueType": "record", "dataManagerType": "StandardStMan", "dataManagerGroup": "models", "option": 0, "maxlen": 0, "comment": "", "keywords": {}}
+    with table(str(source / "ANTENNA"), readonly=False, ack=False) as tab:
+        tab.addcols({"MODEL": description})
+        for row in range(tab.nrows()):
+            tab.putcell("MODEL", row, {"a": {"flux": np.array([0.0, 1.0])}, "b": "x"})
+    restored = tmp_path / "restored.ms"
+    shutil.copytree(source, restored)
+    result = qualification._compare_values(source, restored, 2, "msutils-native-model/v3")
+    assert "MODEL" in next(item for item in result["tables"] if item["path"] == "ANTENNA")["compared_columns"]
+    for changed in ({"a": {"flux": np.array([-0.0, 1.0])}, "b": "x"}, {"b": "x", "a": {"flux": np.array([0.0, 1.0])}}, {"a": {"flux": np.array([0, 1])}, "b": "x"}):
+        with table(str(restored / "ANTENNA"), readonly=False, ack=False) as tab:
+            tab.putcell("MODEL", 1, changed)
+        with pytest.raises(ValueError, match="value mismatch: ANTENNA/MODEL rows 1:2"):
+            qualification._compare_values(source, restored, 2, "msutils-native-model/v3")
+
+
 @pytest.mark.parametrize("extent,refuses", [(MAX_TILE_BYTES // 2, False), (MAX_TILE_BYTES // 2 + 1, True)])
 def test_qualification_uchar_bound_uses_widened_reader_size(extent, refuses):
     tab = NumericTable([extent], value_type="uchar")

@@ -35,14 +35,20 @@ RepresentationID = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
 MAX_METADATA = 64 * 1024 * 1024
 MAX_REPRESENTATION_METADATA = 256 * 1024 * 1024
 _MSV4_SCHEMA = adapter.MSV4_SCHEMA
-NativeModel = Literal["msutils-native-model/v1", "msutils-native-model/v2"]
+NativeModel = Literal["msutils-native-model/v1", "msutils-native-model/v2", "msutils-native-model/v3"]
 LogicalHash = Literal["msutils-logical-hash/v1"]
-StateProfile = Literal["fixed-shape-defined-or-empty/v1", "fixed-shape-defined-or-empty/v2"]
+StateProfile = Literal["fixed-shape-defined-or-empty/v1", "fixed-shape-defined-or-empty/v2", "fixed-shape-defined-or-empty/v3"]
 StructuralProfile = Literal["msv2-structural/v1"]
 ClosureProfile = Literal["msv2-dataset-closure/v1", "msv2-dataset-closure/v2"]
 StateFidelity = Literal["exact-logical"]
 MappingProfile = Literal["shinobi-xarray-ms-native/v1"]
-PreservationSchema = Literal["msutils-native-preservation/v2"]
+PreservationSchema = Literal["msutils-native-preservation/v2", "msutils-native-preservation/v3"]
+Reconstruction = Literal["native-zarr-preservation-sidecar/v2", "native-zarr-preservation-sidecar/v3"]
+# The sidecar label has always carried the version of the bundle schema.
+_RECONSTRUCTION: dict[str, Reconstruction] = {
+    "msutils-native-preservation/v2": "native-zarr-preservation-sidecar/v2",
+    "msutils-native-preservation/v3": "native-zarr-preservation-sidecar/v3",
+}
 StateEvidence = Literal[
     "native-logical-id",
     "msv4-logical-id",
@@ -78,6 +84,7 @@ def _profile_model_pair(profile: StateProfile, native_model: NativeModel) -> Non
     if (profile, native_model) not in (
         ("fixed-shape-defined-or-empty/v1", "msutils-native-model/v1"),
         ("fixed-shape-defined-or-empty/v2", "msutils-native-model/v2"),
+        ("fixed-shape-defined-or-empty/v3", "msutils-native-model/v3"),
     ):
         raise ValueError("native preservation profile and model versions disagree")
 
@@ -183,7 +190,7 @@ class StateRepresentationV2(StateRepresentation):
 
 
 class StateRepresentationV3(StateRepresentation):
-    """Physical representation of the msutils native profile/model v2 pair."""
+    """Physical representation that names its msutils native profile/model pair, v2 or later."""
 
     schema_version: Literal["shinobi-state-representation/v3"] = "shinobi-state-representation/v3"
     profile: StateProfile
@@ -193,8 +200,8 @@ class StateRepresentationV3(StateRepresentation):
     @model_validator(mode="after")
     def compatible_native_contract(self):
         _profile_model_pair(self.profile, self.native_model)
-        if self.profile != "fixed-shape-defined-or-empty/v2":
-            raise ValueError("representation v3 requires native profile v2")
+        if self.profile == "fixed-shape-defined-or-empty/v1":
+            raise ValueError("representation v3 requires native profile v2 or later")
         return self
 
 
@@ -240,7 +247,7 @@ class StateProvenance(_Record):
     requested_fidelity: StateFidelity = "exact-logical"
     actual_fidelity: StateFidelity | None = None
     physical_restoration: Literal[False] = False
-    reconstruction: Literal["native-zarr-preservation-sidecar/v2"] = "native-zarr-preservation-sidecar/v2"
+    reconstruction: Reconstruction = "native-zarr-preservation-sidecar/v2"
     cache_decision: Literal["store-requested", "selected-representation"]
     materialization_decision: Literal["not-requested", "requested", "validated"]
     replay_decision: Literal["not-requested", "requested", "validated"]
@@ -251,6 +258,8 @@ class StateProvenance(_Record):
     @model_validator(mode="after")
     def compatible_native_contract(self):
         _profile_model_pair(self.profile, self.native_model)
+        if self.reconstruction != _RECONSTRUCTION[self.preservation_schema]:
+            raise ValueError("preservation schema and reconstruction sidecar versions disagree")
         return self
 
     @classmethod
@@ -273,6 +282,7 @@ class StateProvenance(_Record):
             mapping_profile=representation.adapter,
             msv4_schema=representation.msv4_schema,
             preservation_schema=representation.preservation_schema,
+            reconstruction=_RECONSTRUCTION[representation.preservation_schema],
             producer_versions=representation.versions,
             actual_fidelity="exact-logical" if export else None,
             cache_decision="store-requested" if export else "selected-representation",
@@ -389,7 +399,7 @@ def _error(exc: Exception) -> StateError:
         return StateError("state-stack", str(exc))
     if isinstance(exc, ValidationError):
         return StateError("state-contract", str(exc))
-    details = {key: getattr(exc, key) for key in ("table", "column", "row", "reason") if getattr(exc, key, None) is not None}
+    details = {key: getattr(exc, key) for key in ("table", "column", "field", "row", "reason") if getattr(exc, key, None) is not None}
     return StateError(getattr(exc, "code", "state-operation"), str(exc), details=details)
 
 
@@ -480,6 +490,15 @@ def _manifest_data(path: Path) -> dict:
 
 def _manifest(path: Path, model):
     return model.model_validate(_manifest_data(path))
+
+
+def _preservation_schema(bundle: Path) -> str:
+    """The schema a bundle declares; msutils' verified IDs do not report it."""
+    manifest = json.loads(_read(bundle / "manifest.json"))
+    schema = manifest.get("schema") if isinstance(manifest, dict) else None
+    if not isinstance(schema, str) or schema not in _RECONSTRUCTION:
+        raise StateError("preservation-schema", f"unsupported native preservation schema: {schema!r}")
+    return schema
 
 
 def _inventory(root: Path) -> tuple[tuple[FileEntry, ...], dict[str, str]]:
@@ -629,6 +648,8 @@ class DatasetStateStore:
             raise StateError("logical-integrity", "verified native/MSv4/payload roots disagree with the state manifest")
         if (ids.profile, ids.native_model) != _representation_contract(physical):
             raise StateError("native-contract", "verified preservation profile/model disagree with the representation")
+        if _preservation_schema(rep / "preservation") != physical.preservation_schema:
+            raise StateError("native-contract", "preservation bundle schema disagrees with the representation")
         if structural_signature(physical.observation) != physical.structural_signature:
             raise StateError("structural-signature", "recorded source signature disagrees with observation")
 
@@ -723,13 +744,14 @@ class DatasetStateStore:
                     raise StateError("source-changed", "source changed during export/capture")
                 files, nodes = _inventory(rep)
                 representation_type = (
-                    StateRepresentationV3 if ids.profile == "fixed-shape-defined-or-empty/v2" else StateRepresentationV2 if lossless_profile is not None else StateRepresentation
+                    StateRepresentationV3 if ids.profile != "fixed-shape-defined-or-empty/v1" else StateRepresentationV2 if lossless_profile is not None else StateRepresentation
                 )
                 physical = representation_type(
                     representation_id="sha256:" + "0" * 64,
                     state_id=state_id,
                     msv4_id=ids.msv4_logical_id,
                     payload_id=ids.payload_logical_id,
+                    preservation_schema=_preservation_schema(rep / "preservation"),
                     versions=versions,
                     source_spelling=spelling,
                     source=source,

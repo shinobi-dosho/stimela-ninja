@@ -78,6 +78,13 @@ def test_exact_round_trip_without_source_and_cli(tmp_path, monkeypatch):
     assert export_attempt.provenance.mapping_profile == adapter.ADAPTER
     assert export_attempt.provenance.msv4_schema == adapter.MSV4_SCHEMA
     assert export_attempt.provenance.producer_versions == physical.versions
+    # The recorded label is the schema the installed msutils wrote, not a constant.
+    bundle = store._load(exported.state_id)[0] / "preservation"
+    assert physical.preservation_schema == json.loads((bundle / "manifest.json").read_text())["schema"]
+    assert export_attempt.provenance.preservation_schema == physical.preservation_schema
+    others = {"msutils-native-preservation/v2", "msutils-native-preservation/v3"} - {physical.preservation_schema}
+    with pytest.raises(StateError, match="bundle schema disagrees"):
+        store._verify_rep(bundle.parent, physical.model_copy(update={"preservation_schema": others.pop()}))
     assert any("IrregularBaselineGrid" in item for item in physical.export_warnings)
     assert physical.zarr_metadata
     source.rename(tmp_path / "hidden.ms")
@@ -653,6 +660,47 @@ def test_native_profile_v2_state_round_trip_and_contract(tmp_path, monkeypatch):
     with pytest.raises(StateError, match="native-contract"):
         store.verify(results[0].state_id, results[0].representation_id)
     monkeypatch.setattr(adapter, "verify", original_verify)
+
+
+def test_record_column_state_round_trip_or_refusal(tmp_path, monkeypatch):
+    """CASA calibrator models: msutils bundle schema v3 carries them, v2 refuses them."""
+    import numpy as np
+    from casacore.tables import table
+
+    monkeypatch.setenv("SHINOBI_OWNERSHIP_REGISTRY", str(tmp_path / "owners.json"))
+    model = {"cl_0": {"flux": np.array([1.5, -0.0]), "type": "Point", "terms": 3}}
+    plain = make_state_ms(tmp_path / "plain.ms")
+    source = make_state_ms(tmp_path / "source.ms")
+    description = {"valueType": "record", "dataManagerType": "StandardStMan", "dataManagerGroup": "models", "option": 0, "maxlen": 0, "comment": "", "keywords": {}}
+    with table(str(source / "ANTENNA"), readonly=False, ack=False) as antenna:
+        antenna.addcols({"MODEL": description})
+        antenna.putcell("MODEL", 0, model)
+        antenna.putcell("MODEL", 1, {})
+    store = DatasetStateStore(tmp_path / "store", cache_dir=tmp_path / "cache")
+    schema = store._load(store.export(plain, block_rows=2).state_id)[2].preservation_schema
+    if schema == "msutils-native-preservation/v2":
+        with pytest.raises(StateError) as error:
+            store.export(source, block_rows=2)
+        assert error.value.code == "column-type"
+        assert error.value.details["table"] == "ANTENNA" and error.value.details["column"] == "MODEL"
+        return
+    result = store.export(source, block_rows=2)
+    _, logical, physical = store._load(result.state_id)
+    assert physical.schema_version == "shinobi-state-representation/v3"
+    assert (physical.profile, physical.native_model) == ("fixed-shape-defined-or-empty/v3", "msutils-native-model/v3")
+    assert (logical.profile, logical.native_model) == (physical.profile, physical.native_model)
+    assert store.verify(result.state_id).verified
+    source.rename(tmp_path / "hidden.ms")
+    restored = store.materialize(result.state_id, tmp_path / "restored.ms")
+    assert adapter.native_id(restored.destination) == result.state_id
+    provenance = read_state_attempt(restored.attempt).provenance
+    assert provenance.profile == "fixed-shape-defined-or-empty/v3"
+    assert provenance.reconstruction == "native-zarr-preservation-sidecar/v3"
+    with table(str(restored.destination / "ANTENNA"), ack=False) as antenna:
+        cell = antenna.getcell("MODEL", 0)["cl_0"]
+        assert list(cell) == ["flux", "type", "terms"] and (cell["type"], cell["terms"]) == ("Point", 3)
+        np.testing.assert_array_equal(cell["flux"].view(np.uint64), model["cl_0"]["flux"].view(np.uint64))
+        assert antenna.getcell("MODEL", 1) == {}
 
 
 def test_fixed_custom_and_undefined_columns(tmp_path, monkeypatch):

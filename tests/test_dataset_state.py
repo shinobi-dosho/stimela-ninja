@@ -216,6 +216,7 @@ def qualified_adapter(monkeypatch):
         return versions.get(name, "test")
 
     monkeypatch.setattr(adapter.metadata, "version", version)
+    monkeypatch.setattr(adapter.metadata, "requires", lambda _: ["numpy>=2", 'arcae<0.6,>=0.5.4; extra == "materialize"', 'arcae==0.5.4; extra == "exact-native"'])
     monkeypatch.setattr(adapter.metadata, "distribution", lambda _: SimpleNamespace(read_text=lambda _: json.dumps(direct)))
     apis = SimpleNamespace(**dict.fromkeys(("native_logical_id", "capture_native_preservation", "verify_native_preservation", "to_msv2"), lambda: None))
     monkeypatch.setitem(sys.modules, "msutils", apis)
@@ -303,6 +304,29 @@ def test_adapter_runtime_refuses_missing_apis(qualified_adapter, api):
     _, _, apis = qualified_adapter
     setattr(apis, api, None)
     with pytest.raises(ImportError, match="public APIs"):
+        adapter.runtime()
+
+
+@pytest.mark.parametrize("pinned", adapter.QUALIFIED_ARCAE)
+@pytest.mark.parametrize("installed", adapter.QUALIFIED_ARCAE)
+def test_adapter_runtime_pairs_arcae_with_the_installed_msutils(qualified_adapter, monkeypatch, pinned, installed):
+    versions, _, _ = qualified_adapter
+    versions["arcae"] = installed
+    monkeypatch.setattr(adapter.metadata, "requires", lambda _: [f"arcae=={pinned}; extra == 'exact-native'"])
+    if installed == pinned:
+        assert adapter.runtime()["arcae"] == installed
+    else:
+        with pytest.raises(ImportError, match="unqualified state stack"):
+            adapter.runtime()
+
+
+@pytest.mark.parametrize(
+    "requirements",
+    [None, [], ["arcae==0.6.0; extra == 'exact-native'"], ["arcae>=0.5.4; extra == 'exact-native'"], ["arcae==0.5.4; extra == 'reconstruction'"]],
+)
+def test_adapter_runtime_refuses_msutils_without_a_qualified_writer(qualified_adapter, monkeypatch, requirements):
+    monkeypatch.setattr(adapter.metadata, "requires", lambda _: requirements)
+    with pytest.raises(ImportError, match="does not pin a qualified arcae"):
         adapter.runtime()
 
 
@@ -400,3 +424,39 @@ def test_native_profile_pairs_and_legacy_representation_shape(tmp_path):
     assert current.lossless_profile is None
     with pytest.raises(ValidationError, match="profile and model versions disagree"):
         StateRepresentationV3(**common, profile="fixed-shape-defined-or-empty/v2", native_model="msutils-native-model/v1")
+    records = StateRepresentationV3(
+        **common, profile="fixed-shape-defined-or-empty/v3", native_model="msutils-native-model/v3", preservation_schema="msutils-native-preservation/v3"
+    )
+    assert records.schema_version == "shinobi-state-representation/v3"
+    with pytest.raises(ValidationError, match="requires native profile v2 or later"):
+        StateRepresentationV3(**common, profile="fixed-shape-defined-or-empty/v1", native_model="msutils-native-model/v1")
+    with pytest.raises(ValidationError, match="profile and model versions disagree"):
+        StateRepresentationV3(**common, profile="fixed-shape-defined-or-empty/v3", native_model="msutils-native-model/v2")
+
+    # Provenance names the bundle schema twice; the two must agree, and a
+    # representation written before schema v3 keeps its original labels.
+    for physical, version in ((old, "v2"), (explicit, "v2"), (current, "v2"), (records, "v3")):
+        provenance = StateProvenance.from_representation(physical, operation="export")
+        assert provenance.preservation_schema == f"msutils-native-preservation/{version}"
+        assert provenance.reconstruction == f"native-zarr-preservation-sidecar/{version}"
+    with pytest.raises(ValidationError, match="reconstruction sidecar versions disagree"):
+        StateProvenance.model_validate({**provenance.model_dump(), "reconstruction": "native-zarr-preservation-sidecar/v2"})
+
+
+@pytest.mark.parametrize("manifest", ["[]", "{}", '{"schema": null}', '{"schema": ["msutils-native-preservation/v2"]}', '{"schema": "msutils-native-preservation/v4"}'])
+def test_unknown_preservation_schema_refuses(tmp_path, manifest):
+    from shinobi.dataset_state import _preservation_schema
+
+    (tmp_path / "manifest.json").write_text(manifest)
+    with pytest.raises(StateError, match="preservation-schema"):
+        _preservation_schema(tmp_path)
+
+
+def test_upstream_refusal_keeps_its_location():
+    from shinobi.dataset_state import _error
+
+    refusal = ValueError("record value has no exact form")
+    refusal.code, refusal.table, refusal.column, refusal.field, refusal.row = "record-field", "SOURCE", "SOURCE_MODEL", "cl_0.flux", 0
+    error = _error(refusal)
+    assert error.code == "record-field"
+    assert error.details == {"table": "SOURCE", "column": "SOURCE_MODEL", "field": "cl_0.flux", "row": 0}
