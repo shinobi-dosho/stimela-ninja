@@ -22,6 +22,7 @@ this submits or polls.
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import tempfile
@@ -30,12 +31,15 @@ from pathlib import Path
 from typing import Any
 
 from shinobi.backends import Backend, register
+from shinobi.backends._stream import INTERRUPT_POLL_SECONDS, refuse_if_stopped
 from shinobi.backends.container import build_container_argv
 from shinobi.backends.slurm_script import build_sbatch_script, parse_sbatch_job_id, sacct_job_fields, sbatch_resource_opts
 from shinobi.config import AppConfig
 from shinobi.exceptions import BackendError
 from shinobi.results import BackendRun
 from shinobi.steps.schema import Cab
+
+logger = logging.getLogger(__name__)
 
 # sacct job states that mean the job is done and won't change again.
 # ExitCode is only meaningful once a job reaches one of these.
@@ -129,6 +133,7 @@ class SlurmBackend(Backend):
 
     def _wait(self, job_id: str) -> int:
         while True:
+            refuse_if_stopped()
             proc = subprocess.run(
                 ["sacct", "-j", job_id, "--format=JobID,State,ExitCode", "--noheader", "--parsable2"],
                 capture_output=True,
@@ -139,7 +144,13 @@ class SlurmBackend(Backend):
                 state = fields[1].strip().split()[0]  # strip suffixes e.g. "CANCELLED by 1000"
                 if state in _TERMINAL_STATES:
                     return int(fields[2].split(":")[0])
-            time.sleep(self.poll_interval)
+            # In short turns: on a recipe's worker thread no signal cuts a
+            # sleep short, and the interrupted recipe waits for this thread.
+            left = self.poll_interval
+            while left > 0:
+                refuse_if_stopped()
+                time.sleep(min(left, INTERRUPT_POLL_SECONDS))
+                left -= INTERRUPT_POLL_SECONDS
 
     def run(
         self,
@@ -171,6 +182,8 @@ class SlurmBackend(Backend):
 
         Raises:
             BackendError: If `sbatch` submission fails.
+            KeyboardInterrupt: If the run was interrupted while the job was
+                pending or running. The job is left as it is.
         """
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -180,7 +193,11 @@ class SlurmBackend(Backend):
             script_path.write_text(self._script(cab, argv, inputs, stdout_path, stderr_path, pin=pin))
 
             job_id = self._submit(script_path)
-            returncode = self._wait(job_id)
+            try:
+                returncode = self._wait(job_id)
+            except KeyboardInterrupt:
+                logger.warning("%s: interrupted; Slurm job %s is left as it is -- cancel it with `scancel %s`", cab.name, job_id, job_id)
+                raise
 
             stdout = stdout_path.read_text() if stdout_path.exists() else ""
             stderr = stderr_path.read_text() if stderr_path.exists() else ""

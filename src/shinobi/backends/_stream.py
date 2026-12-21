@@ -265,6 +265,9 @@ _IMPATIENT = threading.Event()
 _TERMINATE_CALLS = 0
 # The same count, never reset (see `termination_count`).
 _TERMINATIONS = 0
+# On a thread working for a recipe, `_TERMINATIONS` as it was when the
+# outermost recipe started (see `run_for`). Unset on every other thread.
+_WORKING_FOR = threading.local()
 
 
 # Where the Linux process table is read; a module constant so tests can point
@@ -756,6 +759,84 @@ def termination_count() -> int:
     return _TERMINATIONS
 
 
+class RunStopped(KeyboardInterrupt):
+    """Raised on a worker thread instead of starting work for a run that has
+    been told to stop, or instead of the result of work that was stopped (see
+    `refuse_if_stopped`).
+
+    A `KeyboardInterrupt`, because that is what ended the run and what its
+    unwinding expects: only the main thread is sent the real one. A type of
+    its own, because it follows from a `terminate_all` and so must not cause
+    another, which would count as the user asking twice.
+    """
+
+
+def run_start() -> int:
+    """`termination_count()` when the run this thread works for started.
+
+    For a recipe about to start, which may be nested in one that has been told
+    to stop since: taking the count afresh would make it look untouched.
+    """
+    return getattr(_WORKING_FOR, "start", _TERMINATIONS)
+
+
+def run_for(start: int, function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """Call `function` as part of the run that began at `start` (a
+    `run_start()`), unless that run has been told to stop.
+
+    What a recipe submits to its pool. `terminate_all` reaches the children
+    that exist when it is called, and a worker still preparing a step has none
+    yet. Knowing which run it works for is how the worker finds out before it
+    starts one. The mark belongs to this thread: a thread the step's own code
+    starts does not carry it.
+    """
+    outer = getattr(_WORKING_FOR, "start", None)
+    _WORKING_FOR.start = start
+    try:
+        refuse_if_stopped()
+        return function(*args, **kwargs)
+    finally:
+        if outer is None:
+            del _WORKING_FOR.start
+        else:
+            _WORKING_FOR.start = outer
+
+
+def refuse_if_stopped() -> None:
+    """Raise `RunStopped` if the run this thread works for was told to stop.
+
+    Called before anything that starts work, and before what a stopped child
+    left is taken for a result. That means every recipe under way in this
+    process, on whichever thread: `terminate_all` stops them all. Never raises on a thread that is
+    not a recipe's worker: the main thread gets the interrupt itself.
+    """
+    if run_start() != _TERMINATIONS:
+        raise RunStopped("the run was interrupted")
+
+
+def stop_on_interrupt(reason: str) -> Callable[..., bool]:
+    """An `ExitStack` exit callback that stops the work of an interrupted
+    recipe before anyone waits for it to finish.
+
+    An interrupt is delivered to the *main* thread only. Every worker is
+    parked inside its own `run_streaming`, blocked on a child that knows
+    nothing about it -- so whatever joins those threads would wait on
+    containers nobody has told to stop. Push this *after* everything that
+    waits for the workers, so that it runs before them (callbacks are LIFO).
+
+    One sweep is enough. It stops the children that exist, and a worker that
+    has yet to start one either sees that the run was stopped and does not, or
+    stops it itself (see `run_streaming`).
+    """
+
+    def unwind(exc_type: type[BaseException] | None, exc: BaseException | None, tb: object) -> bool:
+        if exc_type is not None and issubclass(exc_type, (KeyboardInterrupt, SystemExit)) and not issubclass(exc_type, RunStopped):
+            terminate_all(reason=reason)
+        return False  # never suppress; this is a hook, not a handler
+
+    return unwind
+
+
 def still_running() -> list[str]:
     """Labels of the children not confirmed stopped since `forget_unconfirmed`.
 
@@ -1011,11 +1092,10 @@ class _DeferredInterrupts:
 
     Handlers belong to the main thread, which is also the only one they
     interrupt, so elsewhere this does nothing at all: a worker's launch is not
-    interrupted by them in the first place. That is not to say a worker's
-    launch is covered: its child, between `Popen` and registration, is just
-    as invisible to a `terminate_all` the main thread runs meanwhile. Every
-    recipe step runs on a worker, so closing that belongs to how a recipe
-    unwinds (#312), not here.
+    interrupted by them in the first place. Its child, between `Popen` and
+    registration, is just as invisible to a `terminate_all` the main thread
+    runs meanwhile, which `run_streaming` deals with by looking, as it
+    registers the child, whether there has been one.
     """
 
     def __init__(self) -> None:
@@ -1211,8 +1291,10 @@ def run_streaming(
     thread is held until it is registered, then acted on (see
     `_DeferredInterrupts`). Only signals with a Python-level handler are held,
     which the CLI arranges; and while `Popen` itself runs, none interrupts it,
-    so a launch that hangs is not interruptible until it returns. A launch on
-    a worker thread, as every recipe step's is, is not covered (#312).
+    so a launch that hangs is not interruptible until it returns. On a recipe's
+    worker thread, which no signal interrupts, nothing is launched once the run
+    has been told to stop, and a child whose launch was already under way is
+    torn down as soon as it is registered.
 
     Once an interrupted child is confirmed stopped, its output is read to the
     end for at most `READER_DRAIN_SECONDS` more; a process that left its
@@ -1244,6 +1326,9 @@ def run_streaming(
             not be confirmed stopped. Replaces the original interrupt (kept
             as `__cause__`) so that no caller unwinding past this point
             treats the workspace as safe to clean up.
+        RunStopped: On a recipe's worker thread, if the run was told to stop
+            before the child had exited, even if it then exited 0. Nothing is
+            left running.
     """
     head = _head_limit if head_lines is None else head_lines
     tail = _tail_limit if tail_lines is None else tail_lines
@@ -1259,6 +1344,7 @@ def run_streaming(
     child: _Child | None = None
     threads: list[threading.Thread] = []
     try:
+        refuse_if_stopped()
         # Launched and registered inside the `try`, with interrupts held until
         # both are done: an interrupt in between would leave the child
         # running behind a run that reports it stopped.
@@ -1276,12 +1362,19 @@ def run_streaming(
             )
             child = _Child(proc=proc, label=label, runtime_stop=stop)
             with _LIVE_LOCK:
-                if not _LIVE:
+                # `terminate_all` counts itself and lists the children under
+                # this lock, so a child it did not list is one that finds the
+                # count changed here, and nothing falls between the two. That
+                # child has existed for an instant, so it does not matter that
+                # `_IMPATIENT` may already be set and cost it the SIGTERM
+                # grace -- but it must not count as a fresh burst of work.
+                _LIVE[proc.pid] = child
+                refuse_if_stopped()
+                if len(_LIVE) == 1:
                     # A fresh burst of work: whatever happened to the last one,
                     # this run starts entitled to the full grace period again.
                     _TERMINATE_CALLS = 0
                     _IMPATIENT.clear()
-                _LIVE[proc.pid] = child
         # Daemons, so that output held open by something teardown does not
         # own (see `_drain_readers`) cannot keep the interpreter from exiting.
         threads = [
@@ -1307,6 +1400,12 @@ def run_streaming(
         # and does not signal an id that may have been handed on. Whether only
         # zombies are left does not matter for that, so no `/proc` scan.
         _group_alive(child, scan=False)
+        # A tool can answer SIGTERM by exiting 0 with half its output written.
+        # Only the worker knows it was told to stop, and returning that as a
+        # success would have it cached. `terminate_all` counts itself before
+        # it signals anyone, so this cannot miss one it stopped; a step that
+        # finished by itself just then is given up with the rest of the run.
+        refuse_if_stopped()
         return BackendRun(
             returncode=returncode,
             stdout=out_buf.text(),

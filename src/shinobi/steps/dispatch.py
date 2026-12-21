@@ -28,7 +28,17 @@ from typing import Any, Callable, Sequence
 
 from pydantic import BaseModel, Field, ValidationError, create_model
 from shinobi._input_schema import validate_input_model, validate_scope_input_models
-from shinobi.backends._stream import INTERRUPT_POLL_SECONDS, TeardownIncomplete, display_label, exception_chain, terminate_all, termination_count
+from shinobi.backends._stream import (
+    INTERRUPT_POLL_SECONDS,
+    TeardownIncomplete,
+    display_label,
+    exception_chain,
+    refuse_if_stopped,
+    run_for,
+    run_start,
+    stop_on_interrupt,
+    termination_count,
+)
 from shinobi.cache import (
     ExecutionIdentity,
     ProvenanceKey,
@@ -1001,7 +1011,7 @@ def _attach_partial_result(
             steps that did not finish.
         errors: Everything that raised: step index, slice index, the scope
             dispatched, and the exception.
-        terminations: `termination_count()` when the recipe started.
+        terminations: `run_start()` when the recipe started.
         failed: The step whose failure `exc` reports, as an entry of `errors`
             or, for a step that exited non-zero, with neither scope nor
             exception; None if no step failed.
@@ -2210,6 +2220,9 @@ def _dispatch(
         if cacheable:
             contract = product_contract(scope, prepared_for_key)
             fallback_capture = ProductCapture(scope, ctx.prepare_inputs(), Path.cwd())
+        # The run may have been stopped while this step was being prepared. A
+        # function body runs in this process, where nothing could stop it.
+        refuse_if_stopped()
         if func is None:
             result = ctx.run()
         else:
@@ -2492,6 +2505,8 @@ def _run_cab(
         read_fingerprint(read, require=True)
     staged_reads = stage_derived_reads(cab, run_inputs, workspace, sandbox_dir) if sandbox_dir is not None else {}
     if clear_outputs:
+        # A step that will not start must not delete what its last run made.
+        refuse_if_stopped()
         clear_stale_outputs(cab, run_inputs, workspace, sandboxed=sandbox_dir is not None)
     created = prepare_output_parents(cab, run_inputs, run_cwd)
     prepared_observations = observe_prepared_parents(created)
@@ -2519,6 +2534,10 @@ def _run_cab(
     # backend and may rely on this versioned plan, so it must be explicit.
     if dataset_plan is not None:
         backend_kwargs["dataset_plan"] = dataset_plan
+    # For a backend that starts work other than through `run_streaming`, which
+    # looks again itself. One interrupted between here and its submission still
+    # submits.
+    refuse_if_stopped()
     run = backend.run(cab, argv, run_inputs, **backend_kwargs)
     _report_elision(run, label or cab.name, wrangled=bool(cab.wranglers))
     lines = run.stdout.splitlines() + run.stderr.splitlines()
@@ -2893,7 +2912,7 @@ def _run_recipe(
         budget = Budget(totals)
         logger.info("recipe %s: admitting steps against a budget of %s (%s)", recipe.name, totals.describe(), source)
 
-    terminations = termination_count()
+    terminations = run_start()
     results: dict[str, StepResult] = {}
     indeg = [len(graph.deps[i]) for i in range(len(graph.names))]
     ready: list[int] = [i for i, d in enumerate(indeg) if d == 0]
@@ -2951,24 +2970,6 @@ def _run_recipe(
         held.clear()
         budget.abandon()
 
-    def _teardown_on_interrupt(exc_type, exc, tb) -> bool:
-        """On Ctrl-C, stop the work before anyone waits for it to finish.
-
-        An interrupt is delivered to the *main* thread only. Every worker is
-        parked inside its own `run_streaming`, blocked on a child that knows
-        nothing about it -- so the pool's `__exit__`, which joins those
-        threads, would wait on containers nobody has told to stop. That is
-        not a leak that shows up later: it hangs ninja at the exact moment
-        the user asked it to stop, with the whole run still burning CPU.
-
-        Registered *after* the pool so it runs *before* `pool.__exit__` in
-        the unwind (callbacks are LIFO), which is the whole point -- killing
-        the children is what lets the join it precedes actually complete.
-        """
-        if exc_type is not None and issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
-            terminate_all(reason=f"recipe '{recipe.name}' interrupted")
-        return False  # never suppress; this is a hook, not a handler
-
     # `ExitStack`, not a plain `with`: callbacks run in reverse order of
     # registration, so `_return_reservations` (registered first) runs *after*
     # the pool's `__exit__` has joined every in-flight future -- reservations
@@ -2976,7 +2977,7 @@ def _run_recipe(
     with ExitStack() as stack:
         stack.callback(_return_reservations)
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=max_workers))
-        stack.push(_teardown_on_interrupt)
+        stack.push(stop_on_interrupt(f"recipe '{recipe.name}' interrupted"))
 
         def _release_dependents(i: int) -> None:
             for dependent in graph.dependents[i]:
@@ -3094,6 +3095,8 @@ def _run_recipe(
                 child_leaf_inputs = _slice_descendants(leaf_inputs, id(ref), slice_idx)
                 child_planned_inputs = _slice_descendants(planned_leaf_inputs, id(ref), slice_idx)
             fut = pool.submit(
+                run_for,
+                terminations,
                 _dispatch,
                 ref.step,
                 ref.func,
@@ -3260,12 +3263,15 @@ def _run_recipe(
                     i, slice_idx = futures.pop(fut)
                     demand, was_backfill = held.pop(fut, (_NO_RESOURCES, False))
                     try:
-                        try:
-                            res = fut.result()
-                        except BaseException as exc:  # noqa: BLE001 -- re-raised below
+                        # Asked for rather than caught: an interrupt landing here
+                        # is this thread's own, and must unwind rather than
+                        # pass for the step's failure.
+                        exc = fut.exception()
+                        if exc is not None:
                             errors.append((i, slice_idx, recipe.steps[i].step, exc))
                             stop = True
                             continue
+                        res = fut.result()
                         if slice_idx is None:
                             _step_completed(i, res)
                         else:
@@ -3289,8 +3295,12 @@ def _run_recipe(
                             budget.release(demand, backfilled=was_backfill)
             elif parked:
                 # Nothing of ours is running and the head unit doesn't fit:
-                # only another recipe sharing this budget can unblock us.
-                budget.wait_for_change(generation)
+                # only another recipe sharing this budget can unblock us. Or
+                # nothing can: an interrupted outer recipe gives back what its
+                # finished steps held only after joining this one, so look
+                # whether the run was stopped rather than wait for that.
+                refuse_if_stopped()
+                budget.wait_for_change(generation, INTERRUPT_POLL_SECONDS)
             parked, generation = submit_ready()
 
     def _attach_completed(error: Exception, failed: tuple[int, int | None, Scope | None, BaseException | None] | None) -> None:

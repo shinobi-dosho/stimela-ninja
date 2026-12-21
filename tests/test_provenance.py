@@ -7,9 +7,11 @@ import json as _json
 import multiprocessing
 import pickle
 import re
+import sys
 import threading
 import warnings
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
@@ -1068,6 +1070,102 @@ def test_steps_stopped_by_terminate_all_leave_no_manifest(scripted, monkeypatch)
 
     _failure(_recipe("r", scripted("ok"), scripted("killed", killed)))
     assert _manifests() == []
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_no_step_begins_once_the_run_was_told_to_stop(scripted, nested):
+    """Whatever would run it: a function body in this process, which nothing
+    could stop, or a backend that submits a job elsewhere."""
+    from shinobi import pystep
+
+    ran = []
+
+    def stopped(v):
+        _stream.terminate_all()
+        return 0
+
+    @pystep()
+    def body(v: int = 0) -> _M:
+        ran.append("body")
+        return _M()
+
+    steps = [_recipe("inner", scripted("tool", stopped), body), body] if nested else [scripted("tool", stopped), body]
+    _failure(_recipe("r", *steps))
+    assert ran == [] and _manifests() == []
+
+
+class _Out(BaseModel):
+    out: Path = Path("out.txt")
+
+
+def _makes_out(out: Path = Path("out.txt")) -> _Out:  # out-of-process, so not local to the test
+    return _Out()
+
+
+@pytest.mark.parametrize("kind", ["cab", "pystep"])
+def test_a_step_that_will_not_start_keeps_its_previous_output(monkeypatch, tmp_path, kind):
+    from shinobi import pystep
+    from shinobi.steps import dispatch, pyfunc
+    from shinobi.steps.schema import Cab, ParamMeta
+
+    monkeypatch.chdir(tmp_path)
+
+    if kind == "cab":
+        step = Cab(name="s", command="true", inputs_model=_Out, outputs_model=_Out, field_meta={"out": ParamMeta()})
+        module = dispatch
+    else:
+        step = pystep(venv=sys.prefix, backend="venv")(_makes_out)
+        module = pyfunc
+    cleared = []
+    validate = module.validate_declared_writes
+    monkeypatch.setattr(module, "validate_declared_writes", lambda *a, **k: (_stream.terminate_all(), validate(*a, **k))[1])
+    monkeypatch.setattr(module, "clear_stale_outputs", lambda *a, **k: cleared.append(a))
+    error = _failure(_recipe("r", step))
+    assert "the run was interrupted" in str(error)
+    assert cleared == []
+
+
+@pytest.mark.parametrize("placed", [False, True], ids=["ordinary", "mixed"])
+def test_an_interrupt_while_a_result_is_read_is_not_a_failed_step(scripted, monkeypatch, placed):
+    """It used to be recorded as the step's failure, so nothing was stopped."""
+    from concurrent.futures import Future
+
+    from shinobi import SlurmPlacement
+    from shinobi.config import AppConfig
+
+    recipe = _recipe("r", _recipe("inner", scripted("ok")))
+    if placed:
+        recipe.steps[0].placement = SlurmPlacement()
+
+    def interrupted(future, *args):
+        if threading.current_thread() is threading.main_thread():
+            raise KeyboardInterrupt
+        return real(future, *args)
+
+    real = Future.exception
+    monkeypatch.setattr(Future, "exception", interrupted)
+    before = _stream.termination_count()
+    with pytest.raises(KeyboardInterrupt):
+        recipe(v=7, _config=AppConfig())
+    assert _stream.termination_count() == before + 1
+
+
+@pytest.mark.parametrize("prepared_by", ["build_argv", "ProductCapture"])
+def test_a_step_stopped_during_its_preparation_never_reaches_its_backend(scripted, monkeypatch, prepared_by):
+    from shinobi.steps import dispatch
+
+    ran = []
+    real = getattr(dispatch, prepared_by)
+
+    def interrupted(*args, **kwargs):
+        _stream.terminate_all()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dispatch, prepared_by, interrupted)
+    recipe = _recipe("r", scripted("tool", lambda v: ran.append(v) or 0))
+    recipe.steps[0].step.cache = True
+    _failure(recipe)
+    assert ran == []
 
 
 @pytest.mark.parametrize("nested", [False, True])
