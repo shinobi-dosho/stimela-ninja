@@ -172,13 +172,20 @@ their published restart-generation records were the attempts selected by
 finalization. The checker passed every state vector and the final MS was
 exactly ``vis[two]|image[requeued]|venv-requeued[4242]``.
 
-The gate does not pass at present. Rerun on 2026-12-21 from ``198cb35`` plus the
-native backend declarations, the clean, cached, invalidation, source-capture and
-``S2`` phases passed (jobs 1020--1073). The ``W_RESULT`` phase failed: image jobs
+The first 2026-12-21 rerun used ``198cb35`` plus the native backend declarations.
+The clean, cached, invalidation, source-capture and ``S2`` phases passed
+(jobs 1020--1073). In the ``W_RESULT`` phase, image jobs
 1077 and 1083 were not rewound to the ``split`` state and ran on the previous
 run's output, which left ``boundary[W_RESULT]`` in the final MS twice. The
 requeue phases did not run. Records are under
 ``/data/issue281-20261221/gates-1/m3``.
+
+The complete gate passed on Kudu/Nyala on 2026-12-21 with the recipe-input
+snapshot fix (jobs 1230--1307). Image jobs 1275 and 1287 exited 86 at ``S2``
+and ``W_RESULT``. Both retries restored exact content. The image and venv
+mutators (1299 and 1306) each requeued once, and the fresh-process checker
+verified their restart records and the final MS contents. Records are under
+``/data/m3-fix-BOp8Grw2/run``.
 
 ## Physical M4 strict-MSv2 lifecycle probe
 

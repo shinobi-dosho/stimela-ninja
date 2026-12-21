@@ -50,7 +50,7 @@ from shinobi.cache import (
     resolve_input_keys,
     set_content_sample,
 )
-from shinobi.snapshots import SnapshotGuard, announce_run, eligible_fields, get_journal, mutation_paths, new_run_id, reconcile
+from shinobi.snapshots import SnapshotGuard, announce_run, eligible_fields, get_journal, mutation_paths, new_run_id, reconcile, singleton_boundary_fields
 from shinobi.config import AppConfig
 from shinobi.exceptions import BackendError, CabRunError, DatasetLifecycleUnavailableError, DatasetLifecycleViolationError, ParameterError, ShinobiError, StepError
 from shinobi.graph import build_graph
@@ -1086,6 +1086,9 @@ def _snapshot_guard(
     config: AppConfig,
     success_record: Path | None,
     success_step_path: str | None,
+    *,
+    boundary_fields: frozenset[str],
+    assembled_boundary_fields: frozenset[str],
 ) -> SnapshotGuard | None:
     """A `SnapshotGuard` for this step, or `None` if it mutates nothing.
 
@@ -1113,7 +1116,9 @@ def _snapshot_guard(
         creators = ordinary_creator_paths(scope, ctx._planned_inputs.inputs, workspace=ctx._dataset_lifecycle.workspace, dataset_resources=ctx.workflow_dataset_resources())
         if creators and mutated_path_fields(scope) <= creators.keys() and all(ctx._planned_inputs.ordinary_paths.get(name) == path for name, path in creators.items()):
             return None
-    protected, excluded = eligible_fields(scope, prepared, input_keys, wired_fields, slice_index is not None)
+    protected, excluded = eligible_fields(
+        scope, prepared, input_keys, wired_fields, slice_index is not None, boundary_fields=boundary_fields, assembled_boundary_fields=assembled_boundary_fields
+    )
     for exclusion in excluded:
         if (cache_path, exclusion.field) not in _snapshot_warned:
             _snapshot_warned.add((cache_path, exclusion.field))
@@ -1258,6 +1263,7 @@ def _dispatch(
     _leaf_inputs: dict[int | tuple[int, ...], tuple[BaseModel, bool]] | None = None,
     _boundary_fields: frozenset[str] = frozenset(),
     _boundary_elements: frozenset[tuple[str, int]] = frozenset(),
+    _assembled_boundary_fields: frozenset[str] = frozenset(),
     overwrite_steps: Sequence[str] = (),
     **kwargs: Any,
 ) -> StepResult:
@@ -1882,6 +1888,8 @@ def _dispatch(
                     _result_commit=_result_commit,
                     _publication_gate=_publication_gate,
                     _workspace_claimed=True,
+                    _boundary_fields=_boundary_fields,
+                    _assembled_boundary_fields=_assembled_boundary_fields,
                     overwrite_steps=overwrite_steps,
                     _dataset_lifecycle=_dataset_lifecycle,
                     _validated_inputs=validated_inputs,
@@ -2193,6 +2201,8 @@ def _dispatch(
                 config,
                 _snapshot_success_record,
                 _snapshot_success_step_path,
+                boundary_fields=_boundary_fields,
+                assembled_boundary_fields=_assembled_boundary_fields,
             )
             if snapshots_enabled
             else None
@@ -3113,24 +3123,19 @@ def _run_recipe(
                 _config=config,
                 _budget=budget,
                 _input_keys=sub_input_keys,
-                # The *declared* wiring, not just the keyed subset. Tier 1
-                # has to tell "unwired boundary path" from "wired to a
-                # producer that had no cache key" -- `_input_keys` omits
-                # both, and they need opposite treatment (the first is
-                # named from the journal, the second cannot be named at
-                # all). See `snapshots.eligible_fields`.
+                # Tier 1 uses the declared wiring to recognize producers
+                # whose keys are absent from `_input_keys`.
                 _wired_fields=set(ref.wiring),
-                # Fields wired straight from a top-level recipe's own inputs.
-                # They carry no producer key because they have no producer:
-                # they are the workflow boundary, not a keyless upstream step.
-                # Only the strict dataset guard distinguishes the two (see
-                # `_strict_snapshot_guard`); ordinary Tier 1 is unchanged.
+                # Top-level recipe inputs carry no producer key. Tier 1 names
+                # these boundary paths from the journal. Nested recipe inputs
+                # retain their inbound producer provenance.
                 _boundary_fields=frozenset(field for field, source in ref.wiring.items() if isinstance(source, InputRef)) if input_keys is None else frozenset(),
                 _boundary_elements=frozenset(
                     (field, index) for field, source in ref.wiring.items() if isinstance(source, list) for index, one in enumerate(source) if isinstance(one, InputRef)
                 )
                 if input_keys is None
                 else frozenset(),
+                _assembled_boundary_fields=singleton_boundary_fields(ref) if input_keys is None else frozenset(),
                 _run_id=run_id,
                 _slice_index=slice_idx,
                 _leaf_inputs=child_leaf_inputs,

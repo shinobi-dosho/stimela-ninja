@@ -114,7 +114,7 @@ from shinobi.cache import ProvenanceKey, _hash_path
 from shinobi.clonefs import CloneTier, can_afford, clone_tree, probe, tree_size
 from shinobi.exceptions import DatasetLifecycleUnavailableError
 from shinobi.storage import JsonFileStore, SharedFileLock
-from shinobi.steps.schema import Scope, mutated_path_fields
+from shinobi.steps.schema import InputRef, Scope, StepRef, mutated_path_fields
 
 logger = logging.getLogger("shinobi.snapshots")
 
@@ -619,12 +619,20 @@ def _single_key(key: Any) -> ProvenanceKey | None:
     return None
 
 
+def singleton_boundary_fields(ref: StepRef) -> frozenset[str]:
+    """Fields assembled from exactly one declared recipe input reference."""
+    return frozenset(field for field, source in ref.wiring.items() if isinstance(source, list) and len(source) == 1 and isinstance(source[0], InputRef))
+
+
 def eligible_fields(
     scope: Scope,
     prepared: dict[str, Any],
     input_keys: dict[str, Any] | None,
     wired_fields: set[str] | None,
     is_scatter_slice: bool,
+    *,
+    boundary_fields: frozenset[str] = frozenset(),
+    assembled_boundary_fields: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Path], list[Excluded]]:
     """Split `scope`'s mutated path fields into the ones Tier 1 protects and
     the ones it loudly declines to.
@@ -634,6 +642,10 @@ def eligible_fields(
     key -- shared rather than reimplemented, because a snapshotter and a
     keyer that disagreed about what "mutated" means would roll back content
     the key still vouched for.
+
+    Explicit top-level recipe inputs are boundary paths, including a whole
+    singleton container or a singleton assembled from one recipe input.
+    They use the same naming as paths passed directly to a step.
 
     Exclusions, all of them loud:
 
@@ -679,8 +691,19 @@ def eligible_fields(
         wired = name in wired_fields if wired_fields is not None else name in keys
         key = _single_key(keys.get(name))
         if wired and key is None:
-            excluded.append(Excluded(name, "wired to a producer with no cache key (uncached or uncacheable), so the state it consumes has no name"))
-            continue
+            # Count validated values here, since mutation_paths drops None.
+            supplied = prepared[name]
+            container = isinstance(supplied, (list, tuple))
+            if name in boundary_fields or name in assembled_boundary_fields:
+                if container and len(supplied) != 1:
+                    excluded.append(Excluded(name, "the boundary field is a container with more than one element"))
+                    continue
+                if name in assembled_boundary_fields and not container:
+                    excluded.append(Excluded(name, "the assembled boundary field did not validate as a singleton container"))
+                    continue
+            else:
+                excluded.append(Excluded(name, "wired to a producer with no cache key (uncached or uncacheable), so the state it consumes has no name"))
+                continue
         if key is not None and key.producer_field is None:
             excluded.append(Excluded(name, "wired to a scattered producer, whose gathered key stands for every slice at once and so names no one state"))
             continue
@@ -1178,7 +1201,7 @@ class SnapshotGuard:
         if key is not None and key.producer_field is not None:
             return state_name(str(key), key.producer_field, key.element_index)
         if chain is not None:
-            # An unwired boundary path. What this step consumed last time it
+            # A boundary path. What this step consumed last time it
             # succeeded is the honest answer; failing that the head, which is
             # the mid-first-mutation recovery case -- the *live* fingerprint
             # would name the corruption itself.

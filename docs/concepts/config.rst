@@ -290,6 +290,11 @@ before the step that needs it re-runs.
 * ``off``: the escape hatch -- no snapshots, no journal, no restores, leaving
   exactly the plain skip-cache behaviour described above.
 
+Local execution and detached ``--worker`` runs treat a path wired from the
+top-level recipe's own input as a boundary path for snapshot naming. The same
+rule applies to singleton containers wired as a whole or assembled from one
+recipe input.
+
 Anything the snapshot layer cannot name -- a scattered or many-valued mutated
 field, a path produced by an uncached step, a snapshot that could not fit --
 is left alone with a warning, and runs exactly as it would with snapshots

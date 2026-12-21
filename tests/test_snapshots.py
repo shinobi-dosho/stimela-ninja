@@ -9,15 +9,16 @@ is possible.
 import json
 import os
 from pathlib import Path
+from typing import Annotated
 
 import pytest
 import shinobi
-from pydantic import BaseModel
+from pydantic import BaseModel, BeforeValidator
 
 from shinobi.cache import get_cache_manifest
 from shinobi.config import AppConfig
-from shinobi.snapshots import HeadStatus, Marker, SnapshotGuard, chain_id, faults, get_journal, orphan_trash, reconcile, state_name
-from shinobi.steps import InputRef, OutputRef, Recipe
+from shinobi.snapshots import HeadStatus, Marker, SnapshotGuard, chain_id, eligible_fields, faults, get_journal, orphan_trash, reconcile, state_name
+from shinobi.steps import InputRef, OutputRef, Recipe, SlurmPlacement
 
 
 class MsOut(BaseModel):
@@ -477,7 +478,8 @@ def test_a_list_valued_mutated_field_is_excluded_loudly(tmp_path, caplog):
     assert _read(a) == "a|touched"
 
 
-def test_a_single_element_list_mutated_field_is_protected(tmp_path):
+@pytest.mark.parametrize("source", ["direct", "whole", "assembled", "placed"])
+def test_a_single_element_list_mutated_field_is_protected(tmp_path, source):
     """`["/x/obs.ms"]` names exactly one path, so the "one name cannot stand
     for N paths" objection does not apply -- and this is how an imager
     declaring `List[MS]` is actually invoked on one measurement set, which is
@@ -499,11 +501,64 @@ def test_a_single_element_list_mutated_field_is_protected(tmp_path):
         _write(vis[0], _read(vis[0]) + "|touched")
         return OneOut(vis=vis)
 
-    solo(vis=[ms], cache=True, cache_dir=str(cache_dir))
+    if source == "direct":
+        solo(vis=[ms], cache=True, cache_dir=str(cache_dir))
+    else:
+        whole_list = source == "whole"
+        ref = InputRef(field="vis" if whole_list else "ms")
+        recipe = Recipe(name="recipe", inputs_model=OneIn if whole_list else MsOut, outputs_model=OneOut, output_wiring={"vis": OutputRef(step="solo", field="vis")})
+        recipe.add_step("solo", solo, vis=ref if whole_list else [ref], placement=SlurmPlacement() if source == "placed" else None)
+        recipe(cache=True, cache_dir=str(cache_dir), **({"vis": [ms]} if whole_list else {"ms": ms}))
 
     chain = _chain_of(cache_dir, ms)
     assert chain is not None, "a single-element list should be tracked, not excluded"
     assert chain.head is not None
+    journal = get_journal(str(cache_dir))
+    assert _read(journal.snapshot_dir(chain.head)) == "raw|touched"
+
+
+def test_validated_singleton_from_mixed_wiring_cannot_hide_keyless_producer(tmp_path, caplog):
+    class Outputs(BaseModel):
+        vis: list[Path]
+
+    producer_path = tmp_path / "producer.ms"
+    boundary_path = tmp_path / "boundary.ms"
+    _write(boundary_path, "boundary")
+
+    @shinobi.pystep(cache=False)
+    def produce() -> MsOut:
+        _write(producer_path, "produced")
+        return MsOut(ms=producer_path)
+
+    @shinobi.pystep()
+    def mutate(vis: Annotated[list[Path], BeforeValidator(lambda paths: paths[-1:])]) -> Outputs:
+        _write(vis[0], _read(vis[0]) + "|touched")
+        return Outputs(vis=vis)
+
+    recipe = Recipe(name="mixed-wiring", inputs_model=MsOut, outputs_model=Outputs)
+    recipe.add_step("produce", produce)
+    recipe.add_step("mutate", mutate, vis=[recipe.inputs.ms, recipe.outputs.produce.ms])
+    recipe.set_output("vis", recipe.outputs.mutate.vis)
+    cache_dir = tmp_path / "cache"
+
+    recipe(ms=boundary_path, cache=True, cache_dir=str(cache_dir))
+
+    assert _read(producer_path) == "produced|touched"
+    assert "wired to a producer with no cache key" in caplog.text
+    assert _chain_of(cache_dir, producer_path) is None
+
+
+def test_whole_boundary_list_with_null_is_not_a_singleton(tmp_path):
+    class Paths(BaseModel):
+        vis: list[Path | None]
+
+    @shinobi.pystep()
+    def mutate(vis: list[Path | None]) -> Paths:
+        return Paths(vis=vis)
+
+    protected, excluded = eligible_fields(mutate.step, {"vis": [tmp_path / "track.ms", None]}, {}, {"vis"}, False, boundary_fields=frozenset({"vis"}))
+    assert protected == {}
+    assert [entry.field for entry in excluded] == ["vis"]
 
 
 # --- crash windows --------------------------------------------------------
