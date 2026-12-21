@@ -5,7 +5,9 @@ compiler change that refuses their recipes goes unnoticed until someone next
 runs one there: M1 and M2-cache stopped compiling for two months once worker
 offload began requiring statically known write targets. These tests take each
 pysteps gate as far as submission preparation, with a stand-in image and an
-empty tool venv, and stop before ``sbatch``.
+empty tool venv, and stop before ``sbatch``. They also check each step's frozen
+backend: a gate step that relied on the default backend kept compiling when the
+default became Apptainer, and then failed on the cluster for want of an image.
 """
 
 from __future__ import annotations
@@ -49,15 +51,17 @@ def _m3(workspace, image, tool_venv):
 
 
 @pytest.mark.parametrize(
-    ("build", "steps"),
+    ("build", "native_steps"),
     [
-        pytest.param(_m1, ["binary", "image", "venv"], id="m1"),
-        pytest.param(lambda *a: _m1(*a, fail=True), ["binary", "image", "venv"], id="m1-fail"),
-        pytest.param(_m2_cache, ["write", "left", "right", "unrelated", "image", "venv"], id="m2-cache"),
-        pytest.param(_m3, ["split", "report-a", "report-b", "image", "venv"], id="m3"),
+        pytest.param(_m1, {"binary"}, id="m1"),
+        pytest.param(lambda *a: _m1(*a, fail=True), {"binary"}, id="m1-fail"),
+        pytest.param(_m2_cache, {"write", "left", "right", "unrelated"}, id="m2-cache"),
+        pytest.param(_m3, {"split", "report-a", "report-b"}, id="m3"),
     ],
 )
-def test_physical_gate_prepares_for_submission(tmp_path, environment, build, steps):
+def test_physical_gate_prepares_for_submission(tmp_path, environment, build, native_steps, monkeypatch):
+    # The suite's native default would hide a gate step that names no backend.
+    monkeypatch.delenv("SHINOBI_BACKEND__DEFAULT")
     image, tool_venv = environment
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -66,4 +70,6 @@ def test_physical_gate_prepares_for_submission(tmp_path, environment, build, ste
     bundle = freeze_recipe(recipe, inputs, config=config, workspace=workspace, code_roots=(SOURCE_ROOT,))
     workflow = prepare_worker_slurm(bundle, submission_root=tmp_path / "submissions", worker_python=Path(sys.executable))
 
-    assert sorted(job.name for job in workflow.jobs) == sorted(steps)
+    backends = {**dict.fromkeys(native_steps, "native"), "image": "apptainer", "venv": "venv"}
+    assert sorted(job.name for job in workflow.jobs) == sorted(backends)
+    assert {step.name: step.backend for step in bundle.steps} == backends

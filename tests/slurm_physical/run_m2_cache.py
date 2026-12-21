@@ -47,6 +47,7 @@ def _cab(name: str, inputs: type[BaseModel]) -> Cab:
     return Cab(
         name=name,
         command="python3 -c",
+        backend="native",
         inputs_model=inputs,
         outputs_model=Product,
         field_meta={
