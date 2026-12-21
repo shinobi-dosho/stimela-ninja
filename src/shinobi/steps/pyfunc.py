@@ -200,9 +200,17 @@ import importlib.abc
 import importlib.machinery
 import importlib.util
 import json
+import pathlib
 import pickle
 import sys
 import types
+
+try:
+    import pathlib._local
+except ImportError:
+    # Python 3.13 alone defines its path classes in `pathlib._local`, and
+    # pickle stores that name: without it, paths from a 3.13 host do not load.
+    sys.modules["pathlib._local"] = pathlib
 
 
 class _Any:

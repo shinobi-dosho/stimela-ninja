@@ -517,6 +517,27 @@ def test_pystep_container_path_inputs_stay_paths():
     assert isinstance(captured_inputs["vis"], Path)
 
 
+def test_pystep_container_loads_paths_pickled_by_python_313():
+    # Only Python 3.13 pickles a path as `pathlib._local.PosixPath`. Write that
+    # name on any host. The child is this Python, and 3.13 and later have that
+    # module, so this can only fail on older ones.
+    ref = pystep(image="casa:latest", backend="docker")(path_func)
+
+    def run_with_313_inputs(argv, *args, **kwargs):
+        inputs_path = Path(next(a for a in argv if a.endswith("runner.py"))).parent / "inputs.pkl"
+        # Protocol 2 stores a class as plain text, so its module can be edited.
+        content = pickle.dumps(pickle.loads(inputs_path.read_bytes()), protocol=2)
+        content = content.replace(b"cpathlib\n", b"cpathlib._local\n")
+        assert b"cpathlib._local\n" in content
+        inputs_path.write_bytes(content)
+        return _run_runner_on_host(argv, *args, **kwargs)
+
+    with patch("shinobi.steps.pyfunc.run_streaming", side_effect=run_with_313_inputs):
+        result = ref(vis="/data/test.ms")
+
+    assert result.outputs.basename == "test.ms"
+
+
 def test_pystep_container_runner_uses_isolated_file_loading():
     ref = pystep(image="casa:latest", backend="docker")(container_func)
 
