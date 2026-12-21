@@ -11,6 +11,7 @@ shared `/data/m1-tool-venv` containing a `venvonlypkg` module with
 finalizer job, and check from a fresh process:
 
     export SOURCE=/data/src/stimela-ninja
+    export SHINOBI_OWNERSHIP_REGISTRY=/data/workspace-owners.json
     PYTHONPATH=$SOURCE python -m tests.slurm_physical.run_m1 submit \
       --root /data/physical-m1-001 --source-root $SOURCE
     PYTHONPATH=$SOURCE python -m tests.slurm_physical.run_m1 check \
@@ -21,6 +22,12 @@ so they run as modules with the source root on `PYTHONPATH`. Invoked by file
 path they fail with `ModuleNotFoundError: No module named 'tests'`. Pass
 `--worker-python` when the worker interpreter is not `/opt/stimela/bin/python`.
 
+Every gate that submits a workflow needs `SHINOBI_OWNERSHIP_REGISTRY` on the
+shared mount. The default, `~/.shinobi/workspace-owners.json`, is private to
+each container, so a worker cannot find the submitter's claim and stops with
+`has no matching path-registry claim`, leaving only a `publication-error.json`
+under its attempt.
+
 The workflow covers a binary cab, image-backed pystep and venv-backed pystep;
 runtime output wiring; shared sandboxes and harvesting; immutable attempt/job
 records; image, code, tool-environment and worker provenance; declaration-order
@@ -30,8 +37,14 @@ The two pysteps receive their product paths as `write_paths` inputs, because
 worker offload refuses a step whose write targets are not known at compile
 time. `tests/test_slurm_physical_compile.py` prepares M1, M2-cache and M3 for
 submission in the ordinary suite, so a compiler change that refuses them fails
-there rather than on the cluster. It cannot show that they pass on Slurm: M1
-and M2-cache have not been rerun on the cluster since that change.
+there rather than on the cluster. It cannot show that they pass on Slurm.
+
+M1 and M2-cache passed again on Kudu/Nyala on 2026-12-21, from ``198cb35`` plus
+the change that names each native step's backend. M1 ran as jobs 984 (``k1``),
+986 (``n1``) and 988 (``k1``) with finalizer 990; its ``--fail`` variant failed
+as intended with job 989 exiting 7. The four M2-cache phases ran as jobs
+985--1019 across ``k1``, ``n1`` and ``n2``, interleaved with M1's. Records are
+under ``/data/issue281-20261221/gates-1``.
 
 ## Physical M2 shared-metadata probe
 
@@ -158,6 +171,14 @@ steps ran on ``k1``, image pysteps on ``n1`` and venv pysteps on ``n2``. Job
 their published restart-generation records were the attempts selected by
 finalization. The checker passed every state vector and the final MS was
 exactly ``vis[two]|image[requeued]|venv-requeued[4242]``.
+
+The gate does not pass at present. Rerun on 2026-12-21 from ``198cb35`` plus the
+native backend declarations, the clean, cached, invalidation, source-capture and
+``S2`` phases passed (jobs 1020--1073). The ``W_RESULT`` phase failed: image jobs
+1077 and 1083 were not rewound to the ``split`` state and ran on the previous
+run's output, which left ``boundary[W_RESULT]`` in the final MS twice. The
+requeue phases did not run. Records are under
+``/data/issue281-20261221/gates-1/m3``.
 
 ## Physical M4 strict-MSv2 lifecycle probe
 

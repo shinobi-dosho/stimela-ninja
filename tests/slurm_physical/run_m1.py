@@ -35,6 +35,7 @@ def recipe(image: Path, tool_venv: Path, *, fail: bool = False) -> Recipe:
     write = Cab(
         name="binary",
         command="python3 -c",
+        backend="native",
         inputs_model=WriteIn,
         outputs_model=m1_funcs.Product,
         field_meta={"script": ParamMeta(positional=True), "out": ParamMeta(positional=True), "product": ParamMeta(implicit="{out}")},

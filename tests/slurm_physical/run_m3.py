@@ -54,6 +54,7 @@ def _mutation_cab() -> Cab:
     return Cab(
         name="binary-mutation",
         command="python3 -c",
+        backend="native",
         inputs_model=MutationIn,
         outputs_model=m3_funcs.MsOut,
         field_meta={"script": ParamMeta(positional_head=True), "ms": ParamMeta(positional=True)},
@@ -65,6 +66,7 @@ def _report_cab() -> Cab:
     return Cab(
         name="independent-report",
         command="python3 -c",
+        backend="native",
         inputs_model=ReportIn,
         outputs_model=ReportOut,
         field_meta={
