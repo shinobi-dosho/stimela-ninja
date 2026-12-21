@@ -146,6 +146,7 @@ def build_sbatch_script(
     argv: list[str],
     error: type[Exception] = ValueError,
     skip_if_exists: str | None = None,
+    replace_shell: bool = False,
 ) -> str:
     """The one sbatch script grammar shared by the blocking backend and the
     offload compiler: a `#!/bin/bash` header, `#SBATCH` directives (job
@@ -158,6 +159,13 @@ def build_sbatch_script(
     `afterok` dependency so the rest of the chain proceeds. It is the exact
     same predicate `shinobi.steps.loops.should_skip` applies locally, which
     is why the sentinel is a path rather than a bool.
+
+    `replace_shell` makes the command the job's own process instead of a child
+    of its shell. `scancel` sends SIGTERM to all of them and SIGKILL only to
+    what Slurm still knows of; once the shell has died of the SIGTERM, Slurm
+    can consider the job over while a command that ignored it runs on (seen
+    with `proctrack/linuxproc`). Not the default: a detached worker stops its
+    own steps on SIGTERM and would be given `KillWait` to finish doing so.
 
     A skipped job needs to materialise nothing: every path an offloaded loop
     can carry resolves to the same string in every iteration (a body whose
@@ -183,7 +191,8 @@ def build_sbatch_script(
         lines.append("  exit 0")
         lines.append("fi")
         lines.append("")
-    lines.append(shlex.join(argv))  # exec-form argv; never a shell template
+    command = shlex.join(argv)  # exec-form argv; never a shell template
+    lines.append(f"exec {command}" if replace_shell else command)
     return "\n".join(lines) + "\n"
 
 
@@ -192,6 +201,15 @@ def parse_sbatch_job_id(stdout: str) -> str:
     the job id is always the first `;`-separated field.
     """
     return stdout.strip().split(";")[0]
+
+
+def parse_sbatch_cluster(stdout: str) -> str | None:
+    """The cluster in `sbatch --parsable`'s `<jobid>;<cluster>`, or `None`.
+
+    Slurm names one when the job may not be on the local cluster, where the
+    same job id can be a different job.
+    """
+    return stdout.strip().partition(";")[2] or None
 
 
 def sacct_job_fields(stdout: str, job_id: str) -> list[str] | None:

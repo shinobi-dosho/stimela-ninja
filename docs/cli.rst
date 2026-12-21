@@ -650,9 +650,10 @@ recorded process is that launch, and then has that process's own listener send
 the signal, so a process id reused by something else is never signalled. If it
 cannot verify the process, nothing is signalled.
 
-A stopped run may still have work on a cluster: jobs its steps submitted through
-the blocking ``slurm`` backend keep running, and need ``scancel`` (also in
-:ref:`interrupting-a-run`).
+Jobs that its steps submitted through the blocking ``slurm`` backend are
+cancelled too. One that takes its time to end can keep the run from exiting for
+up to a minute, so allow for that with ``--wait``. A ``ninja`` on the host that
+is older than this leaves such jobs running, and they need ``scancel``.
 
 Killing the pid that ``ninja run --remote`` prints does not stop the run. It is
 the pid of a wrapper that ignores a plain ``kill`` so that it can record the

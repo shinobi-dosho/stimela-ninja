@@ -982,6 +982,17 @@ def test_only_an_interrupt_nobody_acted_on_yet_sweeps(raised, sweeps):
     assert _stream._TERMINATE_CALLS == sweeps
 
 
+def test_one_sigterm_is_one_request_to_stop(main_thread_handlers):
+    """Its handler has stopped everything by the time it raises. If the recipe's
+    unwinding did so again, that would count as the user asking twice."""
+    _stream.install_signal_handlers()
+    with pytest.raises(KeyboardInterrupt) as caught:
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(5)
+    _stream.stop_on_interrupt("test")(caught.type, caught.value, None)
+    assert _stream._TERMINATE_CALLS == 1 and not _stream._IMPATIENT.is_set()
+
+
 def test_terminate_all_with_nothing_running_is_a_no_op():
     assert terminate_all(reason="test") == 0
 

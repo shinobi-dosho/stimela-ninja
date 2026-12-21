@@ -1189,7 +1189,7 @@ reconstruct state the same way and keep nothing running locally. See
 :ref:`cli-runs` and :ref:`cli-logs`.
 
 ``ninja cancel <id>`` stops a ``--remote`` run; see :ref:`cli-cancel`. It does
-not cancel Slurm jobs: use ``scancel`` for those.
+not cancel the jobs of a detached Slurm submission: use ``scancel`` for those.
 
 .. _run-handles:
 
