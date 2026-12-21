@@ -19,6 +19,9 @@ from shinobi.state_codecs import MAX_TILE_BYTES, bounded_chunks
 ADAPTER = "shinobi-xarray-ms-native/v1"
 MSV4_SCHEMA = "xarray-ms-0.5.8-msv4/v1"
 PACKAGES = ("stimela-ninja", "msutils", "xarray-ms", "xarray", "zarr", "numcodecs", "dask-ms", "arcae", "numpy", "python-casacore", "dask", "pyarrow", "pandas")
+# Each msutils release's exact-native writer accepts one arcae version, which
+# its extra pins. These are the ones qualified here.
+QUALIFIED_ARCAE = ("0.5.4", "0.5.9")
 _EXPORT_WARNING_LOCK = threading.Lock()
 
 
@@ -92,6 +95,20 @@ def _msutils_commit() -> str:
     return commit
 
 
+def _writer_arcae() -> str:
+    """The arcae version the installed msutils pins for its exact-native writer.
+
+    Qualifying the pair at export matters: msutils captures with any arcae but
+    refuses to restore with another one, and a state reopens only under the
+    stack that exported it.
+    """
+    for requirement in metadata.requires("msutils") or ():
+        pin = re.fullmatch(r"""arcae==([0-9.]+)\s*;\s*extra\s*==\s*['"]exact-native['"]""", requirement)
+        if pin is not None and pin[1] in QUALIFIED_ARCAE:
+            return pin[1]
+    raise ImportError("unqualified state stack: the installed msutils does not pin a qualified arcae for exact-native restoration")
+
+
 def runtime() -> dict[str, str]:
     """Qualify the installed APIs and stack, recording the msutils version or Git commit."""
     try:
@@ -102,7 +119,7 @@ def runtime() -> dict[str, str]:
         "xarray-ms": "0.5.8",
         "xarray": "2026.9.0",
         "numcodecs": "0.16.6",
-        "arcae": "0.5.4",
+        "arcae": _writer_arcae(),
         "zarr": "3.1.6" if sys.version_info < (3, 12) else "3.3.0",
     }
     if any(versions[name] != version for name, version in required.items()):

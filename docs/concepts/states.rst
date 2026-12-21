@@ -35,11 +35,14 @@ Identity and fidelity
 ---------------------
 
 The store key is ``msutils.native_logical_id``: ``msutils-logical-hash/v1``
-over ``msutils-native-model/v1`` or ``/v2``, as selected by the source's
-native content. msutils owns scientific hashing,
+over ``msutils-native-model/v1``, ``/v2`` or ``/v3``, as selected by the
+source's native content. msutils owns scientific hashing,
 preservation and native writing. Each state can have several representations:
 an xarray-ms MSv4-compatible Zarr v3 tree, a
-``msutils-native-preservation/v2`` manifest and its native Zarr payload.
+``msutils-native-preservation/v2`` or ``/v3`` manifest and its native Zarr
+payload. The installed msutils decides which manifest schema it writes. Shinobi
+records the schema found in the bundle and refuses a representation whose label
+disagrees with it.
 Reconstruction uses the native payload; MSv4 is a bound companion, so much
 of the dataset is duplicated.
 
@@ -81,7 +84,9 @@ Verification reads every physical file and both logical trees. This is
 integrity, not authentication, for caller-owned local stores.
 
 Fidelity is **exact-logical**, never physical. The writer is msutils' pinned
-arcae 0.5.4 value writer; python-casacore constructs schema and metadata and
+arcae value writer. Arcae 0.5.4 and 0.5.9 are qualified, and the installed one
+must be the version the installed msutils pins in its ``exact-native`` extra,
+because msutils refuses to restore with another; python-casacore constructs schema and metadata and
 independently verifies the result. The runtime record uses ``not-installed``
 for dask-ms when absent; state operations do not require it. Reopening a state
 requires its original qualified runtime, including when logical IDs and
@@ -145,7 +150,7 @@ claim successful exact replay; a later publication failure may retain the
 validated staged-reconstruction evidence while its attempt remains failed.
 
 Materialization is the reusable-state replay path for the paired
-``fixed-shape-defined-or-empty/v1`` and ``/v2`` native profiles. Before writing, it
+``fixed-shape-defined-or-empty/v1``, ``/v2`` and ``/v3`` native profiles. Before writing, it
 strictly reopens the selected representation and rejects different MSv2,
 closure, mapping, MSv4 or preservation profiles, any software-stack mismatch,
 and any fidelity other than exact-logical.  Recipes and detached workers still
@@ -186,10 +191,13 @@ the contract. Cleanup is not GC; persistent lock inodes must never be removed.
 Profile and costs
 -----------------
 
-Both native profiles preserve row order, supported fixed-shape custom columns,
+All native profiles preserve row order, supported fixed-shape custom columns,
 units/measures, native descriptors/keywords/references, empty tables and wholly
 undefined columns. V2 additionally accepts typed empty keywords, defined
-zero-length cells and supported tiled managers. Ragged cells, mixed definedness
+zero-length cells and supported tiled managers. V3 is used only for a source
+with a record-valued column, such as CASA's ``SOURCE.SOURCE_MODEL``, and needs an
+msutils that writes preservation schema v3; earlier ones refuse such a source
+with ``column-type``. Ragged cells, mixed definedness
 and unsupported structures/typed metadata fail with msutils code and
 table/column/row diagnostics. xarray-ms irregular-grid/imputation warnings
 are recorded; native reconstruction does not use the padded MSv4 view.
@@ -205,7 +213,7 @@ Other array types use Zstd alone. These are explicit selections; omitting them
 uses the default export layout. Semantic selections write C-order chunks
 explicitly and preserve the array's native dtype. For native profile v1, the
 default export uses a v1 representation manifest; an explicit lossless
-selection uses ``shinobi-state-representation/v2``. Native profile v2 uses
+selection uses ``shinobi-state-representation/v2``. Native profiles v2 and v3 use
 ``shinobi-state-representation/v3`` with explicit preservation profile/model
 fields, whether or not a lossless layout is selected. Representation manifests
 serialize only the fields defined by their schema version, keeping
