@@ -41,9 +41,9 @@ between would unwind past a child nobody knows to stop.
 
 The slurm backend hands work to a scheduler and polls it (`sbatch`/`sacct`),
 so what needs stopping is a job on a cluster, not a child of this process.
-Nothing here registers or cancels one, and an interrupt leaves such a job
-running. Cancellation would require `scancel` on the way out, which is
-not attempted here.
+Nothing here can signal one: the backend cancels its own job when it is
+interrupted, and registers it (`track`) so that a job it could not confirm
+stopped is reported like any other step still running.
 """
 
 from __future__ import annotations
@@ -234,6 +234,18 @@ class _Child:
         self.pgid = _pgid_of(self.proc)
 
 
+@dataclass(eq=False)
+class RemoteWork:
+    """Work a backend handed to something else to run, such as a Slurm job.
+
+    `running()` raises when it could not find out, as `RuntimeStop.running`
+    does and for the same reason.
+    """
+
+    label: str
+    running: Callable[[], bool]
+
+
 _LIVE: dict[int, _Child] = {}
 # Re-entrant because the SIGTERM handler takes it, via `terminate_all`, on the
 # main thread -- which may already hold it: a signal landing in
@@ -250,6 +262,9 @@ _LIVE_LOCK = threading.RLock()
 # and never under a lock, because the signal handler runs on the main thread
 # and would wait forever for a lock that thread already holds.
 _UNCONFIRMED: dict[int, _Child] = {}
+# Work running somewhere else for a step of this process, by `id` (see
+# `track`). Single dict operations and no lock, as for `_UNCONFIRMED`.
+_ELSEWHERE: dict[int, RemoteWork] = {}
 # Set the moment teardown is *asked for*, not when it finishes: a second
 # Ctrl-C arrives while the first teardown is still waiting out a SIGTERM
 # grace, and that is precisely when the user wants the escalation. Set at the
@@ -760,14 +775,14 @@ def termination_count() -> int:
 
 
 class RunStopped(KeyboardInterrupt):
-    """Raised on a worker thread instead of starting work for a run that has
-    been told to stop, or instead of the result of work that was stopped (see
-    `refuse_if_stopped`).
+    """An interrupt that follows from a `terminate_all`, and so must not cause
+    another: that would count as the user asking twice.
 
-    A `KeyboardInterrupt`, because that is what ended the run and what its
-    unwinding expects: only the main thread is sent the real one. A type of
-    its own, because it follows from a `terminate_all` and so must not cause
-    another, which would count as the user asking twice.
+    Raised on a worker thread instead of starting work for a run that has been
+    told to stop, or instead of the result of work that was stopped (see
+    `refuse_if_stopped`); and on the main thread by the SIGTERM and SIGHUP
+    handler, which has stopped everything by then. A `KeyboardInterrupt`,
+    because that is what the unwinding of a run expects.
     """
 
 
@@ -837,8 +852,39 @@ def stop_on_interrupt(reason: str) -> Callable[..., bool]:
     return unwind
 
 
+def track(work: RemoteWork) -> None:
+    """Have `still_running` report `work` until it is `untrack`ed: once it has
+    ended by itself, or is confirmed stopped.
+
+    For a backend whose work is not a child of this process. Stopping it is up
+    to the backend, which hears of the interrupt from `refuse_if_stopped` on a
+    recipe's worker and as a `KeyboardInterrupt` on the main thread, and which
+    may cut its wait short once `_IMPATIENT` is set.
+    """
+    global _TERMINATE_CALLS
+    _ELSEWHERE[id(work)] = work
+    with _LIVE_LOCK:
+        if not _LIVE and run_start() == _TERMINATIONS:
+            # A fresh burst of work, as in `run_streaming`.
+            _TERMINATE_CALLS = 0
+            _IMPATIENT.clear()
+
+
+def untrack(work: RemoteWork) -> None:
+    _ELSEWHERE.pop(id(work), None)
+
+
+def _maybe_running(work: RemoteWork) -> bool:
+    try:
+        return work.running()
+    except Exception as exc:  # noqa: BLE001 -- not known to have stopped
+        logger.warning("could not find out whether %s is still running: %s", work.label, exc)
+        return True
+
+
 def still_running() -> list[str]:
-    """Labels of the children not confirmed stopped since `forget_unconfirmed`.
+    """Labels of the children not confirmed stopped since `forget_unconfirmed`,
+    and of the work still tracked elsewhere (see `track`).
 
     For the caller of `terminate_all` that has to say whether an interrupt
     worked: a recipe's steps run on worker threads, so one that could not be
@@ -846,7 +892,8 @@ def still_running() -> list[str]:
     again, and gets a moment because one just killed takes one to be reaped.
     """
     children = {**_UNCONFIRMED, **{id(child): child for child in list(_LIVE.values())}}
-    return [child.label for child in children.values() if not _wait_stopped(child, 0.5)]
+    left = [child.label for child in children.values() if not _wait_stopped(child, 0.5)]
+    return left + [work.label for work in list(_ELSEWHERE.values()) if _maybe_running(work)]
 
 
 def forget_unconfirmed() -> None:
@@ -857,6 +904,7 @@ def forget_unconfirmed() -> None:
     `_IMPATIENT` is: that also happens between the steps of one run.
     """
     _UNCONFIRMED.clear()
+    _ELSEWHERE.clear()
 
 
 def install_signal_handlers() -> None:
@@ -887,8 +935,9 @@ def install_signal_handlers() -> None:
         terminate_all(reason=f"received {name}")
         # Re-raise as the interrupt the run paths already understand, so the
         # rest of the unwind (workspace cleanup, reservations, the snapshot
-        # guard) is the same one Ctrl-C gets.
-        raise KeyboardInterrupt(f"{name} received")
+        # guard) is the same one Ctrl-C gets. That it is a `RunStopped` keeps
+        # the unwind from repeating the sweep above.
+        raise RunStopped(f"{name} received")
 
     for signame in ("SIGTERM", "SIGHUP"):
         sig = getattr(signal, signame, None)

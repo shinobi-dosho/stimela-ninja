@@ -159,7 +159,8 @@ Interrupting a run
 ------------------
 
 Ctrl-C stops the work, not just the client -- for every backend that runs the
-work *here* (``native``, ``venv``, and the four container runtimes). Each
+work *here* (``native``, ``venv``, and the four container runtimes). For the
+``slurm`` backend it cancels the job, as described further down. Each
 step's process gets its own session, so the interrupt goes to ninja alone, and
 ninja then tears the step down deliberately: SIGTERM, a grace period, SIGKILL,
 and it does not return until the process and its process group are confirmed
@@ -230,11 +231,23 @@ hangs, each attempt is given up after 30 seconds, so this can take minutes.
 ``ninja cancel`` sends the same SIGTERM to a detached ``--remote`` run, so the
 teardown and the exit statuses are the same (see :ref:`cli-cancel`).
 
-The blocking ``slurm`` backend is **not** covered: it hands work to a
-scheduler and polls it, so what would need stopping is a job on a cluster
-rather than a child of this process. Interrupting or cancelling a run that has
-submitted one stops waiting for the job but leaves it running; ninja logs its
-id, so that you can cancel it with ``scancel`` yourself.
+The blocking ``slurm`` backend cancels the job it is waiting for with
+``scancel``, then waits for up to a minute until ``squeue`` no longer lists it.
+It does not go by ``sacct``, which reports a job as cancelled while its
+processes may run on for the cluster's ``KillWait``. If the job cannot be
+cancelled or has not ended by then, the run exits 1 and names the job. A second
+interrupt ends the wait early, with the same report if the job is still there.
+Jobs a recipe has in flight are cancelled at the same time, not one after
+another. An interrupt that arrives while ``sbatch`` is submitting is held until
+the job's id is known, so that the job can be cancelled.
+
+Slurm decides what belongs to a job. The tool itself always does. A process the
+tool started and left behind does where Slurm tracks jobs by cgroup
+(``proctrack/cgroup``, the usual choice), but with ``proctrack/linuxproc`` one
+that ignores SIGTERM can outlive its job without Slurm, or ninja, seeing it.
+
+Jobs launched with :doc:`the detached Slurm routes </offloading>` are meant to
+outlive the ``ninja`` that submitted them, and an interrupt does not touch them.
 
 Docker and podman need more than signals, and this is worth knowing if you
 ever inspect a run by hand: their containers are **not** descendants of the

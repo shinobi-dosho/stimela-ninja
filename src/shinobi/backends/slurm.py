@@ -22,6 +22,7 @@ this submits or polls.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import subprocess
@@ -30,16 +31,34 @@ import time
 from pathlib import Path
 from typing import Any
 
+import click
+
 from shinobi.backends import Backend, register
-from shinobi.backends._stream import INTERRUPT_POLL_SECONDS, refuse_if_stopped
+from shinobi.backends._stream import (
+    _IMPATIENT,
+    INTERRUPT_POLL_SECONDS,
+    RemoteWork,
+    TeardownIncomplete,
+    _DeferredInterrupts,
+    refuse_if_stopped,
+    track,
+    untrack,
+)
 from shinobi.backends.container import build_container_argv
-from shinobi.backends.slurm_script import build_sbatch_script, parse_sbatch_job_id, sacct_job_fields, sbatch_resource_opts
+from shinobi.backends.slurm_script import build_sbatch_script, parse_sbatch_cluster, parse_sbatch_job_id, sacct_job_fields, sbatch_resource_opts
 from shinobi.config import AppConfig
 from shinobi.exceptions import BackendError
 from shinobi.results import BackendRun
 from shinobi.steps.schema import Cab
 
 logger = logging.getLogger(__name__)
+
+# How long a cancelled job gets to end before it is reported as still running.
+# Slurm itself sends SIGKILL `KillWait` after the SIGTERM, 30 s by default.
+CANCEL_SECONDS = 60.0
+# How long one `scancel` or `squeue` may take. Slurm's own tools give up on an
+# unreachable controller after about 20 s by default.
+_COMMAND_SECONDS = 30.0
 
 # sacct job states that mean the job is done and won't change again.
 # ExitCode is only meaningful once a job reaches one of these.
@@ -53,6 +72,11 @@ _TERMINAL_STATES = {
     "BOOT_FAIL",
     "DEADLINE",
 }
+
+
+def _on(cluster: str | None) -> list[str]:
+    """The option that addresses `cluster` rather than the local one."""
+    return [f"--clusters={cluster}"] if cluster else []
 
 
 @register
@@ -123,13 +147,93 @@ class SlurmBackend(Backend):
             sbatch_opts={**sbatch_resource_opts(cab.resources), **self.sbatch_opts},
             argv=self._inner_argv(cab, argv, inputs, pin=pin)[0],
             error=BackendError,
+            replace_shell=True,
         )
 
-    def _submit(self, script_path: Path) -> str:
-        proc = subprocess.run(["sbatch", "--parsable", str(script_path)], capture_output=True, text=True)
+    def _submit(self, script_path: Path) -> tuple[str, str | None]:
+        """Submit the script; returns the job id and, if Slurm names one, its cluster."""
+        # In a session of its own, so that a terminal's Ctrl-C does not kill
+        # `sbatch` after it submitted the job and before it said which.
+        proc = subprocess.run(["sbatch", "--parsable", str(script_path)], capture_output=True, text=True, start_new_session=True)
         if proc.returncode != 0:
             raise BackendError(f"sbatch failed: {proc.stderr.strip()}")
-        return parse_sbatch_job_id(proc.stdout)
+        return parse_sbatch_job_id(proc.stdout), parse_sbatch_cluster(proc.stdout)
+
+    def _ended(self, job_id: str, cluster: str | None = None) -> bool:
+        """Whether nothing of the job is running any more.
+
+        Asks `squeue`, which lists a cancelled job as COMPLETING until its
+        processes are gone. `sacct` calls it CANCELLED at once, while they may
+        run on for `KillWait`.
+
+        Raises:
+            BackendError: If Slurm could not be asked.
+        """
+        # `SQUEUE_STATES` and its like would change which jobs are listed.
+        env = {name: value for name, value in os.environ.items() if not name.startswith("SQUEUE_")}
+        try:
+            proc = subprocess.run(
+                ["squeue", *_on(cluster), "--noheader", "--jobs", job_id, "--format=%T"],
+                capture_output=True,
+                text=True,
+                timeout=_COMMAND_SECONDS,
+                start_new_session=True,
+                env=env,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise BackendError(f"squeue failed: {exc}") from exc
+        if proc.returncode != 0:
+            # A job that ended is forgotten by the controller after a while.
+            if "Invalid job id" in proc.stderr:
+                return True
+            raise BackendError(f"squeue failed: {proc.stderr.strip()}")
+        return not [line for line in proc.stdout.splitlines() if line.strip() and not line.startswith("CLUSTER:")]
+
+    def _cancel(self, job_id: str, cluster: str | None, label: str) -> bool:
+        """Cancel a job and wait for it to end.
+
+        A further interrupt ends the wait, after one more look: Slurm has been
+        told by then and kills the job without our help.
+
+        Returns:
+            Whether the job is confirmed over.
+        """
+        logger.warning("%s: interrupted -- cancelling Slurm job %s", label, job_id)
+        # On the terminal too, or a wait this long looks like a hang. The
+        # terminal may be what went away (SIGHUP); the job is still cancelled.
+        with contextlib.suppress(OSError, ValueError):
+            click.echo(f"[{label}] cancelling Slurm job {job_id}", err=True)
+        deadline = time.monotonic() + CANCEL_SECONDS
+        told = False
+        pause = 0.25
+        while True:
+            try:
+                last = _IMPATIENT.is_set() or time.monotonic() >= deadline
+                try:
+                    if not told:
+                        proc = subprocess.run(["scancel", *_on(cluster), job_id], capture_output=True, text=True, timeout=_COMMAND_SECONDS, start_new_session=True)
+                        told = proc.returncode == 0
+                        if not told:
+                            logger.warning("%s: scancel %s failed: %s", label, job_id, proc.stderr.strip())
+                    # Even if it was not told: the job may have just ended.
+                    if self._ended(job_id, cluster):
+                        return True
+                except (OSError, subprocess.TimeoutExpired, BackendError) as exc:
+                    logger.warning("%s: cancelling Slurm job %s: %s", label, job_id, exc)
+                if last:
+                    break
+                time.sleep(pause)
+                pause = min(pause * 2, 2.0)
+            except KeyboardInterrupt:
+                _IMPATIENT.set()
+        logger.error(
+            "%s: Slurm job %s %s. It may still be writing to the workspace; check `squeue -j %s` before re-running.",
+            label,
+            job_id,
+            "was cancelled but has not ended yet" if told else "could NOT be cancelled",
+            job_id,
+        )
+        return False
 
     def _wait(self, job_id: str) -> int:
         while True:
@@ -183,7 +287,9 @@ class SlurmBackend(Backend):
         Raises:
             BackendError: If `sbatch` submission fails.
             KeyboardInterrupt: If the run was interrupted while the job was
-                pending or running. The job is left as it is.
+                pending or running. The job has been cancelled and has ended.
+            TeardownIncomplete: If it was interrupted and the job could not be
+                confirmed over.
         """
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -192,12 +298,25 @@ class SlurmBackend(Backend):
             stderr_path = tmp_path / "stderr.log"
             script_path.write_text(self._script(cab, argv, inputs, stdout_path, stderr_path, pin=pin))
 
-            job_id = self._submit(script_path)
+            work: RemoteWork | None = None
+            shown = label or cab.name
             try:
+                # Interrupts are held until the job is known: one in between
+                # would leave a job nobody can name. `sbatch` is not
+                # interruptible meanwhile, for as long as Slurm keeps it.
+                with _DeferredInterrupts():
+                    job_id, cluster = self._submit(script_path)
+                    work = RemoteWork(f"{shown} (Slurm job {job_id})", lambda: not self._ended(job_id, cluster))
+                    track(work)
                 returncode = self._wait(job_id)
-            except KeyboardInterrupt:
-                logger.warning("%s: interrupted; Slurm job %s is left as it is -- cancel it with `scancel %s`", cab.name, job_id, job_id)
+            except KeyboardInterrupt as exc:
+                if work is None:
+                    raise
+                if not self._cancel(job_id, cluster, shown):
+                    raise TeardownIncomplete(f"'{shown}' could not be stopped (Slurm job {job_id}; check `squeue -j {job_id}`). See the log above.") from exc
+                untrack(work)
                 raise
+            untrack(work)
 
             stdout = stdout_path.read_text() if stdout_path.exists() else ""
             stderr = stderr_path.read_text() if stderr_path.exists() else ""
