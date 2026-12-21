@@ -674,7 +674,8 @@ exit status when the wait ends is reported as an error: it may still be
 stopping, or may have missed the signal, which happens if it arrives in the
 instant before the run starts, if the launcher ignores SIGTERM, or if the host's
 ``ninja`` is older than this command and was just starting a step. A recipe that
-was still preparing a step when the signal came also runs that step to its end.
+was still preparing a step when the signal came finishes the preparation before
+it stops, but does not start the step.
 Cancelling it again repeats the signal; if ninja is already stopping, it
 then kills its steps without waiting out the SIGTERM grace period. Nothing
 is ever sent SIGKILL directly, because only the remote ninja can stop steps

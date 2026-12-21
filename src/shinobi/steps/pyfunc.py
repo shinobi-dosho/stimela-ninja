@@ -81,7 +81,7 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from pydantic import BaseModel
 
-from shinobi.backends._stream import TeardownIncomplete, display_label, run_streaming
+from shinobi.backends._stream import TeardownIncomplete, display_label, refuse_if_stopped, run_streaming
 from shinobi.config import AppConfig
 from shinobi.dataset_access import DatasetAccess
 from shinobi.fits_access import FITSAccess
@@ -660,6 +660,7 @@ def _run_pystep_subprocess(
         validate_contained_execution(scope, run_prepared, workspace=run_cwd, dataset_workspace=Path(workspace), dataset_resources=dataset_resources, planned_inputs=run_planned)
     validate_declared_writes(scope, run_prepared, run_cwd, error_type=BackendError if isinstance(launcher, _ContainerLauncher) else ParameterError)
     if ctx._clear_outputs:
+        refuse_if_stopped()  # as in `_run_cab`
         clear_stale_outputs(scope, run_prepared, Path(workspace), sandboxed=sandbox_dir is not None)
     created = prepare_output_parents(scope, run_prepared, run_cwd)
     prepared_observations = observe_prepared_parents(created)

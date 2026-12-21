@@ -1005,7 +1005,7 @@ def run_local_mixed(
     dispatch and one shared budget. Threads never change cwd or environment.
     """
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-    from shinobi.backends._stream import INTERRUPT_POLL_SECONDS, termination_count
+    from shinobi.backends._stream import INTERRUPT_POLL_SECONDS, refuse_if_stopped, run_for, run_start, stop_on_interrupt
     from shinobi.resources import Budget
     from shinobi.steps.dispatch import _resolve_wiring, _admission_demand
     from contextlib import ExitStack
@@ -1028,7 +1028,7 @@ def run_local_mixed(
     failure = None
     failed = None  # what `failure` reports, as `_attach_partial_result` takes it
     errors = []
-    terminations = termination_count()
+    terminations = run_start()
     held = {}
 
     def drain_reservations():
@@ -1040,13 +1040,14 @@ def run_local_mixed(
             if future.cancel():
                 budget.release(held.pop(future))
         while held:
-            done, _ = wait(held, return_when=FIRST_COMPLETED)
+            done, _ = wait(held, timeout=INTERRUPT_POLL_SECONDS, return_when=FIRST_COMPLETED)
             for future in done:
                 budget.release(held.pop(future))
 
     with ExitStack() as cleanup:
         pool = cleanup.enter_context(ThreadPoolExecutor(max_workers=workers))
         cleanup.callback(drain_reservations)
+        cleanup.push(stop_on_interrupt(f"recipe '{recipe.name}' interrupted"))
         running = {}
         groups = {}
         queued = []
@@ -1104,7 +1105,7 @@ def run_local_mixed(
                     parked = True
                     break
                 try:
-                    future = pool.submit(_dispatch_unit, unit, scope, func, **kwargs)
+                    future = pool.submit(run_for, terminations, _dispatch_unit, unit, scope, func, **kwargs)
                 except BaseException:
                     budget.release(demand)
                     raise
@@ -1120,7 +1121,8 @@ def run_local_mixed(
                 budget.abandon()
             if not running:
                 if parked:
-                    budget.wait_for_change(generation)
+                    refuse_if_stopped()
+                    budget.wait_for_change(generation, INTERRUPT_POLL_SECONDS)
                     continue
                 break
             # A nested scheduler may release budget before its composite
@@ -1131,15 +1133,18 @@ def run_local_mixed(
                 index, number, scope = running.pop(future)
                 budget.release(held.pop(future))
                 slice_idx = number if recipe.steps[index].scatter else None
-                try:
+                # Asked for rather than caught: an interrupt landing here is
+                # this thread's own, not the branch's failure.
+                error = future.exception()
+                if error is not None:
+                    errors.append((index, slice_idx, scope, error))
+                    if failure is None:
+                        failure, failed = error, errors[-1]
+                else:
                     result = future.result()
                     groups[index][1][number] = result
                     if not result.success and failure is None:
                         failure, failed = BundleError(f"{result.name}: failed"), (index, slice_idx, None, None)
-                except BaseException as exc:
-                    errors.append((index, slice_idx, scope, exc))
-                    if failure is None:
-                        failure, failed = exc, errors[-1]
                 values, children = groups[index]
                 if all(child is not None for child in children):
                     ref = recipe.steps[index]

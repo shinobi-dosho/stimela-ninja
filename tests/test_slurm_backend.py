@@ -180,3 +180,25 @@ def test_fractional_cpus_and_partial_megabytes_round_up():
     assert sbatch_resource_opts(Resources(memory=1024**2 + 1)) == {"mem": "2M"}
     assert sbatch_resource_opts(None) == {}
     assert sbatch_resource_opts(Resources()) == {}
+
+
+def test_an_interrupted_recipe_does_not_wait_for_its_job(monkeypatch, caplog):
+    """No signal reaches a worker's sleep, and the recipe waits for the worker."""
+    from shinobi.backends import _stream
+
+    polled = []
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == "sbatch":
+            return subprocess.CompletedProcess(argv, 0, "42\n", "")
+        polled.append(argv)
+        _stream.terminate_all()
+        return subprocess.CompletedProcess(argv, 0, "42|RUNNING|0:0\n", "")
+
+    monkeypatch.setattr("shinobi.backends.slurm.subprocess.run", fake_run)
+    monkeypatch.setattr("shinobi.backends.slurm.time.sleep", lambda s: pytest.fail("slept after the interrupt"))
+    backend = SlurmBackend(container_runtime=None, workdir="/work")
+    with pytest.raises(_stream.RunStopped):
+        _stream.run_for(_stream.run_start(), backend.run, make_cab(), ["tool"], {})
+    assert len(polled) == 1
+    assert "scancel 42" in caplog.text

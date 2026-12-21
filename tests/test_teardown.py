@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -777,7 +778,7 @@ def test_terminate_all_waits_out_one_sigterm_grace_not_one_per_child(monkeypatch
         assert time.monotonic() - started < 3.0
         assert not any(_alive(member) for _, member in steps)
         sent = [child.term_sent_at for child in _stream._LIVE.values()]
-        terminate_all(reason="again")  # #312 will sweep more than once
+        terminate_all(reason="again")
         assert [child.term_sent_at for child in _stream._LIVE.values()] == sent, "a repeat sweep restarted the grace"
     finally:
         for _, member in steps:
@@ -873,6 +874,112 @@ def test_terminate_all_reaches_a_child_of_another_thread():
     thread.join(timeout=15)
     assert not thread.is_alive(), "the worker never unwound"
     assert not _alive(pid)
+
+
+def _on_a_recipes_worker(function):
+    """Call `function` as a recipe's worker would, and return what it raised."""
+    raised: list[BaseException | None] = [None]
+    start = _stream.run_start()
+
+    def _worker():
+        try:
+            _stream.run_for(start, function)
+        except BaseException as exc:  # noqa: BLE001 -- returned for the assertion
+            raised[0] = exc
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join(timeout=30)
+    assert not thread.is_alive(), "the worker never returned"
+    return raised[0]
+
+
+def test_a_worker_launches_nothing_once_its_run_was_told_to_stop(monkeypatch):
+    """`terminate_all` reaches the children that exist; a step still being
+    prepared has none yet, and would start one after the teardown (#312)."""
+    launched = []
+    monkeypatch.setattr(_stream.subprocess, "Popen", lambda *args, **kwargs: launched.append(args))
+
+    def _prepare_then_launch():
+        terminate_all(reason="test")
+        run_streaming(["tool"], label="t", stream=False)
+
+    assert isinstance(_on_a_recipes_worker(_prepare_then_launch), _stream.RunStopped)
+    assert not launched
+
+
+def test_a_worker_stops_a_child_whose_launch_the_teardown_missed(monkeypatch):
+    """The sweep falls between `Popen` and registration, so it cannot see the
+    child. The worker finds out as it registers it, and a child of a stopped
+    run is no fresh burst of work: it must not reset the interrupt count."""
+    procs = []
+    child = _stream._Child
+
+    def _swept_meanwhile(**kwargs):
+        if not procs:
+            assert terminate_all(reason="test") == 0, "the child was already registered"
+        procs.append(kwargs["proc"])
+        return child(**kwargs)
+
+    monkeypatch.setattr(_stream, "_Child", _swept_meanwhile)
+    raised = _on_a_recipes_worker(lambda: run_streaming([sys.executable, "-c", STUBBORN], label="t", stream=False))
+
+    assert isinstance(raised, _stream.RunStopped)
+    assert len(procs) == 1 and not _alive(procs[0].pid)
+    assert not _stream._LIVE and not _stream.still_running()
+    assert _stream._TERMINATE_CALLS == 1
+
+
+def test_a_step_that_exits_0_when_stopped_has_not_succeeded():
+    """Its output may be half written, and a success would be cached."""
+    polite = "import signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\nprint('up', flush=True)\ntime.sleep(30)\n"
+
+    def _stop_once_up():
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not any(_ready(child.proc.pid) for child in list(_stream._LIVE.values())):
+            time.sleep(0.02)
+        terminate_all(reason="test")
+
+    threading.Thread(target=_stop_once_up, daemon=True).start()
+    returned = []
+    raised = _on_a_recipes_worker(lambda: returned.append(run_streaming([sys.executable, "-c", polite], label="t", stream=False)))
+    assert isinstance(raised, _stream.RunStopped) and not returned
+
+
+def _ready(pid: int) -> bool:
+    """Whether `pid` handles SIGTERM itself by now."""
+    if not os.path.isdir("/proc/self"):
+        time.sleep(1)
+        return True
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except OSError:
+        return False
+    caught = int(next(line for line in status.splitlines() if line.startswith("SigCgt")).split()[1], 16)
+    return bool(caught & (1 << (signal.SIGTERM - 1)))
+
+
+def test_a_run_started_after_an_interrupt_is_not_stopped_by_it():
+    """In a notebook, say. Only runs that were under way are."""
+    terminate_all(reason="an earlier run")
+    assert _on_a_recipes_worker(lambda: run_streaming([sys.executable, "-c", ""], label="t", stream=False)) is None
+    assert not hasattr(_stream._WORKING_FOR, "start")
+
+
+def test_a_recipe_nested_in_a_stopped_run_does_not_look_untouched():
+    def _nested():
+        terminate_all(reason="test")
+        _stream.run_for(_stream.run_start(), lambda: None)
+
+    assert isinstance(_on_a_recipes_worker(_nested), _stream.RunStopped)
+
+
+@pytest.mark.parametrize("raised, sweeps", [(KeyboardInterrupt, 1), (SystemExit, 1), (_stream.RunStopped, 0), (ValueError, 0)])
+def test_only_an_interrupt_nobody_acted_on_yet_sweeps(raised, sweeps):
+    """`RunStopped` follows from a sweep. Another would count as the user
+    asking twice, and take the grace period from every step."""
+    assert _stream.stop_on_interrupt("test")(raised, raised(), None) is False
+    assert _stream._TERMINATE_CALLS == sweeps
 
 
 def test_terminate_all_with_nothing_running_is_a_no_op():
@@ -1345,7 +1452,7 @@ def _line_with(proc: subprocess.Popen, marker: str, timeout: float = 60.0) -> st
             return line
 
 
-@pytest.mark.parametrize("target", ["tool", "pipe"])
+@pytest.mark.parametrize("target", ["tool", "pipe", "mixed"])
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
 @pytest.mark.usefixtures("child_home")
 def test_interrupted_ninja_run_exits_130(tmp_path, target, signum):
@@ -1381,6 +1488,126 @@ def test_interrupted_ninja_run_exits_130(tmp_path, target, signum):
             ninja.wait()
         if tool_pid is not None and _alive(tool_pid):
             os.kill(tool_pid, signal.SIGKILL)
+
+
+# A step whose preparation is still going on when the interrupt lands: it ends
+# only once the run has been told to stop.
+PREPARING_NINJA = (
+    """
+import time
+from shinobi.backends import _stream, native
+
+launch = native.run_streaming
+
+def prepare_then_launch(*args, **kwargs):
+    print("preparing", flush=True)
+    while _stream.termination_count() == 0:
+        time.sleep(0.02)
+    return launch(*args, **kwargs)
+
+native.run_streaming = prepare_then_launch
+"""
+    + NINJA
+)
+
+
+@pytest.mark.parametrize("target", ["pipe", "mixed"])
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.usefixtures("child_home")
+def test_a_step_still_being_prepared_when_interrupted_never_starts(tmp_path, target, signum):
+    """It used to start after the teardown and run to its end (#312)."""
+    (tmp_path / "targets.py").write_text(INTERRUPT_TARGETS)
+    tool = tmp_path / "tool.sh"
+    # Ends by itself, so a failure of this test leaves nothing behind.
+    tool.write_text(f'#!/bin/sh\ntouch "{tmp_path}/ran"\nsleep 5\n')
+    tool.chmod(0o755)
+    ninja = subprocess.Popen(
+        [sys.executable, "-c", PREPARING_NINJA, "run", f"{tmp_path / 'targets.py'}:{target}"],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        _line_with(ninja, "preparing")
+        ninja.send_signal(signum)
+        said, _ = ninja.communicate(timeout=60)
+        assert ninja.returncode == 130, said
+        assert not (tmp_path / "ran").exists(), "the step started after the interrupt"
+    finally:
+        if ninja.poll() is None:
+            ninja.kill()
+            ninja.wait()
+
+
+PARKED_TARGETS = """
+from pathlib import Path
+
+from pydantic import BaseModel
+
+from shinobi.steps import Cab, Recipe, StepRef
+
+
+class Nothing(BaseModel):
+    pass
+
+
+def recipe(name, *steps):
+    return Recipe(name=name, inputs_model=Nothing, outputs_model=Nothing, max_workers=2, steps=[StepRef(name=step.name, step=step) for step in steps])
+
+
+def cab(name):
+    return Cab(name=name, command=str(Path(__file__).with_name("tool.sh")), inputs_model=Nothing, outputs_model=Nothing, resources={"cpus": 1})
+
+
+parked = recipe("parked", cab("holder"), recipe("inner", cab("waiting")))
+"""
+
+# Interrupts itself, once, when the nested recipe waits for the budget.
+PARKED_NINJA = (
+    """
+import os, signal, threading
+from shinobi.resources import Budget
+
+wait_for_change = Budget.wait_for_change
+
+sent = threading.Event()
+
+def parked(self, *args, **kwargs):
+    if threading.current_thread() is not threading.main_thread() and os.path.exists("started") and not sent.is_set():
+        sent.set()
+        os.kill(os.getpid(), signal.SIGINT)
+    return wait_for_change(self, *args, **kwargs)
+
+Budget.wait_for_change = parked
+"""
+    + NINJA
+)
+
+
+@pytest.mark.usefixtures("child_home")
+def test_a_nested_recipe_waiting_for_budget_does_not_outwait_an_interrupt(tmp_path):
+    """The outer recipe gives back what its stopped step reserved only once the
+    nested one has ended, so waiting for that to happen hung forever."""
+    config = Path(os.environ["HOME"]) / ".shinobi" / "config.yml"
+    config.parent.mkdir()
+    config.write_text("execution:\n  resources:\n    cpus: 1\n")
+    (tmp_path / "targets.py").write_text(PARKED_TARGETS)
+    tool = tmp_path / "tool.sh"
+    # Ends by itself, so a failure of this test leaves nothing behind for long.
+    tool.write_text("#!/bin/sh\necho x >> started\nexec sleep 30\n")
+    tool.chmod(0o755)
+    ninja = subprocess.Popen(
+        [sys.executable, "-c", PARKED_NINJA, "run", f"{tmp_path / 'targets.py'}:parked"], cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    try:
+        said, _ = ninja.communicate(timeout=60)
+        assert ninja.returncode == 130, said
+        assert (tmp_path / "started").read_text() == "x\n", "the waiting step was started"
+    finally:
+        if ninja.poll() is None:
+            ninja.kill()
+            ninja.wait()
 
 
 # A short SIGTERM grace, which the tool's member always waits out. The SIGKILL

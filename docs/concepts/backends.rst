@@ -190,11 +190,23 @@ is held, nothing interrupts the start itself, so one that hangs -- on a hung
 filesystem, say -- cannot be interrupted until it returns. Only signals with a
 Python-level handler are held, which ``ninja`` sets up; a program that uses
 shinobi as a library and leaves ``SIGTERM`` at its default gets no such
-holding for it. A recipe's steps are not covered: each runs on a worker
-thread, even with one worker, and an interrupt that lands while a worker is
-starting a step can still miss that step. Closing that gap is a matter of how
-a recipe unwinds, tracked in `issue #312
-<https://github.com/shinobi-dosho/stimela-ninja/issues/312>`_.
+holding for it.
+
+A recipe's steps each run on a worker thread, even with one worker, and no
+signal interrupts those. Once a recipe is interrupted, no further step starts,
+in it or in a recipe nested in it. A step whose process is being started at
+that moment is stopped as soon as ninja has recorded it. One that is still
+being prepared -- its sandbox staged, its inputs hashed -- finishes that and
+then does not start, so a long preparation still delays the exit. So does a
+step whose Python function runs inside ninja's own process, with no container
+or venv: nothing can stop it from outside, and ninja waits for it to return.
+A tool that answers SIGTERM by exiting with status 0 has not finished its work,
+so its step counts as interrupted and its result is not cached.
+
+A program that uses shinobi as a library and runs several recipes at once
+should know that an interrupt stops all of them: every step running in the
+process is stopped, and no recipe already under way starts another. One
+started afterwards is not affected.
 
 The process group is the limit of what ninja stops. A process that left it,
 for example a daemon that started a session of its own, is not part of the
@@ -221,8 +233,8 @@ teardown and the exit statuses are the same (see :ref:`cli-cancel`).
 The blocking ``slurm`` backend is **not** covered: it hands work to a
 scheduler and polls it, so what would need stopping is a job on a cluster
 rather than a child of this process. Interrupting or cancelling a run that has
-submitted one leaves the job running, exactly as it did before any of this
-existed; cancel it with ``scancel`` yourself.
+submitted one stops waiting for the job but leaves it running; ninja logs its
+id, so that you can cancel it with ``scancel`` yourself.
 
 Docker and podman need more than signals, and this is worth knowing if you
 ever inspect a run by hand: their containers are **not** descendants of the

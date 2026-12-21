@@ -200,7 +200,7 @@ def test_submit_failure_drains_leaf_before_joining_waiting_nested_recipe(monkeyp
     original = ThreadPoolExecutor.submit
 
     def submit(pool, *args, **kwargs):
-        if len(args) > 2 and getattr(args[2], "name", None) == "admission.third":
+        if any(getattr(arg, "name", None) == "admission.third" for arg in args):
             raise RuntimeError("third submit failure")
         return original(pool, *args, **kwargs)
 
@@ -218,6 +218,7 @@ def test_backward_dependencies_release_parent_ticket_when_composites_fill_slots(
     """A's completion makes lower-index B/D ready ahead of the refused C."""
     ticketed = threading.Event()
     completed = []
+    waiting = {}
     demand = Resources(**{dimension: 1})
 
     class BoundedBudget(Budget):
@@ -229,9 +230,11 @@ def test_backward_dependencies_release_parent_ticket_when_composites_fill_slots(
 
         def wait_for_change(self, since, timeout=None):
             # Turn a stranded child into a bounded test failure, rather than
-            # leaving the executor's teardown permanently blocked.
-            super().wait_for_change(since, timeout=timeout if timeout is not None else 1)
-            if timeout is None and self._generation == since:
+            # leaving the executor's teardown permanently blocked. The
+            # schedulers wait in short turns, so count from the first of them.
+            began = waiting.setdefault((threading.get_ident(), since), time.monotonic())
+            super().wait_for_change(since, timeout)
+            if self._generation == since and time.monotonic() - began > 3:
                 raise TimeoutError("parent FIFO ticket stranded a nested leaf")
 
     @pystep()
