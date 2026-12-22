@@ -80,6 +80,7 @@ def _create_cab(python: Path) -> Cab:
     return Cab(
         name="create-ms",
         command=f"{python} -c",
+        backend="native",
         inputs_model=ScriptTarget,
         outputs_model=MSIn,
         field_meta={
@@ -103,6 +104,7 @@ def _write_cab(python: Path) -> Cab:
     return Cab(
         name="write-ms",
         command=f"{python} -c",
+        backend="native",
         inputs_model=ScriptMS,
         outputs_model=MSIn,
         field_meta={"script": ParamMeta(positional_head=True), "ms": ParamMeta(positional=True)},
@@ -115,6 +117,7 @@ def _read_cab(python: Path) -> Cab:
     return Cab(
         name="read-ms",
         command=f"{python} -c",
+        backend="native",
         inputs_model=ReadMS,
         outputs_model=ReadOutput,
         field_meta={

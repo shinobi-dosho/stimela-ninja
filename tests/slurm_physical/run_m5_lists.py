@@ -158,6 +158,7 @@ def _predict_cab(python: Path) -> Cab:
     return Cab(
         name="joint-wsclean-predict",
         command=f"{python} -c",
+        backend="native",
         inputs_model=Prediction,
         outputs_model=Predicted,
         field_meta={
@@ -176,6 +177,7 @@ def _writer_cab(python: Path) -> Cab:
     return Cab(
         name="joint-scan-writer",
         command=f"{python} -c",
+        backend="native",
         inputs_model=ScanWriter,
         outputs_model=MSList,
         field_meta={"script": ParamMeta(positional_head=True), "values": ParamMeta(positional=True), "ms": ParamMeta(positional=True, repeat_as_tokens=True)},
@@ -188,6 +190,7 @@ def _reader_cab(python: Path) -> Cab:
     return Cab(
         name="joint-columns-checker",
         command=f"{python} -c",
+        backend="native",
         inputs_model=Reader,
         outputs_model=Report,
         field_meta={

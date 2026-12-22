@@ -35,9 +35,9 @@ finalization; and submitter disconnect.
 
 The two pysteps receive their product paths as `write_paths` inputs, because
 worker offload refuses a step whose write targets are not known at compile
-time. `tests/test_slurm_physical_compile.py` prepares M1, M2-cache and M3 for
-submission in the ordinary suite, so a compiler change that refuses them fails
-there rather than on the cluster. It cannot show that they pass on Slurm.
+time. In the ordinary suite, `tests/test_slurm_physical_compile.py` prepares M1,
+M2-cache and M3 for submission and checks the frozen backend mappings for M4,
+M5 and FITS. These checks stop before Slurm submission.
 
 M1 and M2-cache passed again on Kudu/Nyala on 2026-12-21, from ``198cb35`` plus
 the change that names each native step's backend. M1 ran as jobs 984 (``k1``),
@@ -98,6 +98,12 @@ After the storage-review hardening (bounded acquisition, collaborative modes,
 immediate-parent syncing and inode-preserving cleanup), the parameterized probe
 passed twice on 2026-09-14 as jobs 116--118 and 119--121 with the same
 three-way exclusion, placement and 60-record agreement.
+
+The 2026-12-22 strict-gate rerun qualified the same mount with jobs 1311–1313.
+All peers observed each lock exclusion and all 60 records survived. Jobs
+1308–1310 timed out on lock-round coordination. The retry used a staged copy
+of the probe with 180-second barrier deadlines. Its qualification is under
+`/data/strict-gates-20261222-dDRg5GfB/m2-retry`.
 
 ## Physical M2 worker-cache probe
 
@@ -240,6 +246,13 @@ ordinary suite separately races two finalizers through one recovery marker;
 the physical M2 qualification proves that the same persistent OFD lock used
 by that regression excludes peers across these three nodes.
 
+M4 passed again on Kudu/Nyala on 2026-12-22. Jobs 1315 (create, `k1`),
+1316 (write, `n1`), and 1317 (read, `n2`) completed. The S2 writer 1323 on
+`n1` exited 86 and finalizer 1324 settled the failure after restoring the
+predecessor. Retry 1330 on `n2` and finalizer 1331 completed. A fresh checker
+verified the final `9,9,9,9` contents and durable records under
+`/data/strict-gates-20261222-dDRg5GfB/m4`.
+
 ## Physical M5 joint MSv2 prediction and recovery probe
 
 `run_m5_lists.py` is an optional, bounded real-data gate for explicit
@@ -374,6 +387,14 @@ the separate DDFacet 1.0.0.0 qualification above used 32 channels. Local
 fake-predictor smoke checks validate the adapter contract only; the physical
 qualification used the actual scientific executables.
 
+M5 passed again on Kudu/Nyala on 2026-12-22 with the two 2016-row,
+506-channel seeds and WSClean model above. Native prediction and its cached
+repeat ran in allocation 1314 (`k1`). Slurm prediction and cached replay ran
+as jobs 1327–1329 and 1338–1340 across all three nodes. Recovery jobs 1341–1350
+proved exact S2 rollback, successful retry, retention of the S3 commit, and a
+final cache hit. Both fresh checks passed. Per-phase accounting and scientific
+evidence are under `/data/strict-gates-20261222-dDRg5GfB/m5/evidence`.
+
 ## Physical FITS lifecycle probe
 
 `run_fits.py` requires a fresh successful M2 qualification on the exact shared
@@ -421,6 +442,14 @@ new invocation verified the restored predecessor and committed 15 in every
 pixel, followed by finalizer 643. A fresh `check` process verified every
 record, node placement, image identity and final pixels. Records remain under
 `/data/fits-contract-20261019-b5fb/run3`.
+
+FITS passed again on Kudu/Nyala on 2026-12-22. The initial workflow used jobs
+1319–1322. Writer 1325 exited 86 at S2 and the finalizer restored the exact
+predecessor. Retry 1332 committed on `n2`. Writer 1334 exited 86 at W_RESULT
+and finalizer 1335 retained its committed result. Writer 1336 requeued once
+on `n1` and completed. The fresh checker verified recovery, node placement,
+image provenance, and the final pixels. Records are under
+`/data/strict-gates-20261222-dDRg5GfB/fits`.
 
 The optional `tests/test_fits_containers_live.py` gate also passed three tests
 per runtime on 2026-10-19 for Docker, Podman, Apptainer and Singularity:
