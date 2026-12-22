@@ -79,6 +79,7 @@ def _create_cab(python: Path) -> Cab:
     return Cab(
         name="create-fits",
         command=f"{python} -c",
+        backend="native",
         inputs_model=ScriptTarget,
         outputs_model=FITSIn,
         field_meta={
@@ -113,6 +114,7 @@ def _read_cab(python: Path) -> Cab:
     return Cab(
         name="read-fits",
         command=f"{python} -c",
+        backend="native",
         inputs_model=ReadFITS,
         outputs_model=ReadOutput,
         field_meta={
