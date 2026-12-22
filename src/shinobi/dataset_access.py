@@ -18,6 +18,7 @@ from typing import Any, Iterable, Literal, get_args, get_origin
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from shinobi._annotations import annotation_cache, walk_annotation
+from shinobi._lifecycle_route import LifecycleFamily, has_strict_contract, lifecycle_family
 from shinobi.dataset_closure import DatasetClosure, ClosureStatus, escapes_namespace, resolve_dataset_closure
 from shinobi.datasets import DatasetDeclarationError, DatasetKind, dataset_declarations, executable_dataset_fields, executable_dataset_list_fields
 from shinobi.exceptions import ShinobiError
@@ -294,11 +295,16 @@ class ResolvedDatasetAccess(BaseModel):
         return self.writes or self.declaration.exclusive
 
 
+def _is_legacy_dataset_kind(kind: DatasetKind) -> bool:
+    # Keep unsupported CASA declarations on the strict path so they are refused.
+    return lifecycle_family(kind) is LifecycleFamily.MSV2 or kind is DatasetKind.CASA_TABLE
+
+
 def scope_has_dataset_contract(scope: Any) -> bool:
-    """Whether a leaf scope carries an MSv2 annotation or access metadata."""
+    """Whether a leaf carries an MSv2 or CASA annotation or explicit access."""
 
     declarations = dataset_declarations(scope.inputs_model) | dataset_declarations(scope.outputs_model)
-    return bool(any(one.kind not in (DatasetKind.FITS_IMAGE, DatasetKind.FITS_TABLE) for one in declarations.values()) or scope.dataset_accesses)
+    return bool(any(_is_legacy_dataset_kind(one.kind) for one in declarations.values()) or scope.dataset_accesses)
 
 
 def non_fits_dataset_writes(scope: Any) -> set[str]:
@@ -306,16 +312,8 @@ def non_fits_dataset_writes(scope: Any) -> set[str]:
 
     from shinobi.steps.schema import mutated_path_fields, write_path_fields
 
-    inputs = {
-        name
-        for name, shape in executable_dataset_fields(scope.inputs_model, reject_unsupported=False).items()
-        if shape.declaration.kind not in (DatasetKind.FITS_IMAGE, DatasetKind.FITS_TABLE)
-    }
-    outputs = {
-        name
-        for name, shape in executable_dataset_fields(scope.outputs_model, reject_unsupported=False).items()
-        if shape.declaration.kind not in (DatasetKind.FITS_IMAGE, DatasetKind.FITS_TABLE)
-    }
+    inputs = {name for name, shape in executable_dataset_fields(scope.inputs_model, reject_unsupported=False).items() if _is_legacy_dataset_kind(shape.declaration.kind)}
+    outputs = {name for name, shape in executable_dataset_fields(scope.outputs_model, reject_unsupported=False).items() if _is_legacy_dataset_kind(shape.declaration.kind)}
     declared = {access.field for access in scope.dataset_accesses if access.mode is not DatasetMode.READ}
     inferred = (outputs - inputs) | ((mutated_path_fields(scope) | write_path_fields(scope)) & (inputs | outputs))
     explicit_reads = {access.field for access in scope.dataset_accesses if access.mode is DatasetMode.READ}
@@ -333,7 +331,7 @@ def validate_dataset_scatter(scope: Any, *, error_type: type[Exception] = Datase
     from shinobi.fits_access import scope_tree_has_fits_contract
     from shinobi.steps.schema import Recipe
 
-    if isinstance(scope, Recipe) and (scope_tree_has_dataset_contract(scope) or scope_tree_has_fits_contract(scope)):
+    if isinstance(scope, Recipe) and has_strict_contract(scope, recursive=True):
         raise error_type(f"scope {scope.name!r} scatters a nested dataset recipe; flatten it")
     if scope_tree_has_fits_contract(scope):
         raise error_type(f"scope {scope.name!r} scatters an authoritative FITS dataset contract")
@@ -784,6 +782,9 @@ class _AccessTree:
         return node.state, overlapping
 
 
+_PLANNING_FAMILIES = (LifecycleFamily.MSV2, LifecycleFamily.FITS)
+
+
 class ResolvedAccessPlanner:
     """Incremental path+dataset hazard planner in an existing stable order."""
 
@@ -804,22 +805,25 @@ class ResolvedAccessPlanner:
         unresolved_inputs: set[str] | frozenset[str] = frozenset(),
         resolved_path_accesses: list[tuple[Path, bool]] | None = None,
         allow_existing_create: bool = False,
-        resolve_fits_contract: bool = True,
+        lifecycle_families: tuple[LifecycleFamily, ...] = _PLANNING_FAMILIES,
     ) -> AccessDecision:
         from shinobi.steps.schema import path_accesses
 
-        datasets = resolve_scope_dataset_accesses(
-            scope,
-            values,
-            workspace=self._workspace,
-            planned_roots=self._planned_roots,
-            closure_cache=self._closure_cache,
-            unresolved_inputs=unresolved_inputs,
-            allow_existing_create=allow_existing_create,
-        )
-        from shinobi.fits_access import resolve_scope_fits_accesses
+        # Planning can collect both contracts in order. Execution chooses one route.
+        datasets = ()
+        if LifecycleFamily.MSV2 in lifecycle_families:
+            datasets = resolve_scope_dataset_accesses(
+                scope,
+                values,
+                workspace=self._workspace,
+                planned_roots=self._planned_roots,
+                closure_cache=self._closure_cache,
+                unresolved_inputs=unresolved_inputs,
+                allow_existing_create=allow_existing_create,
+            )
+        if LifecycleFamily.FITS in lifecycle_families:
+            from shinobi.fits_access import resolve_scope_fits_accesses
 
-        if resolve_fits_contract:
             datasets = (*datasets, *resolve_scope_fits_accesses(scope, values, workspace=self._workspace))
         generic = resolved_path_accesses if resolved_path_accesses is not None else path_accesses(scope, values, workspace=self._workspace)
         from shinobi.steps.schema import _resolved_product_patterns, product_pattern_issue
@@ -1090,7 +1094,7 @@ def plan_recipe_accesses(
                 # graph-plannable through their already flattened generic
                 # paths. A scalar annotation's scatter list is not one
                 # authoritative FITS access; execution still refuses it.
-                resolve_fits_contract=ref.scatter is None and not isinstance(ref.step, Recipe),
+                lifecycle_families=_PLANNING_FAMILIES if ref.scatter is None and not isinstance(ref.step, Recipe) else (LifecycleFamily.MSV2,),
                 resolved_path_accesses=resolved_generic,
             )
         accesses[ref.name] = decision.datasets

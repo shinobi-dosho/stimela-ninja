@@ -49,6 +49,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from shinobi._lifecycle_route import LifecycleFamily
 from shinobi.derived import DerivedAddress, derived_reads, read_fingerprint, profile_identity
 from shinobi.dataset_access import DatasetAccessError, DatasetFallback, DatasetMode, DatasetTable, ResolvedDatasetAccess, plan_recipe_accesses, resolve_scope_dataset_accesses
 from shinobi.dataset_backends import DATASET_MUTATION_CAPABILITY, DATASET_READ_CAPABILITY, DatasetBackendCapability
@@ -486,6 +487,7 @@ class DatasetLifecycle:
     """
 
     record_model = DatasetLifecycleAttempt
+    kind = LifecycleFamily.MSV2
 
     def __init__(self, store: DatasetLifecycleStore, record: DatasetLifecycleAttempt, *, workspace: Path | None = None):
         self.store = store

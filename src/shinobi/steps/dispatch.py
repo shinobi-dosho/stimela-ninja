@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from pydantic import BaseModel, Field, ValidationError, create_model
 from shinobi._input_schema import validate_input_model, validate_scope_input_models
+from shinobi._lifecycle_route import LifecycleFamily, has_strict_contract, lifecycle_family, strict_route
 from shinobi.backends._stream import (
     INTERRUPT_POLL_SECONDS,
     TeardownIncomplete,
@@ -138,14 +139,13 @@ def _scope_dataset_declarations(scope: Scope, prefix: str = "") -> list[str]:
 
 
 def _require_scalar_fits_inputs(scope: Scope, func: Callable | None) -> None:
-    from shinobi.fits_access import FITS_KINDS
     from shinobi.datasets import dataset_declarations as discover_datasets
     from shinobi.products import framework_type
     from shinobi._annotations import walk_annotation
 
     for name, field in scope.inputs_model.model_fields.items():
         if any(framework_type(node.annotation) for node in walk_annotation(field.annotation, descend_models=False)) and any(
-            one.kind in FITS_KINDS for qualified, one in discover_datasets(scope.inputs_model).items() if qualified.split(".")[0] == name
+            lifecycle_family(one.kind) is LifecycleFamily.FITS for qualified, one in discover_datasets(scope.inputs_model).items() if qualified.split(".")[0] == name
         ):
             # Preserve the flavour refusal when previewing a bare cab that
             # also declares a FITS product family as input.
@@ -153,14 +153,14 @@ def _require_scalar_fits_inputs(scope: Scope, func: Callable | None) -> None:
             raise DatasetLifecycleUnavailableError("FITS family inputs require selecting members into declared scalar or list accesses")
 
 
-def _dataset_fits_route(scope: Scope) -> bool:
+def _unmixed_dataset_route(scope: Scope) -> LifecycleFamily:
     from shinobi.dataset_access import scope_tree_has_dataset_contract
-    from shinobi.fits_access import scope_tree_has_fits_contract
 
-    fits_route = scope_tree_has_fits_contract(scope)
-    if fits_route and scope_tree_has_dataset_contract(scope):
+    route = strict_route(scope, recursive=True)
+    assert route is not None  # Callers have already detected strict declarations.
+    if route is LifecycleFamily.FITS and scope_tree_has_dataset_contract(scope):
         raise DatasetLifecycleUnavailableError("mixed strict FITS and MS lifecycle accesses are unsupported")
-    return fits_route
+    return route
 
 
 def _refuse_unenforced_datasets(scope: Scope) -> None:
@@ -183,9 +183,9 @@ def _leaf_dataset_writes(scope: Scope) -> set[str]:
     """
 
     from shinobi.dataset_access import non_fits_dataset_writes
-    from shinobi.fits_access import fits_writes, scope_has_fits_contract
+    from shinobi.fits_access import fits_writes
 
-    return fits_writes(scope) if scope_has_fits_contract(scope) else non_fits_dataset_writes(scope)
+    return fits_writes(scope) if strict_route(scope) is LifecycleFamily.FITS else non_fits_dataset_writes(scope)
 
 
 def _scope_tree_writes_datasets(scope: Scope) -> bool:
@@ -242,7 +242,7 @@ def _strict_mutation_cache_issues(scope: Scope, cache: bool | None, recipe_cache
     return issues
 
 
-def _dataset_execution_backends(scope: Scope, func: Callable | None, inherited: str, *, fits_route: bool) -> tuple[str, ...]:
+def _dataset_execution_backends(scope: Scope, func: Callable | None, inherited: str, *, route: LifecycleFamily) -> tuple[str, ...]:
     """Validate the deliberately small contained execution shape.
 
     Backend namespace/recovery support is decided separately by
@@ -253,25 +253,23 @@ def _dataset_execution_backends(scope: Scope, func: Callable | None, inherited: 
     exact recovery for them is decided by the mutation lifecycle.
     """
 
-    from shinobi.dataset_access import scope_has_dataset_contract, scope_tree_has_dataset_contract
-    from shinobi.datasets import DatasetKind, executable_dataset_fields
+    from shinobi.datasets import executable_dataset_fields
     from shinobi.steps.pyfunc import PystepCallable
 
-    from shinobi.fits_access import scope_tree_has_fits_contract, scope_has_fits_contract, FITS_KINDS
-
-    format_name = "FITS" if fits_route else "MSv2"
+    format_name = route.format_name
+    allowed_families = (LifecycleFamily.FITS,) if route is LifecycleFamily.FITS else (LifecycleFamily.MSV2, LifecycleFamily.FITS)
     backends: set[str] = set()
 
     def visit(current: Scope, current_func: Callable | None, backend_name: str, *, nested: bool = False) -> None:
-        has_contract = scope_has_dataset_contract(current) or scope_has_fits_contract(current)
+        has_contract = has_strict_contract(current)
         if isinstance(current, Recipe):
             # Recipe boundary annotations describe values crossing the
             # boundary; access contracts still belong to the atomic leaves.
             # ``Recipe`` validation already rejects recipe-level accesses.
-            if current_func is not None and (scope_tree_has_dataset_contract(current) or scope_tree_has_fits_contract(current)):
+            if current_func is not None and has_strict_contract(current, recursive=True):
                 raise DatasetLifecycleUnavailableError(f"contained {format_name} execution refused: recipe orchestration functions are not an ordinary dataset route")
             for ref in current.steps:
-                child_has_contract = scope_tree_has_dataset_contract(ref.step) or scope_tree_has_fits_contract(ref.step)
+                child_has_contract = has_strict_contract(ref.step, recursive=True)
                 if isinstance(ref.step, Recipe) and child_has_contract:
                     raise DatasetLifecycleUnavailableError(f"contained {format_name} execution refused: step {ref.name!r} is a nested dataset recipe; flatten it")
                 if ref.scatter is not None and child_has_contract:
@@ -304,7 +302,7 @@ def _dataset_execution_backends(scope: Scope, func: Callable | None, inherited: 
                 name
                 for fields in (input_declarations, output_declarations)
                 for name, declaration in fields.items()
-                if declaration.declaration.kind not in (FITS_KINDS if fits_route else (DatasetKind.MEASUREMENT_SET_V2, *FITS_KINDS))
+                if lifecycle_family(declaration.declaration.kind) not in allowed_families
             }
         )
         if unsupported:
@@ -318,10 +316,10 @@ def _dataset_execution_backends(scope: Scope, func: Callable | None, inherited: 
 
 
 def _dataset_execution_capabilities(
-    scope: Scope, func: Callable | None, backend: str, *, fits_route: bool, mutation: bool
+    scope: Scope, func: Callable | None, backend: str, *, route: LifecycleFamily, mutation: bool
 ) -> tuple[tuple[str, ...], tuple[DatasetBackendCapability | FITSBackendCapability, ...]]:
-    backends = _dataset_execution_backends(scope, func, backend, fits_route=fits_route)
-    if fits_route:
+    backends = _dataset_execution_backends(scope, func, backend, route=route)
+    if route is LifecycleFamily.FITS:
         from shinobi.fits_lifecycle import fits_backend_capability
 
         return backends, tuple(fits_backend_capability(name, mutation=mutation) for name in backends)
@@ -526,10 +524,10 @@ def _validate_inputs(scope: Scope, kwargs: dict[str, Any]) -> BaseModel:
     return validated
 
 
-def _validate_dataset_inputs(scope: Scope, kwargs: dict[str, Any], *, fits_route: bool, noun: str, validated: BaseModel | None = None) -> BaseModel:
+def _validate_dataset_inputs(scope: Scope, kwargs: dict[str, Any], *, route: LifecycleFamily, noun: str, validated: BaseModel | None = None) -> BaseModel:
     if validated is None:
         validated = _validate_inputs(scope, kwargs)
-    if not fits_route:
+    if route is LifecycleFamily.MSV2:
         from shinobi.datasets import require_msv2_inspector
 
         # Check before planning or deleting any output on --overwrite.
@@ -546,13 +544,13 @@ def _prepare_step_preview(scope: Scope, func: Callable | None, kwargs: dict[str,
     from shinobi.ownership import scope_path_accesses
 
     require_executable_steps(scope, func)
-    fits_route = _dataset_fits_route(scope)
+    route = _unmixed_dataset_route(scope)
     mutation = _scope_tree_writes_datasets(scope)
-    format_name = "FITS" if fits_route else "MSv2"
+    format_name = route.format_name
     noun = "mutation" if mutation else "read"
-    _, capabilities = _dataset_execution_capabilities(scope, func, backend or scope.backend or config.backend.default, fits_route=fits_route, mutation=mutation)
+    _, capabilities = _dataset_execution_capabilities(scope, func, backend or scope.backend or config.backend.default, route=route, mutation=mutation)
     _require_dataset_backend_capabilities(capabilities, format_name=format_name, noun=noun)
-    validated = _validate_dataset_inputs(scope, kwargs, fits_route=fits_route, noun=noun)
+    validated = _validate_dataset_inputs(scope, kwargs, route=route, noun=noun)
     scope_path_accesses(scope, validated, workspace=Path.cwd().resolve())
     return _prepare_inputs(scope, kwargs, validated=validated)
 
@@ -835,7 +833,7 @@ class ExecContext:
 
         if self._dataset_lifecycle is None or isinstance(self.scope, Recipe):
             return None
-        if getattr(self._dataset_lifecycle, "kind", None) == "fits":
+        if getattr(self._dataset_lifecycle, "kind", None) == LifecycleFamily.FITS:
             from shinobi.fits_lifecycle import plan_fits_backend
 
             accesses = self._dataset_lifecycle.resolve_claimed_leaf_accesses(self.scope, prepared if prepared is not None else self.prepare_inputs())
@@ -1288,7 +1286,7 @@ def _strict_snapshot_guard(
         elif key is None and address.field in (wired or ()) and not boundary:
             issues.append(f"'{label}' is wired to a producer with no cache key")
     if issues:
-        format_name = "FITS" if getattr(leaf.lifecycle, "kind", None) == "fits" else "MSv2"
+        format_name = leaf.lifecycle.kind.format_name
         raise LeafMutationError(f"strict {format_name} mutation of {cache_path!r} refused before launch: " + "; ".join(issues))
     detached_oracle = success_record is not None
     return SnapshotGuard(
@@ -1434,9 +1432,9 @@ def _dispatch(
             resolve_lifecycle_snapshot,
         )
 
-        fits_route = _dataset_fits_route(scope)
-        format_name = "FITS" if fits_route else "MSv2"
-        if fits_route:
+        route = _unmixed_dataset_route(scope)
+        format_name = route.format_name
+        if route is LifecycleFamily.FITS:
             from shinobi.fits_lifecycle import (
                 FITSLifecycle as DatasetLifecycle,
                 dataset_observation_matches,
@@ -1507,7 +1505,7 @@ def _dispatch(
                 workspace=launch_workspace,
                 validated_steps=leaf_inputs,
                 mutation=mutation,
-                **({"cache_dir": effective_cache_dir} if fits_route else {}),
+                **({"cache_dir": effective_cache_dir} if route is LifecycleFamily.FITS else {}),
             )
 
         authority_context = required_authority.activate() if required_authority is not None else None
@@ -1515,10 +1513,10 @@ def _dispatch(
             authority_context.__enter__()
         lifecycle.required_cache_authority = required_authority
         try:
-            backends, backend_capabilities = _dataset_execution_capabilities(scope, func, root_backend, fits_route=fits_route, mutation=mutation)
+            backends, backend_capabilities = _dataset_execution_capabilities(scope, func, root_backend, route=route, mutation=mutation)
             lifecycle.amend(backends=backends, backend_capabilities=backend_capabilities)
             _require_dataset_backend_capabilities(backend_capabilities, format_name=format_name, noun=noun)
-            validated_inputs = _validate_dataset_inputs(scope, kwargs, fits_route=fits_route, noun=noun, validated=_validated_inputs)
+            validated_inputs = _validate_dataset_inputs(scope, kwargs, route=route, noun=noun, validated=_validated_inputs)
             effective_cache_dir = cache_dir or scope.cache_dir or _recipe_cache_dir or config.cache.dir
             if mutation:
                 cache_issues = _strict_mutation_cache_issues(scope, cache, _recipe_cache, cache_dir, _recipe_cache_dir, config)
@@ -1733,7 +1731,7 @@ def _dispatch(
                     try:
                         final, _absent = (
                             observe_current_accesses(planned.accesses, lifecycle, effective_cache_dir)
-                            if fits_route
+                            if route is LifecycleFamily.FITS
                             else observe_access_roots(planned.accesses, planned_roots, launch_workspace)
                         )
                     except BaseException as observe_exc:
@@ -1781,7 +1779,7 @@ def _dispatch(
                 try:
                     final, _absent = (
                         observe_current_accesses(planned.accesses, lifecycle, effective_cache_dir)
-                        if fits_route
+                        if route is LifecycleFamily.FITS
                         else observe_access_roots(planned.accesses, planned_roots, launch_workspace)
                     )
                 except BaseException as exc:
@@ -2112,9 +2110,7 @@ def _dispatch(
     if _dataset_lifecycle is not None and not isinstance(scope, Recipe):
         from shinobi.dataset_access import scope_has_dataset_contract
 
-        from shinobi.fits_access import scope_has_fits_contract
-
-        if getattr(_dataset_lifecycle, "kind", None) == "fits" and scope_has_fits_contract(scope):
+        if _dataset_lifecycle.kind is LifecycleFamily.FITS and strict_route(scope) is LifecycleFamily.FITS:
             from shinobi.fits_lifecycle import StrictFITSLeaf
 
             strict_leaf = StrictFITSLeaf(_dataset_lifecycle, cache_path, scope, ctx.prepare_inputs())
@@ -2129,7 +2125,7 @@ def _dispatch(
             logger.warning("step %s: cache disabled -- selected execution environment could not be fingerprinted", cache_path)
             cacheable = False
     if strict_leaf is not None and strict_leaf.writes and not (cacheable and snapshots_enabled):
-        format_name = "FITS" if getattr(strict_leaf.lifecycle, "kind", None) == "fits" else "MSv2"
+        format_name = strict_leaf.lifecycle.kind.format_name
         reason = f"exact {format_name} mutation recovery names states by cache key and needs Tier 1 snapshots, but " + (
             "this step is not cacheable (disabled, or its execution environment could not be fingerprinted)" if not cacheable else "snapshots are off"
         )
@@ -2152,7 +2148,7 @@ def _dispatch(
         cache_key = compute_cache_key(scope, func, prepared_for_key, _input_keys, execution_identity, derived_identity)
         if required_key is not None and cache_key != required_key:
             raise DatasetLifecycleUnavailableError(f"required cache {cache_path!r} key mismatch: expected {required_key}, computed {cache_key}")
-        if required_key is None and strict_leaf is not None and getattr(strict_leaf.lifecycle, "kind", None) == "fits":
+        if required_key is None and strict_leaf is not None and strict_leaf.lifecycle.kind is LifecycleFamily.FITS:
             strict_leaf.repair_cache(manifest, cache_key, scope, prepared_for_key, defer_fits_fields=strict_leaf.deferred_output_fields() if _cache_path is not None else ())
         hit = manifest.check(
             cache_path,
@@ -2160,7 +2156,7 @@ def _dispatch(
             scope,
             prepared_for_key,
             defer_fits_fields=strict_leaf.deferred_output_fields()
-            if _cache_path is not None and strict_leaf is not None and getattr(strict_leaf.lifecycle, "kind", None) == "fits"
+            if _cache_path is not None and strict_leaf is not None and strict_leaf.lifecycle.kind is LifecycleFamily.FITS
             else (),
         )
         if hit is not None and strict_leaf is not None and not strict_leaf.decide_reuse(cache_key, _input_keys, get_journal(cache_dir_value)):
@@ -2262,7 +2258,7 @@ def _dispatch(
             guard.before_run()
     if strict_leaf is not None:
         try:
-            if getattr(strict_leaf.lifecycle, "kind", None) == "fits":
+            if strict_leaf.lifecycle.kind is LifecycleFamily.FITS:
                 strict_leaf.materialize_reads(cache_dir_value, _input_keys, cache_key, run_id, force_copy=config.cache.snapshots.mode == "copy")
             strict_leaf.observe_before(guard)
         except BaseException as exc:
@@ -2383,7 +2379,7 @@ def _dispatch(
                     manifest.record(cache_path, cache_key, result, run_id=run_id, product_contract=contract, products=products)
 
             def _commit() -> None:
-                if strict_leaf is not None and getattr(strict_leaf.lifecycle, "kind", None) == "fits" and cacheable:
+                if strict_leaf is not None and strict_leaf.lifecycle.kind is LifecycleFamily.FITS and cacheable:
                     strict_leaf.freeze_publication(result, run_id, contract, products)
                 if _result_commit is None:
                     if strict_leaf is not None:
