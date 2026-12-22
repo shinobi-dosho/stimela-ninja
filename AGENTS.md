@@ -12,8 +12,9 @@ Stimela classic, using Python to declare workflow DAGs. Read first:
   script generation, path publication or include resolution.
 - The concept page under [`docs/concepts/`](docs/concepts/) for what you
   touch; `recipes.rst` and `loaders.rst` for the core rule below.
-- [Organisation conventions](https://github.com/shinobi-dosho/.github/blob/main/AGENTS.md).
-  This file wins where they disagree.
+- [Organisation conventions](https://github.com/shinobi-dosho/.github/blob/main/AGENTS.md)
+  cover worktree isolation, context management, verification and attribution.
+  Explicit repository rules here take precedence.
 
 Sources of truth, in order: maintained docs under `docs/`, public and module
 docstrings, then tests and the implementation. If they disagree, don't make
@@ -89,18 +90,26 @@ bindings and validate inert framework declarations.
 - **GitHub.** Use `gh`. If a sandboxed call reports an invalid token or cannot
   connect, retry it with sandbox network access before diagnosing auth; if it
   still fails, ask before switching interfaces.
-- **Upstream state** comes from this working tree, `gh`, or a fresh scratch
-  checkout. Never infer it from another existing local checkout unless the
-  maintainer says to; it may hold experimental work.
+- **Worktrees and cross-repository checks.** Start new tasks in a separate
+  task branch and worktree based on freshly fetched `origin/main`. Resume
+  existing work in its verified checkout. For Dosho or another repository,
+  consult its current remote `main` via a freshly fetched ref or `gh` and
+  record the resolved commit for compatibility conclusions. The paired-change
+  process in [the cab boundary guide](docs/design_cab_boundary.rst) also
+  supports an explicitly approved candidate ref.
+- **Context and evidence.** Read the relevant sources first, then expand
+  searches as needed. Save full test, documentation and cluster output
+  locally and record the command, exit status and evidence path. Use
+  [the physical gate README](tests/slurm_physical/README.md) for durable
+  qualification results. Date handovers, verify them against the current
+  checkout and mark them consumed on takeover.
 - **Commit signing.** With `commit.gpgsign` on, every commit you create is
   signed. Never use `--no-gpg-sign`, `-c commit.gpgsign=false` or a config
   change to bypass it unless the maintainer authorizes that unsigned commit; a
   planned squash merge doesn't waive this. If signing fails, diagnose the key,
   agent or config and retry; failing that, leave the work uncommitted and
   report it. Check new commits are signed before pushing.
-- **Attribution.** Commits end with `Assisted-by: <LLM> <MODEL>`, with no
-  address, replacing any default assistant `Co-authored-by:` trailer. PR
-  descriptions carry no trailer, badge or "Generated with" line. The trailer
-  never substitutes for a message that explains the decision.
+- **Attribution.** Follow the [commit and PR conventions](CONTRIBUTING.md#commit-messages)
+  for assistant trailers and decision-focused messages.
 - **Review against the tree.** Before saying something is missing, dead or
   unreferenced, search the tracked files, not just the diff.
