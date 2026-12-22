@@ -12,6 +12,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from shinobi._lifecycle_route import LifecycleFamily
 from shinobi.dataset_access import DatasetMode
 from shinobi.dataset_lifecycle import (
     DatasetLifecycle,
@@ -211,7 +212,7 @@ class FITSLifecycleStore(DatasetLifecycleStore):
 
 class FITSLifecycle(DatasetLifecycle):
     record_model = FITSLifecycleAttempt
-    kind = "fits"
+    kind = LifecycleFamily.FITS
     success_kind = "fits-lifecycle"
 
     @property

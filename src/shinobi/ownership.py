@@ -88,11 +88,9 @@ def scope_requires_ownership(scope: Scope) -> bool:
 
     if isinstance(scope, Recipe):
         return any(scope_requires_ownership(step.step) for step in scope.steps)
-    from shinobi.dataset_access import scope_has_dataset_contract
+    from shinobi._lifecycle_route import has_strict_contract
 
-    from shinobi.fits_access import scope_has_fits_contract
-
-    return declares_path_writes(scope) or scope_has_dataset_contract(scope) or scope_has_fits_contract(scope) or bool(scope.derived_reads)
+    return declares_path_writes(scope) or has_strict_contract(scope) or bool(scope.derived_reads)
 
 
 def _workspace(path: Path) -> Path:
@@ -475,9 +473,10 @@ def contained_access_issues(
             from shinobi.dataset_access import DatasetAccessError, DatasetMode, resolve_scope_dataset_accesses
 
             try:
-                from shinobi.fits_access import scope_has_fits_contract, resolve_scope_fits_accesses
+                from shinobi._lifecycle_route import LifecycleFamily, strict_route
+                from shinobi.fits_access import resolve_scope_fits_accesses
 
-                resolver = resolve_scope_fits_accesses if scope_has_fits_contract(leaf) else resolve_scope_dataset_accesses
+                resolver = resolve_scope_fits_accesses if strict_route(leaf) is LifecycleFamily.FITS else resolve_scope_dataset_accesses
                 created_dataset_roots = {
                     access.root.resolve()
                     for access in resolver(

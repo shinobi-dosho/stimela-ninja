@@ -52,6 +52,7 @@ from uuid import uuid4
 
 from pydantic_core import PydanticUndefined
 
+from shinobi._lifecycle_route import LifecycleFamily, strict_route
 from shinobi.backends.container import build_container_argv
 from shinobi.backends.slurm_script import (
     build_sbatch_script,
@@ -724,6 +725,7 @@ def _dataset_worker_plan(
     per_step: dict[str, tuple],
     generic_accesses: dict[Path, bool],
     *,
+    route: LifecycleFamily,
     submission_dir: Path,
     storage_qualification: Path | None,
 ):
@@ -747,11 +749,8 @@ def _dataset_worker_plan(
     from shinobi.ownership import contained_access_issues
     from shinobi.steps.dispatch import _scope_tree_writes_datasets, _strict_mutation_cache_issues
 
-    from shinobi.fits_access import scope_tree_has_fits_contract
-
-    fits_route = scope_tree_has_fits_contract(recipe)
-    format_name = "FITS" if fits_route else "MSv2"
-    if fits_route:
+    format_name = route.format_name
+    if route is LifecycleFamily.FITS:
         if scope_tree_has_dataset_contract(recipe):
             raise DatasetLifecycleUnavailableError("mixed authoritative MS and FITS worker lifecycles are unsupported")
         from shinobi.fits_lifecycle import FITSSnapshot as DatasetLifecycleSnapshot, resolve_lifecycle_snapshot
@@ -796,7 +795,7 @@ def _dataset_worker_plan(
 
     steps = tuple(DatasetStepPlan(step_path=step.name, accesses=tuple(per_step.get(step.name, ()))) for step in pinned.steps)
     snapshot = (
-        resolve_lifecycle_snapshot(recipe, values, workspace=workspace, mutation=mutation, **({"cache_dir": str(resolved_cache_dir)} if fits_route else {}))
+        resolve_lifecycle_snapshot(recipe, values, workspace=workspace, mutation=mutation, **({"cache_dir": str(resolved_cache_dir)} if route is LifecycleFamily.FITS else {}))
         if any(step.accesses for step in steps)
         else DatasetLifecycleSnapshot(accesses=(), observations=())
     )
@@ -961,16 +960,15 @@ def _prepare_worker(
         owner_root = ownership_workspace(Path(pinned.workspace), writes)
     dataset_lifecycle = None
     execution_blocked_reason = pinned.execution_blocked_reason
-    from shinobi.fits_access import scope_tree_has_fits_contract
-
-    fits_route = scope_tree_has_fits_contract(recipe)
-    if scope_tree_has_dataset_contract(recipe) or fits_route:
+    route = strict_route(recipe, recursive=True)
+    if route is not None:
         dataset_lifecycle = _dataset_worker_plan(
             pinned,
             recipe,
             recipe_inputs,
             dataset_accesses,
             generic_workflow_accesses,
+            route=route,
             submission_dir=submission_dir,
             storage_qualification=dataset_storage_qualification,
         )
@@ -982,7 +980,7 @@ def _prepare_worker(
         if outside:
             raise DatasetLifecycleUnavailableError("worker ownership/access paths outside qualified storage: " + ", ".join(map(str, outside)))
     plan = ExecutionPlan(
-        schema_version=3 if fits_route else 2 if dataset_lifecycle is not None else 1,
+        schema_version=3 if route is LifecycleFamily.FITS else 2 if dataset_lifecycle is not None else 1,
         workflow_id=submission["workflow_id"],
         bundle_digest=pinned.digest,
         worker=worker,
@@ -992,8 +990,8 @@ def _prepare_worker(
         ownership_registry=str(ownership_registry()),
         accesses=tuple(WorkspaceAccess(path=str(path), writes=writes) for path, writes in sorted(workflow_accesses.items(), key=lambda item: str(item[0]))),
         execution_blocked_reason=execution_blocked_reason,
-        dataset_lifecycle=None if fits_route else dataset_lifecycle,
-        fits_lifecycle=dataset_lifecycle if fits_route else None,
+        dataset_lifecycle=None if route is LifecycleFamily.FITS else dataset_lifecycle,
+        fits_lifecycle=dataset_lifecycle if route is LifecycleFamily.FITS else None,
         product_candidates=product_candidates,
         engine=engine,
         dependencies={step.name: step.depends_on for step in steps} if engine == "worker" else {},

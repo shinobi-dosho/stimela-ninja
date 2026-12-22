@@ -6,6 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from shinobi._lifecycle_route import LifecycleFamily, lifecycle_family
 from shinobi.dataset_access import DatasetAddress, DatasetMode
 from shinobi.datasets import DatasetKind, DatasetType, dataset_declarations, _executable_dataset_shape
 from shinobi.exceptions import DatasetLifecycleUnavailableError
@@ -13,7 +14,7 @@ from shinobi.fits import FITSHDU
 from shinobi.products import framework_type
 from shinobi._annotations import walk_annotation
 
-FITS_KINDS = (DatasetKind.FITS_IMAGE, DatasetKind.FITS_TABLE)
+FITS_KINDS = tuple(kind for kind in DatasetKind if lifecycle_family(kind) is LifecycleFamily.FITS)
 
 
 class FITSAccess(BaseModel):

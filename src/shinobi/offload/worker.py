@@ -31,12 +31,13 @@ import traceback
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from uuid import UUID, uuid5
 
 from pydantic import Field, model_serializer, model_validator
 
 from shinobi import __version__
+from shinobi._lifecycle_route import LifecycleFamily
 from shinobi.backends._stream import TeardownIncomplete, children_inherit, install_signal_handlers
 from shinobi.backends.container import _DOCKER_LIKE
 from shinobi.backends.slurm_script import SLURM_ACTIVE_STATES, SLURM_FAILED_STATES, is_slurm_job_id, safe_slurm_name, slurm_state_name
@@ -109,6 +110,7 @@ class DatasetStepPlan(WireModel):
 class DatasetWorkerPlan(WireModel):
     """Compute-side lifecycle contract for one shared-storage workflow."""
 
+    route: ClassVar[LifecycleFamily] = LifecycleFamily.MSV2
     schema_version: Literal[1] = 1
     storage_namespace: str
     qualification: SharedStorageQualification
@@ -138,7 +140,7 @@ class DatasetWorkerPlan(WireModel):
                 raise BundleError(f"dataset worker {label} {path} is outside qualified shared-storage root {root}")
         if len(self.qualification_digest) != 64 or any(character not in "0123456789abcdef" for character in self.qualification_digest):
             raise BundleError("dataset worker qualification digest is not a lowercase sha256")
-        capability_fn = worker_fits_backend_capability if isinstance(self, FITSWorkerPlan) else worker_dataset_backend_capability
+        capability_fn = worker_fits_backend_capability if self.route is LifecycleFamily.FITS else worker_dataset_backend_capability
         expected_capability = capability_fn(mutation=self.mutation, qualification=self.qualification)
         expected = expected_capability.lifecycle
         if self.capability != expected_capability or self.capability.lifecycle != expected:
@@ -181,6 +183,7 @@ class FITSStepPlan(WireModel):
 class FITSWorkerPlan(DatasetWorkerPlan):
     """FITS-specific transport sharing qualification and identity checks."""
 
+    route: ClassVar[LifecycleFamily] = LifecycleFamily.FITS
     capability: FITSBackendCapability
     tool_capabilities: tuple[FITSBackendCapability, ...]
     initial_snapshot: FITSSnapshot
@@ -789,7 +792,7 @@ class _WorkerDatasetLifecycle:
             raise BundleError(f"submission directory {submission_dir} is outside qualified shared-storage root {qualified_root}")
         from shinobi.offload.lifecycle import LifecycleOperations
 
-        self.ops = LifecycleOperations(isinstance(contract, FITSWorkerPlan))
+        self.ops = LifecycleOperations(contract.route)
         self.contract = contract
         self.workspace = Path(contract.storage_namespace)
         self.cache_dir = contract.cache_dir
@@ -814,7 +817,7 @@ class _WorkerDatasetLifecycle:
             mutation=contract.mutation,
             store_path=_dataset_record_path(submission_dir, attempt_id),
         )
-        if self.ops.fits:
+        if self.ops.route is LifecycleFamily.FITS:
             self.lifecycle.worker_identity = {"workflow_id": str(plan.workflow_id), "bundle_digest": plan.bundle_digest, "workspace": str(self.workspace)}
 
     def establish(self, *, scope: Scope, prepared: dict, owner) -> None:
@@ -826,7 +829,7 @@ class _WorkerDatasetLifecycle:
 
         contract = self.contract
         step_path = self.step_path
-        if not self.ops.fits and self.roots:
+        if self.ops.route is LifecycleFamily.MSV2 and self.roots:
             from shinobi import datasets
 
             noun = "write" if any(access.writes for access in self.expected) else "read"
@@ -914,7 +917,7 @@ class _WorkerDatasetLifecycle:
         own_roots = {access.root for access in self.expected}
         accesses = (*self.expected, *(access for access in self.contract.initial_snapshot.accesses if access.root not in own_roots))
         roots = self.roots
-        if self.ops.fits and skip_pending:
+        if self.ops.route is LifecycleFamily.FITS and skip_pending:
             from shinobi.dataset_lifecycle import pending_dataset_recovery
 
             pending = set(pending_dataset_recovery(self.cache_dir, self.leaf_snapshot))
@@ -950,7 +953,7 @@ class _WorkerDatasetLifecycle:
         post = self._observe()
         changed = self._read_only_changed(post)
         if changed:
-            raise DatasetLifecycleViolationError(f"detached {'FITS' if self.ops.fits else 'MSv2'} worker changed a read-only dataset: " + ", ".join(map(str, changed)))
+            raise DatasetLifecycleViolationError(f"detached {self.ops.route.format_name} worker changed a read-only dataset: " + ", ".join(map(str, changed)))
         return post
 
     def finish(self, result: StepResult):
@@ -1468,7 +1471,7 @@ def _settle_dataset_submission(
 
     from shinobi.offload.lifecycle import LifecycleOperations
 
-    ops = LifecycleOperations(isinstance(contract, FITSWorkerPlan))
+    ops = LifecycleOperations(contract.route)
 
     written_roots = {access.root for access in contract.initial_snapshot.accesses if access.writes and access.root is not None}
     try:
