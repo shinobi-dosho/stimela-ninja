@@ -35,7 +35,7 @@ fits-contract = ["stimela-ninja[fits]"]
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
-    "ruff>=0.17.6",
+    "ruff>=0.17.8",
 ]
 
 # Real Measurement Set development and acceptance coverage. Keep this separate
@@ -46,7 +46,7 @@ dev = [
 # project metadata, which keeps the optional MS stack out of a plain install.
 measurement-set = [
     "python-casacore>=3.7,<4",
-    "msutils[exact-native]>=3.1.0",
+    "msutils[exact-native]>=3.2.0",
     "xarray-ms==0.5.8",
     "xarray==2026.9.0",
     "dask[array]==2026.11.0",
