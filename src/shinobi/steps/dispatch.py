@@ -24,7 +24,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from pydantic import BaseModel, Field, ValidationError, create_model
 from shinobi._input_schema import validate_input_model, validate_scope_input_models
@@ -74,6 +74,10 @@ from shinobi.sandbox import (
 from shinobi.steps.loops import passthrough_result, should_skip
 from shinobi.steps.schema import _ProductReservations, _slice_descendants, Cab, InputRef, Mutability, OutputRef, Recipe, Scope, StepRef, validate_declared_writes, write_path_fields
 from shinobi.wranglers import apply_wranglers
+
+if TYPE_CHECKING:
+    from shinobi.dataset_backends import DatasetBackendCapability
+    from shinobi.fits_lifecycle import FITSBackendCapability
 
 # Run-log records (step lifecycle + captured tool output) go through the
 # `shinobi` logger hierarchy; nothing prints unless a handler is attached
@@ -131,6 +135,32 @@ def _scope_dataset_declarations(scope: Scope, prefix: str = "") -> list[str]:
         for ref in scope.steps:
             declarations.extend(_scope_dataset_declarations(ref.step, f"{prefix}{ref.name}/"))
     return declarations
+
+
+def _require_scalar_fits_inputs(scope: Scope, func: Callable | None) -> None:
+    from shinobi.fits_access import FITS_KINDS
+    from shinobi.datasets import dataset_declarations as discover_datasets
+    from shinobi.products import framework_type
+    from shinobi._annotations import walk_annotation
+
+    for name, field in scope.inputs_model.model_fields.items():
+        if any(framework_type(node.annotation) for node in walk_annotation(field.annotation, descend_models=False)) and any(
+            one.kind in FITS_KINDS for qualified, one in discover_datasets(scope.inputs_model).items() if qualified.split(".")[0] == name
+        ):
+            # Preserve the flavour refusal when previewing a bare cab that
+            # also declares a FITS product family as input.
+            require_executable_steps(scope, func)
+            raise DatasetLifecycleUnavailableError("FITS family inputs require selecting members into declared scalar or list accesses")
+
+
+def _dataset_fits_route(scope: Scope) -> bool:
+    from shinobi.dataset_access import scope_tree_has_dataset_contract
+    from shinobi.fits_access import scope_tree_has_fits_contract
+
+    fits_route = scope_tree_has_fits_contract(scope)
+    if fits_route and scope_tree_has_dataset_contract(scope):
+        raise DatasetLifecycleUnavailableError("mixed strict FITS and MS lifecycle accesses are unsupported")
+    return fits_route
 
 
 def _refuse_unenforced_datasets(scope: Scope) -> None:
@@ -212,7 +242,7 @@ def _strict_mutation_cache_issues(scope: Scope, cache: bool | None, recipe_cache
     return issues
 
 
-def _dataset_execution_backends(scope: Scope, func: Callable | None, inherited: str) -> tuple[str, ...]:
+def _dataset_execution_backends(scope: Scope, func: Callable | None, inherited: str, *, fits_route: bool) -> tuple[str, ...]:
     """Validate the deliberately small contained execution shape.
 
     Backend namespace/recovery support is decided separately by
@@ -229,7 +259,6 @@ def _dataset_execution_backends(scope: Scope, func: Callable | None, inherited: 
 
     from shinobi.fits_access import scope_tree_has_fits_contract, scope_has_fits_contract, FITS_KINDS
 
-    fits_route = scope_tree_has_fits_contract(scope)
     format_name = "FITS" if fits_route else "MSv2"
     backends: set[str] = set()
 
@@ -286,6 +315,32 @@ def _dataset_execution_backends(scope: Scope, func: Callable | None, inherited: 
 
     visit(scope, func, inherited)
     return tuple(sorted(backends))
+
+
+def _dataset_execution_capabilities(
+    scope: Scope, func: Callable | None, backend: str, *, fits_route: bool, mutation: bool
+) -> tuple[tuple[str, ...], tuple[DatasetBackendCapability | FITSBackendCapability, ...]]:
+    backends = _dataset_execution_backends(scope, func, backend, fits_route=fits_route)
+    if fits_route:
+        from shinobi.fits_lifecycle import fits_backend_capability
+
+        return backends, tuple(fits_backend_capability(name, mutation=mutation) for name in backends)
+    from shinobi.dataset_backends import dataset_backend_capability
+
+    return backends, tuple(dataset_backend_capability(name, mutation=mutation) for name in backends)
+
+
+def _require_dataset_backend_capabilities(capabilities: tuple[DatasetBackendCapability | FITSBackendCapability, ...], *, format_name: str, noun: str) -> None:
+    from shinobi.dataset_backends import DatasetBackendStatus, DatasetNamespaceMode
+
+    unavailable = tuple(
+        capability for capability in capabilities if capability.status is not DatasetBackendStatus.TESTED or capability.namespace_mode is DatasetNamespaceMode.REMOTE_DELEGATED
+    )
+    if unavailable:
+        raise DatasetLifecycleUnavailableError(
+            f"contained {format_name} {noun} refused by backend capability {unavailable[0].profile}: "
+            + "; ".join(f"{capability.backend} is {capability.status.value}: {capability.reason}" for capability in unavailable)
+        )
 
 
 def _any_resources(recipe: Recipe) -> bool:
@@ -469,6 +524,37 @@ def _validate_inputs(scope: Scope, kwargs: dict[str, Any]) -> BaseModel:
 
     validate_derived_read_scope(scope)
     return validated
+
+
+def _validate_dataset_inputs(scope: Scope, kwargs: dict[str, Any], *, fits_route: bool, noun: str, validated: BaseModel | None = None) -> BaseModel:
+    if validated is None:
+        validated = _validate_inputs(scope, kwargs)
+    if not fits_route:
+        from shinobi.datasets import require_msv2_inspector
+
+        # Check before planning or deleting any output on --overwrite.
+        require_msv2_inspector(f"contained MSv2 {noun} refused on the driver")
+    return validated
+
+
+def _prepare_step_preview(scope: Scope, func: Callable | None, kwargs: dict[str, Any], *, backend: str | None, config: AppConfig) -> dict[str, Any]:
+    """Prepare an atomic CLI preview, applying strict refusals without a lifecycle attempt."""
+    _require_scalar_fits_inputs(scope, func)
+    if not _scope_dataset_declarations(scope):
+        return _prepare_inputs(scope, kwargs)
+
+    from shinobi.ownership import scope_path_accesses
+
+    require_executable_steps(scope, func)
+    fits_route = _dataset_fits_route(scope)
+    mutation = _scope_tree_writes_datasets(scope)
+    format_name = "FITS" if fits_route else "MSv2"
+    noun = "mutation" if mutation else "read"
+    _, capabilities = _dataset_execution_capabilities(scope, func, backend or scope.backend or config.backend.default, fits_route=fits_route, mutation=mutation)
+    _require_dataset_backend_capabilities(capabilities, format_name=format_name, noun=noun)
+    validated = _validate_dataset_inputs(scope, kwargs, fits_route=fits_route, noun=noun)
+    scope_path_accesses(scope, validated, workspace=Path.cwd().resolve())
+    return _prepare_inputs(scope, kwargs, validated=validated)
 
 
 def _snapshot_product_inputs(scope: Scope, inputs: BaseModel | dict[str, Any] | _ProductReservations | None, *, workspace: Path | None = None) -> _ProductReservations | None:
@@ -1277,16 +1363,7 @@ def _dispatch(
     # Before any claim, lifecycle, cache or filesystem work: a cab that can
     # never run must not get as far as deleting or creating anything.
     require_executable_steps(scope, func)
-    from shinobi.fits_access import FITS_KINDS
-    from shinobi.datasets import dataset_declarations as discover_datasets
-    from shinobi.products import framework_type
-    from shinobi._annotations import walk_annotation
-
-    for name, field in scope.inputs_model.model_fields.items():
-        if any(framework_type(node.annotation) for node in walk_annotation(field.annotation, descend_models=False)) and any(
-            one.kind in FITS_KINDS for qualified, one in discover_datasets(scope.inputs_model).items() if qualified.split(".")[0] == name
-        ):
-            raise DatasetLifecycleUnavailableError("FITS family inputs require selecting members into declared scalar or list accesses")
+    _require_scalar_fits_inputs(scope, func)
     config = _config or AppConfig.load()
     run_id = _run_id or new_run_id()
     if isinstance(scope, Recipe) and _cache_path is None:
@@ -1356,13 +1433,9 @@ def _dispatch(
             pending_dataset_recovery,
             resolve_lifecycle_snapshot,
         )
-        from shinobi.fits_access import scope_tree_has_fits_contract
-        from shinobi.dataset_access import scope_tree_has_dataset_contract
 
-        fits_route = scope_tree_has_fits_contract(scope)
+        fits_route = _dataset_fits_route(scope)
         format_name = "FITS" if fits_route else "MSv2"
-        if fits_route and scope_tree_has_dataset_contract(scope):
-            raise DatasetLifecycleUnavailableError("mixed strict FITS and MS lifecycle accesses are unsupported")
         if fits_route:
             from shinobi.fits_lifecycle import (
                 FITSLifecycle as DatasetLifecycle,
@@ -1442,34 +1515,10 @@ def _dispatch(
             authority_context.__enter__()
         lifecycle.required_cache_authority = required_authority
         try:
-            backends = _dataset_execution_backends(scope, func, root_backend)
-            from shinobi.dataset_backends import DatasetBackendStatus, DatasetNamespaceMode, dataset_backend_capability
-
-            if fits_route:
-                from shinobi.fits_lifecycle import fits_backend_capability
-
-                backend_capabilities = tuple(fits_backend_capability(name, mutation=mutation) for name in backends)
-            else:
-                backend_capabilities = tuple(dataset_backend_capability(name, mutation=mutation) for name in backends)
+            backends, backend_capabilities = _dataset_execution_capabilities(scope, func, root_backend, fits_route=fits_route, mutation=mutation)
             lifecycle.amend(backends=backends, backend_capabilities=backend_capabilities)
-            unavailable = tuple(
-                capability
-                for capability in backend_capabilities
-                if capability.status is not DatasetBackendStatus.TESTED or capability.namespace_mode is DatasetNamespaceMode.REMOTE_DELEGATED
-            )
-            if unavailable:
-                raise DatasetLifecycleUnavailableError(
-                    f"contained {format_name} {noun} refused by backend capability {unavailable[0].profile}: "
-                    + "; ".join(f"{capability.backend} is {capability.status.value}: {capability.reason}" for capability in unavailable)
-                )
-            validated_inputs = _validated_inputs if _validated_inputs is not None else _validate_inputs(scope, kwargs)
-            if not fits_route:
-                from shinobi import datasets
-
-                # After input validation, before any planning or --overwrite
-                # deletion, so the refusal names the missing extra instead
-                # of an unreadable closure.
-                datasets.require_msv2_inspector(f"contained {format_name} {noun} refused on the driver")
+            _require_dataset_backend_capabilities(backend_capabilities, format_name=format_name, noun=noun)
+            validated_inputs = _validate_dataset_inputs(scope, kwargs, fits_route=fits_route, noun=noun, validated=_validated_inputs)
             effective_cache_dir = cache_dir or scope.cache_dir or _recipe_cache_dir or config.cache.dir
             if mutation:
                 cache_issues = _strict_mutation_cache_issues(scope, cache, _recipe_cache, cache_dir, _recipe_cache_dir, config)

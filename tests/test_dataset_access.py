@@ -490,7 +490,7 @@ def test_create_outside_the_workspace_is_refused_while_planning(tmp_path):
 SINGLE_CREATE_MODULE = """
 from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from shinobi import Cab, DatasetAccess, MeasurementSetV2
 from shinobi.steps.schema import ParamMeta
@@ -498,6 +498,13 @@ from shinobi.steps.schema import ParamMeta
 
 class Target(BaseModel):
     target: Path
+
+    @field_validator("target")
+    @classmethod
+    def validate_target(cls, value):
+        if value.name == "invalid":
+            raise ValueError("invalid target")
+        return value
 
 
 class Created(BaseModel):
@@ -525,6 +532,81 @@ def simulate(ms: MeasurementSetV2) -> None:
 """
 
 
+SINGLE_FITS_ACCESS_MODULE = """
+from shinobi import Cab, FITSImage, ProductFamily
+from pydantic import BaseModel
+
+
+class ImageInput(BaseModel):
+    image: FITSImage
+
+
+class FamilyInput(BaseModel):
+    images: ProductFamily[FITSImage] | None = None
+
+
+class MixedInput(ImageInput):
+    ms: MeasurementSetV2
+
+
+image = Cab(name="image", command="read-fits", inputs_model=ImageInput, outputs_model=BaseModel)
+family = Cab(name="family", command="read-fits", inputs_model=FamilyInput, outputs_model=BaseModel)
+mixed = Cab(name="mixed", command="read-both", inputs_model=MixedInput, outputs_model=BaseModel)
+"""
+
+
+@pytest.mark.parametrize(
+    ("target", "scope_backend", "configured_backend", "override", "options", "message"),
+    [
+        ("wrapped", "slurm", "native", None, ["--target", "new.ms"], "cab orchestration functions are not an ordinary dataset route"),
+        ("simulate", None, "slurm", None, ["--target", "new.ms"], "slurm is unavailable"),
+        ("simulate", "slurm", "native", None, ["--target", "new.ms"], "slurm is unavailable"),
+        ("simulate", "native", "native", "slurm", ["--target", "new.ms"], "slurm is unavailable"),
+        ("simulate", "native", "slurm", None, ["--target", "new.ms"], "python-casacore is unavailable"),
+        ("simulate", "slurm", "slurm", "native", ["--target", "new.ms"], "python-casacore is unavailable"),
+        ("simulate", None, "native", None, ["--target", "invalid"], "parameter validation failed"),
+        ("family", None, "slurm", None, [], "FITS family inputs require selecting members"),
+        ("image", None, "slurm", None, ["--image", "image.fits"], "contained FITS read refused by backend capability fits-backend-route/v1"),
+        ("image", None, "native", None, ["--image", "../outside.fits"], "FITS root must be contained in workspace"),
+        ("mixed", None, "slurm", None, ["--image", "image.fits", "--ms", "new.ms"], "mixed strict FITS and MS lifecycle accesses are unsupported"),
+    ],
+    ids=["wrapped", "default", "scope", "override", "scope-wins", "override-wins", "inputs-first", "fits-family", "fits-backend", "fits-access", "mixed"],
+)
+def test_single_step_dryrun_shares_stateless_dataset_refusals(tmp_path, monkeypatch, target, scope_backend, configured_backend, override, options, message):
+    from click.testing import CliRunner
+
+    from shinobi import datasets
+    from shinobi.cli import main
+
+    def missing_inspector():
+        raise ModuleNotFoundError("test casacore unavailable")
+
+    monkeypatch.setattr(datasets, "_load_table_factory", missing_inspector)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SHINOBI_OWNERSHIP_REGISTRY", str(tmp_path / "registry.json"))
+    monkeypatch.setenv("SHINOBI_BACKEND__DEFAULT", configured_backend)
+    module = tmp_path / "pipeline.py"
+    module.write_text(
+        SINGLE_CREATE_MODULE
+        + SINGLE_FITS_ACCESS_MODULE
+        + f"\nsimulate = simulate.model_copy(update={{'backend': {scope_backend!r}}})\n"
+        + "\nfrom shinobi import step\n\n@step(simulate)\ndef wrapped(ctx):\n    raise AssertionError('must refuse before running')\n"
+    )
+    args = []
+    if override:
+        args += ["--backend", override]
+    args += ["run", f"{module}:{target}", *options]
+    runner = CliRunner()
+    actual = runner.invoke(main, args)
+    assert actual.exit_code == 1, actual.output
+    assert isinstance(actual.exception, SystemExit), actual.output
+    assert message in actual.output
+    preview = runner.invoke(main, [*args, "--dryrun"])
+    assert preview.exit_code == 1, preview.output
+    assert isinstance(preview.exception, SystemExit), preview.output
+    assert preview.output == actual.output
+
+
 @pytest.mark.parametrize(
     ("stem", "source", "option"),
     [("pipeline_cab", SINGLE_CREATE_MODULE, "--target"), ("pipeline_pystep", SINGLE_CREATE_PYSTEP_MODULE, "--ms")],
@@ -533,8 +615,11 @@ def simulate(ms: MeasurementSetV2) -> None:
 def test_single_step_dryrun_refuses_a_create_outside_the_workspace(tmp_path, monkeypatch, stem, source, option):
     from click.testing import CliRunner
 
+    from shinobi import datasets
     from shinobi.cli import main
 
+    monkeypatch.setattr(datasets, "_load_table_factory", lambda: lambda *args, **kwargs: pytest.fail("CREATE planning must not open a dataset"))
+    monkeypatch.setenv("SHINOBI_OWNERSHIP_REGISTRY", str(tmp_path / "registry.json"))
     module = tmp_path / f"{stem}.py"
     module.write_text(source)
     workspace = tmp_path / "runs"
@@ -546,8 +631,12 @@ def test_single_step_dryrun_refuses_a_create_outside_the_workspace(tmp_path, mon
     assert isinstance(outside.exception, SystemExit)
     assert "Error: " in outside.output
     assert "outside the workspace" in outside.output
-    inside = runner.invoke(main, ["run", f"{module}:simulate", option, "new.ms", "--dryrun"])
+    monkeypatch.setenv("SHINOBI_CACHE__REQUIRED", '{"simulate": "required-key"}')
+    inside = runner.invoke(main, ["run", f"{module}:simulate", option, "nested/new.ms", "--dryrun", "--no-cache"])
     assert inside.exit_code == 0, inside.output
+    assert "nested/new.ms" in inside.output
+    assert list(workspace.iterdir()) == []
+    assert not (tmp_path / "registry.json").exists()
 
 
 def test_mutating_dataset_scatter_and_nested_recipe_are_bounded_refusals(tmp_path):

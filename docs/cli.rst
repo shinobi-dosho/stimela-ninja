@@ -182,13 +182,14 @@ inputs as a call, with long values abbreviated:
     $ ninja run plain.py:greet --text hi --dryrun
     plain.greet(text='hi')
 
-Unlike a recipe preview, the dry run validates the inputs, so their default
-factories run, and plans the target's declared strict ``MeasurementSetV2``
-dataset accesses. Invalid inputs, an unsupported cab flavour or a refused
-dataset access plan fail it as they would the run. Route- and
-backend-specific refusals, backend selection and availability, and the image
-and venv are checked only at run time. ``--dryrun-details`` adds nothing for a
-single step.
+Unlike a recipe preview, a single-step dry run validates the inputs, so their
+default factories run. For strict Measurement Set and FITS targets, it checks
+the declared execution route and the selected backend's dataset capability,
+and plans dataset accesses. For strict MSv2, it also checks that the local
+inspector is installed. Dataset observation and lifecycle admission, cache
+and recovery checks, workspace claims, and executable, image and venv
+availability are checked at run time.
+``--dryrun-details`` adds nothing for a single step.
 
 Add ``--cache-dir DIR`` / ``--no-cache`` to control step-level result caching
 (a step must also opt in via its own ``Scope.cache``, an enclosing recipe's,

@@ -24,7 +24,6 @@ from shinobi.backends._stream import TeardownIncomplete, exception_behind, forge
 from shinobi.clickutil import build_options, input_files_argument, resolve_inputs
 from shinobi.config import AppConfig
 from shinobi.dag import graph_nodes, render_dag, render_step
-from shinobi.dataset_access import resolve_scope_dataset_accesses, scope_has_dataset_contract
 from shinobi.backends._stream import set_capture_limits
 from shinobi.logsetup import setup_file_logging
 from shinobi.exceptions import ShinobiError
@@ -40,7 +39,7 @@ from shinobi.offload import (
 )
 from shinobi.offload.ssh import MAX_CANCEL_WAIT
 from shinobi.storage import SharedStorageError
-from shinobi.steps.dispatch import _dispatch, _prepare_inputs
+from shinobi.steps.dispatch import _dispatch, _prepare_step_preview
 from shinobi.steps.schema import Cab, Recipe, Scope, StepRef, paths_overlap
 
 
@@ -808,10 +807,7 @@ def run(
                     raise click.ClickException(str(exc)) from None
             else:
                 try:
-                    prepared = _prepare_inputs(scope, {**call_kwargs})
-                    if scope_has_dataset_contract(scope):
-                        # As a recipe dry run does: refuse what the run would.
-                        resolve_scope_dataset_accesses(scope, prepared, workspace=Path.cwd())
+                    prepared = _prepare_step_preview(scope, func, call_kwargs, backend=ctx.meta.get("backend_override"), config=ctx.obj)
                     preview = render_step(scope, func, prepared)
                 except ShinobiError as exc:
                     raise click.ClickException(str(exc)) from None
