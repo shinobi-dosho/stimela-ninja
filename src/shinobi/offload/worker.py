@@ -60,7 +60,7 @@ from shinobi.offload.records import AttemptRecord, attempt_record_version, lifec
 from shinobi.ownership import WorkspaceAccess
 from shinobi.provenance import RunManifest, build_manifest
 from shinobi.results import StepResult
-from shinobi.snapshots import faults, mutation_paths, reconcile
+from shinobi.snapshots import faults, mutation_paths, reconcile, singleton_boundary_fields
 from shinobi.storage import SharedFileLock, SharedLockMissingError, SharedStorageError, lock_held, read_regular_file
 from shinobi.steps.dispatch import _dispatch, _prepare_inputs
 from shinobi.steps.loops import passthrough_result, should_skip
@@ -1334,6 +1334,7 @@ def _execute_step_invocation(
                     _boundary_elements=frozenset(
                         (field, index) for field, source in ref.wiring.items() if isinstance(source, list) for index, one in enumerate(source) if isinstance(one, InputRef)
                     ),
+                    _assembled_boundary_fields=singleton_boundary_fields(ref),
                     _execution_identity=ExecutionIdentity(
                         code_digest=frozen.code.execution_digest if frozen.code else None,
                         image_digest=frozen.image_digest,

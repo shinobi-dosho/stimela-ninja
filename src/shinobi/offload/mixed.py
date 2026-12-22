@@ -1011,7 +1011,9 @@ def run_local_mixed(
     from contextlib import ExitStack
     import heapq
     from shinobi.cache import resolve_input_keys
+    from shinobi.dataset_access import scope_has_dataset_contract
     from shinobi.results import StepResult
+    from shinobi.snapshots import singleton_boundary_fields
     from shinobi.products import resolve_reference
     from shinobi.provenance import emit_run_manifest
 
@@ -1062,6 +1064,7 @@ def run_local_mixed(
                 output_wired = any(isinstance(source, OutputRef) for sources in ref.wiring.values() for source in (sources if isinstance(sources, list) else [sources]))
                 if not output_wired and input_keys is None:
                     keys = None
+                boundary_wiring = input_keys is None and not ref.scatter and not scope_has_dataset_contract(ref.step)
                 slices = _build_scatter_slices(ref, values) if ref.scatter else [values]
                 groups[index] = (values, [None] * len(slices))
                 for number, one in enumerate(slices):
@@ -1078,6 +1081,8 @@ def run_local_mixed(
                             _run_id=str(uuid4()),
                             _input_keys=keys,
                             _wired_fields=set(ref.wiring),
+                            _boundary_fields=frozenset(field for field, source in ref.wiring.items() if isinstance(source, InputRef)) if boundary_wiring else frozenset(),
+                            _assembled_boundary_fields=singleton_boundary_fields(ref) if boundary_wiring else frozenset(),
                             _recipe_backend=backend or recipe.backend,
                             _recipe_cache=recipe.cache,
                             _recipe_cache_dir=recipe.cache_dir,

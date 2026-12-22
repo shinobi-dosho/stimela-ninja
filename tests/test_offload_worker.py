@@ -34,7 +34,7 @@ from shinobi.offload.worker import (
 )
 from shinobi.ownership import WorkspaceOwnershipError, acquire_workspace, inspect_workspace
 from shinobi.provenance import RunManifest
-from shinobi.snapshots import Chain, HeadStatus, Marker, chain_id, faults, get_journal, reconcile
+from shinobi.snapshots import Chain, HeadStatus, Marker, chain_id, faults, get_journal, reconcile, state_name
 from shinobi.steps.schema import Cab, InputRef, Mutability, OutputRef, ParamMeta, Recipe, Resources, StepRef
 from tests._worker import _activate_worker, acquire_worker_ownership, execute_step, prepare_cached
 
@@ -98,11 +98,11 @@ def _mutation_cab(name: str) -> Cab:
     )
 
 
-def _mutation_recipe(tmp_path: Path, *, flag="default", crash_cal: bool = False, flag_cache: bool | None = None) -> Recipe:
+def _mutation_recipe(tmp_path: Path, *, seed: str = "vis", flag="default", crash_cal: bool = False, flag_cache: bool | None = None) -> Recipe:
     split = _mutation_cab("split")
     flag_cab = _mutation_cab("flag").model_copy(update={"cache": flag_cache}) if flag_cache is not None else _mutation_cab("flag")
     cal = _mutation_cab("cal")
-    split_script = "from pathlib import Path;import sys;p=Path(sys.argv[1]);p.mkdir(exist_ok=True);(p/'table.dat').write_text('vis')"
+    split_script = f"from pathlib import Path;import sys;p=Path(sys.argv[1]);p.mkdir(exist_ok=True);(p/'table.dat').write_text({seed!r})"
     flag_script = f"from pathlib import Path;import sys;p=Path(sys.argv[1])/'table.dat';p.write_text(p.read_text()+'|flag[{flag}]')"
     if crash_cal:
         sentinel = tmp_path / "crash.once"
@@ -423,6 +423,49 @@ def test_changed_midchain_worker_restores_declared_predecessor_state(tmp_path):
     changed, changed_plan = _prepare_mutation(tmp_path, _mutation_recipe(tmp_path, flag="aggressive"), ms)
     assert [record.state for record in _execute_all(changed, changed_plan)] == ["cached", "succeeded", "succeeded"]
     assert (ms / "table.dat").read_text() == "vis|flag[aggressive]|cal"
+
+
+def test_worker_recipe_input_mutator_keeps_original_seed_restorable(tmp_path):
+    ms = tmp_path / "data.ms"
+    ms.mkdir()
+    table = ms / "table.dat"
+    table.write_text("raw")
+
+    def run(**params):
+        workflow, plan = _prepare_mutation(tmp_path, _mutation_recipe(tmp_path, **params), ms)
+        return _execute_all(workflow, plan)
+
+    original = run()
+    assert [record.state for record in original] == ["succeeded", "succeeded", "succeeded"]
+    assert table.read_text() == "vis|flag[default]|cal"
+
+    changed_seed = run(seed="other")
+    assert [record.state for record in changed_seed] == ["succeeded", "succeeded", "succeeded"]
+    assert changed_seed[0].cache_key != original[0].cache_key
+    assert table.read_text() == "other|flag[default]|cal"
+
+    original_again = run()
+    assert [record.state for record in original_again] == ["succeeded", "succeeded", "succeeded"]
+    assert [record.cache_key for record in original_again] == [record.cache_key for record in original]
+    assert table.read_text() == "vis|flag[default]|cal"
+
+    # Split hits the cache. Flag must restore the original split snapshot
+    # before appending its new result, even after a different split ran.
+    changed_flag = run(flag="aggressive")
+    assert [record.state for record in changed_flag] == ["cached", "succeeded", "succeeded"]
+    assert changed_flag[0].cache_key == original[0].cache_key
+    assert changed_flag[1].cache_key != original[1].cache_key
+    assert table.read_text() == "vis|flag[aggressive]|cal"
+
+    journal = get_journal(str(tmp_path / "cache"))
+    chain = journal.get(chain_id(ms))
+    assert chain is not None
+    assert chain.tainted_through is None
+    assert chain.marker is None
+    assert original[0].cache_key is not None
+    assert changed_flag[-1].cache_key is not None
+    assert (journal.snapshot_dir(state_name(original[0].cache_key, "ms")) / table.name).read_text() == "vis"
+    assert chain.head == state_name(changed_flag[-1].cache_key, "ms")
 
 
 def test_interrupted_worker_mutation_recovers_before_retry(tmp_path):
