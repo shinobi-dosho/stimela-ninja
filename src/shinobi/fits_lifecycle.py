@@ -13,6 +13,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from shinobi._lifecycle_route import LifecycleFamily
+from shinobi._strict_profiles import FITS_BYTE_PROFILE
 from shinobi.dataset_access import DatasetMode
 from shinobi.dataset_lifecycle import (
     DatasetLifecycle,
@@ -32,8 +33,6 @@ from shinobi.fits_access import ResolvedFITSAccess, fits_fields, resolve_scope_f
 from shinobi.ownership import WorkspaceOwner
 from shinobi.snapshots import StateIdentity
 from shinobi.storage import SharedStorageError
-
-FITS_BYTE_PROFILE = "fits-file-bytes/v1"
 
 
 class _Record(BaseModel):
