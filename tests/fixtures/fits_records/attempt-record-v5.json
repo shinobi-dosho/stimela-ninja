@@ -1,0 +1,552 @@
+{
+  "schema_version": 5,
+  "workflow_id": "29a94a58-292e-4492-842d-afcd7b22b4c7",
+  "attempt_id": "b29e3c43-8d5b-4773-9a40-c1468f01a9b0",
+  "step_path": "tool",
+  "bundle_digest": "bf4707b20d6046bff120ad0a7eb1a6e509624f52db9583305cf725e27233d70b",
+  "state": "succeeded",
+  "observation": {
+    "name": "tool",
+    "kind": "cab",
+    "returncode": 0,
+    "cached": false,
+    "skipped": false,
+    "backend": "native",
+    "image": null,
+    "image_digest": null,
+    "containerized": false,
+    "venv": null,
+    "venv_digest": null,
+    "sandboxed": true,
+    "sandbox_path": null,
+    "code_digest": null,
+    "worker_digest": "d9dc1c693bed0edb6c7ee5ece9d956ea806bc9cbb98f09184b3471bf9e1ac884",
+    "job_id": null,
+    "scheduler_state": null,
+    "resources": null,
+    "inputs": {
+      "file": [
+        "path",
+        "/fixtures/worker/image.fits"
+      ],
+      "script": [
+        "scalar",
+        "from astropy.io import fits;import sys;f=fits.open(sys.argv[1],mode='update');f[0].data[:]=7;f.close()"
+      ]
+    },
+    "outputs": {},
+    "steps": [],
+    "container_tmp_host": null,
+    "container_tmp_inside": null
+  },
+  "stdout": "",
+  "stderr": "",
+  "cache_key": "1367fd9f3fff36c9e35eab1028a49f1bd2537b87a3cc8f263ddf55c8ba706dec",
+  "output_keys": {},
+  "error": null,
+  "sandbox": null,
+  "job_id": null,
+  "scheduler_state": null,
+  "code_digest": null,
+  "worker_digest": "d9dc1c693bed0edb6c7ee5ece9d956ea806bc9cbb98f09184b3471bf9e1ac884",
+  "dataset_lifecycle": null,
+  "fits_lifecycle": {
+    "schema_version": 2,
+    "profile": "fits-lifecycle/v1",
+    "attempt_id": "b29e3c43-8d5b-4773-9a40-c1468f01a9b0",
+    "scope": "tool",
+    "workspace": "/fixtures/worker",
+    "phase": "committed",
+    "events": [
+      {
+        "phase": "planned",
+        "observed_at": 1798010668.127132,
+        "reason": "strict FITS lifecycle planning started"
+      },
+      {
+        "phase": "planned",
+        "observed_at": 1798010668.1428862,
+        "reason": "compute worker re-resolved the frozen shared-storage dataset plan"
+      },
+      {
+        "phase": "claimed",
+        "observed_at": 1798010668.151727,
+        "reason": "verified the exact live detached workflow claim and registry entry"
+      },
+      {
+        "phase": "revalidated",
+        "observed_at": 1798010668.1748126,
+        "reason": "compute-side access plan and observations match under the detached claim"
+      },
+      {
+        "phase": "executing",
+        "observed_at": 1798010668.1847992,
+        "reason": "entering detached worker dispatch under the durable workflow claim"
+      },
+      {
+        "phase": "validated",
+        "observed_at": 1798010668.527596,
+        "reason": "compute-side declared postconditions hold"
+      },
+      {
+        "phase": "committed",
+        "observed_at": 1798010668.5399153,
+        "reason": "immutable detached attempt is ready for publication"
+      }
+    ],
+    "backends": [
+      "slurm-worker",
+      "native"
+    ],
+    "backend_capabilities": [
+      {
+        "profile": "fits-backend-route/v1",
+        "backend": "slurm-worker",
+        "lifecycle": "contained-fits-mutation/v1",
+        "status": "tested",
+        "namespace_mode": "shared-identity",
+        "reason": "site qualification e903dca9-666e-44ed-ae72-de082e87c2ed covers /fixtures/worker; the immutable plan records an identity mapping for that shared storage; the compute worker re-resolves it under the workflow claim and performs lifecycle observation and recovery locally"
+      },
+      {
+        "profile": "fits-backend-route/v1",
+        "backend": "native",
+        "lifecycle": "contained-fits-mutation/v1",
+        "status": "tested",
+        "namespace_mode": "local",
+        "reason": "execution, under-claim inspection and exact recovery use one local filesystem namespace"
+      }
+    ],
+    "capability": "contained-fits-mutation/v1",
+    "capability_supported": true,
+    "planned_accesses": [
+      {
+        "field": "file",
+        "element_index": null,
+        "declaration": {
+          "field": "file",
+          "mode": "write",
+          "hdu": {
+            "index": 0,
+            "extname": null,
+            "extver": null
+          }
+        },
+        "expected": {
+          "kind": "fits-image",
+          "profile": "fits-image/v1"
+        },
+        "root": "/fixtures/worker/image.fits",
+        "resources": [
+          "/fixtures/worker/image.fits"
+        ],
+        "mode": "write"
+      }
+    ],
+    "claim": {
+      "schema_version": 1,
+      "workflow_id": "29a94a58-292e-4492-842d-afcd7b22b4c7",
+      "kind": "slurm",
+      "workspace": "/fixtures/worker",
+      "acquired_at": 1798010667.9781902,
+      "submission": "/fixtures/worker/runs/29a94a58-292e-4492-842d-afcd7b22b4c7",
+      "accesses": [
+        {
+          "path": "/fixtures/worker/image.fits",
+          "writes": true
+        }
+      ],
+      "registry": "/fixtures/worker/registry.json"
+    },
+    "pre_observations": [
+      {
+        "root": "/fixtures/worker/image.fits",
+        "byte_profile": "fits-file-bytes/v1",
+        "sha256": "9b97298e656a20288bbb1aafce15bd6348a4544fa202bb073839d724236f0612",
+        "size": 5760,
+        "descriptor": {
+          "path": "/fixtures/worker/image.fits",
+          "expected": {
+            "kind": "fits-image",
+            "profile": "fits-image/v1"
+          },
+          "selector": {
+            "index": 0,
+            "extname": null,
+            "extver": null
+          },
+          "status": "valid",
+          "message": "valid structural fits-image/v1",
+          "parser_version": "8.0.3",
+          "hdus": [
+            {
+              "index": 0,
+              "kind": "primary-image",
+              "extname": null,
+              "extver": 1,
+              "bitpix": 16,
+              "shape_fits": [
+                3,
+                2
+              ],
+              "shape_numpy": [
+                2,
+                3
+              ],
+              "header_offset": 0,
+              "header_bytes": 2880,
+              "data_offset": 2880,
+              "data_bytes": 12,
+              "padded_data_bytes": 2880,
+              "scale": null,
+              "zero": null,
+              "columns": [],
+              "row_bytes": null,
+              "row_count": null,
+              "heap_offset": null,
+              "heap_bytes": null,
+              "wcs": {
+                "status": "valid",
+                "message": "",
+                "pixel_dimensions": 2,
+                "world_dimensions": 2,
+                "pixel_shape": [
+                  3,
+                  2
+                ],
+                "axis_names": [
+                  "",
+                  ""
+                ],
+                "axis_units": [
+                  "",
+                  ""
+                ],
+                "physical_types": [
+                  null,
+                  null
+                ],
+                "warnings": []
+              }
+            }
+          ],
+          "selected_index": 0
+        }
+      }
+    ],
+    "post_observations": [
+      {
+        "root": "/fixtures/worker/image.fits",
+        "byte_profile": "fits-file-bytes/v1",
+        "sha256": "552d2cde6a815f5d971161527a51fa8c140167172e302d8e9376236e944ac21b",
+        "size": 5760,
+        "descriptor": {
+          "path": "/fixtures/worker/image.fits",
+          "expected": {
+            "kind": "fits-image",
+            "profile": "fits-image/v1"
+          },
+          "selector": {
+            "index": 0,
+            "extname": null,
+            "extver": null
+          },
+          "status": "valid",
+          "message": "valid structural fits-image/v1",
+          "parser_version": "8.0.3",
+          "hdus": [
+            {
+              "index": 0,
+              "kind": "primary-image",
+              "extname": null,
+              "extver": 1,
+              "bitpix": 16,
+              "shape_fits": [
+                3,
+                2
+              ],
+              "shape_numpy": [
+                2,
+                3
+              ],
+              "header_offset": 0,
+              "header_bytes": 2880,
+              "data_offset": 2880,
+              "data_bytes": 12,
+              "padded_data_bytes": 2880,
+              "scale": null,
+              "zero": null,
+              "columns": [],
+              "row_bytes": null,
+              "row_count": null,
+              "heap_offset": null,
+              "heap_bytes": null,
+              "wcs": {
+                "status": "valid",
+                "message": "",
+                "pixel_dimensions": 2,
+                "world_dimensions": 2,
+                "pixel_shape": [
+                  3,
+                  2
+                ],
+                "axis_names": [
+                  "",
+                  ""
+                ],
+                "axis_units": [
+                  "",
+                  ""
+                ],
+                "physical_types": [
+                  null,
+                  null
+                ],
+                "warnings": []
+              }
+            }
+          ],
+          "selected_index": 0
+        }
+      }
+    ],
+    "absent_roots": [],
+    "leaves": [
+      {
+        "step_path": "fits-worker.tool",
+        "accesses": [
+          {
+            "field": "file",
+            "element_index": null,
+            "declaration": {
+              "field": "file",
+              "mode": "write",
+              "hdu": {
+                "index": 0,
+                "extname": null,
+                "extver": null
+              }
+            },
+            "expected": {
+              "kind": "fits-image",
+              "profile": "fits-image/v1"
+            },
+            "root": "/fixtures/worker/image.fits",
+            "resources": [
+              "/fixtures/worker/image.fits"
+            ],
+            "mode": "write"
+          }
+        ],
+        "cache": {
+          "decision": "miss",
+          "cache_key": "1367fd9f3fff36c9e35eab1028a49f1bd2537b87a3cc8f263ddf55c8ba706dec",
+          "identity": "skip-cache key",
+          "dataset_coverage": [
+            "full file bytes tracked independently in snapshot journal"
+          ],
+          "reason": "no reusable entry"
+        },
+        "publication": {
+          "bundle_inventories": [],
+          "cache_key": "1367fd9f3fff36c9e35eab1028a49f1bd2537b87a3cc8f263ddf55c8ba706dec",
+          "run_id": "b29e3c43-8d5b-4773-9a40-c1468f01a9b0",
+          "outputs": {},
+          "kind": "cab",
+          "backend": "native",
+          "image": null,
+          "image_digest": null,
+          "containerized": false,
+          "venv": null,
+          "venv_digest": null,
+          "sandboxed": true,
+          "product_contract": {
+            "families": {},
+            "version": 2,
+            "workspace": "/fixtures/worker",
+            "fields": [],
+            "harvest": [],
+            "reusable": true
+          },
+          "products": []
+        },
+        "pre_observations": [
+          {
+            "root": "/fixtures/worker/image.fits",
+            "byte_profile": "fits-file-bytes/v1",
+            "sha256": "9b97298e656a20288bbb1aafce15bd6348a4544fa202bb073839d724236f0612",
+            "size": 5760,
+            "descriptor": {
+              "path": "/fixtures/worker/image.fits",
+              "expected": {
+                "kind": "fits-image",
+                "profile": "fits-image/v1"
+              },
+              "selector": {
+                "index": 0,
+                "extname": null,
+                "extver": null
+              },
+              "status": "valid",
+              "message": "valid structural fits-image/v1",
+              "parser_version": "8.0.3",
+              "hdus": [
+                {
+                  "index": 0,
+                  "kind": "primary-image",
+                  "extname": null,
+                  "extver": 1,
+                  "bitpix": 16,
+                  "shape_fits": [
+                    3,
+                    2
+                  ],
+                  "shape_numpy": [
+                    2,
+                    3
+                  ],
+                  "header_offset": 0,
+                  "header_bytes": 2880,
+                  "data_offset": 2880,
+                  "data_bytes": 12,
+                  "padded_data_bytes": 2880,
+                  "scale": null,
+                  "zero": null,
+                  "columns": [],
+                  "row_bytes": null,
+                  "row_count": null,
+                  "heap_offset": null,
+                  "heap_bytes": null,
+                  "wcs": {
+                    "status": "valid",
+                    "message": "",
+                    "pixel_dimensions": 2,
+                    "world_dimensions": 2,
+                    "pixel_shape": [
+                      3,
+                      2
+                    ],
+                    "axis_names": [
+                      "",
+                      ""
+                    ],
+                    "axis_units": [
+                      "",
+                      ""
+                    ],
+                    "physical_types": [
+                      null,
+                      null
+                    ],
+                    "warnings": []
+                  }
+                }
+              ],
+              "selected_index": 0
+            }
+          }
+        ],
+        "post_observations": [
+          {
+            "root": "/fixtures/worker/image.fits",
+            "byte_profile": "fits-file-bytes/v1",
+            "sha256": "552d2cde6a815f5d971161527a51fa8c140167172e302d8e9376236e944ac21b",
+            "size": 5760,
+            "descriptor": {
+              "path": "/fixtures/worker/image.fits",
+              "expected": {
+                "kind": "fits-image",
+                "profile": "fits-image/v1"
+              },
+              "selector": {
+                "index": 0,
+                "extname": null,
+                "extver": null
+              },
+              "status": "valid",
+              "message": "valid structural fits-image/v1",
+              "parser_version": "8.0.3",
+              "hdus": [
+                {
+                  "index": 0,
+                  "kind": "primary-image",
+                  "extname": null,
+                  "extver": 1,
+                  "bitpix": 16,
+                  "shape_fits": [
+                    3,
+                    2
+                  ],
+                  "shape_numpy": [
+                    2,
+                    3
+                  ],
+                  "header_offset": 0,
+                  "header_bytes": 2880,
+                  "data_offset": 2880,
+                  "data_bytes": 12,
+                  "padded_data_bytes": 2880,
+                  "scale": null,
+                  "zero": null,
+                  "columns": [],
+                  "row_bytes": null,
+                  "row_count": null,
+                  "heap_offset": null,
+                  "heap_bytes": null,
+                  "wcs": {
+                    "status": "valid",
+                    "message": "",
+                    "pixel_dimensions": 2,
+                    "world_dimensions": 2,
+                    "pixel_shape": [
+                      3,
+                      2
+                    ],
+                    "axis_names": [
+                      "",
+                      ""
+                    ],
+                    "axis_units": [
+                      "",
+                      ""
+                    ],
+                    "physical_types": [
+                      null,
+                      null
+                    ],
+                    "warnings": []
+                  }
+                }
+              ],
+              "selected_index": 0
+            }
+          }
+        ],
+        "absent_before": [],
+        "mutations": [
+          {
+            "field": "file",
+            "element_index": null,
+            "mode": "write",
+            "root": "/fixtures/worker/image.fits",
+            "profile": "fits-file-bytes/v1",
+            "predecessor_state": "gen0__9423d104aa7b6109b7a372a767c2dd1f",
+            "predecessor_signature": "fits-file-bytes/v1",
+            "predecessor_fingerprint": "9b97298e656a20288bbb1aafce15bd6348a4544fa202bb073839d724236f0612",
+            "predecessor_snapshot": "/fixtures/worker/cache/snapshots/states/gen0__9423d104aa7b6109b7a372a767c2dd1f",
+            "successor_state": "1367fd9f3fff36c9e35eab1028a49f1bd2537b87a3cc8f263ddf55c8ba706dec__file",
+            "successor_signature": "fits-file-bytes/v1",
+            "successor_fingerprint": "552d2cde6a815f5d971161527a51fa8c140167172e302d8e9376236e944ac21b",
+            "successor_snapshot": "/fixtures/worker/cache/snapshots/states/1367fd9f3fff36c9e35eab1028a49f1bd2537b87a3cc8f263ddf55c8ba706dec__file",
+            "outcome": "committed",
+            "restored_state": null
+          }
+        ],
+        "outcome": "committed",
+        "reason": "successors snapshotted and journalled; exact success oracle"
+      }
+    ],
+    "recovery": [],
+    "outcome": "committed",
+    "reason": "immutable detached attempt is ready for publication"
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "profile": "fits-commit-reference/v1",
+  "attempt_id": "e053eb55e2404347",
+  "oracle": "/fixtures/local/.shinobi/fits-attempts/e053eb55e2404347.json",
+  "step_path": "write",
+  "cache_key": "6b5a30216c1800596914681238672e468c6fc66176160b7b279cffcc18f9ce7d",
+  "participant": {
+    "root": "/fixtures/local/x.fits",
+    "field": "file",
+    "element_index": null,
+    "label": "file",
+    "successor": "6b5a30216c1800596914681238672e468c6fc66176160b7b279cffcc18f9ce7d__file",
+    "signature": "fits-file-bytes/v1",
+    "fingerprint": "35a98fb1dd2a1abda48f38d194793380982ed3620630663b6e0d97f0c36ea8ed",
+    "mode": "write"
+  },
+  "participants": [
+    {
+      "root": "/fixtures/local/x.fits",
+      "field": "file",
+      "element_index": null,
+      "label": "file",
+      "successor": "6b5a30216c1800596914681238672e468c6fc66176160b7b279cffcc18f9ce7d__file",
+      "signature": "fits-file-bytes/v1",
+      "fingerprint": "35a98fb1dd2a1abda48f38d194793380982ed3620630663b6e0d97f0c36ea8ed",
+      "mode": "write"
+    }
+  ]
+}
