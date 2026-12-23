@@ -288,17 +288,12 @@ def regular_file_identity(path: Path):
 
 
 def profile_identity(path: Path, profile: str | None = None):
-    if profile == "fits-file-bytes/v1":
-        from shinobi.fits_lifecycle import fits_file_identity
+    from shinobi._strict_profiles import strict_profile
 
-        return fits_file_identity(path)
-    if profile == "regular-file/v1":
-        return regular_file_identity(path)
-    if profile not in (None, "msv2"):
+    contract = strict_profile(None if profile == "msv2" else profile)
+    if contract is None:
         raise ValueError(f"unknown strict identity profile {profile!r}")
-    from shinobi.dataset_lifecycle import dataset_identity
-
-    return dataset_identity(path, path.parent)
+    return contract.identity(path)
 
 
 def stage_derived_reads(scope, inputs, workspace, sandbox):

@@ -1,0 +1,35 @@
+{
+  "profile": "fits-commit-reference/v2",
+  "attempt_id": "b29e3c43-8d5b-4773-9a40-c1468f01a9b0",
+  "oracle": "/fixtures/worker/runs/29a94a58-292e-4492-842d-afcd7b22b4c7/attempts/b29e3c43-8d5b-4773-9a40-c1468f01a9b0/final.json",
+  "step_path": "tool",
+  "cache_key": "1367fd9f3fff36c9e35eab1028a49f1bd2537b87a3cc8f263ddf55c8ba706dec",
+  "participant": {
+    "root": "/fixtures/worker/image.fits",
+    "field": "file",
+    "element_index": null,
+    "label": "file",
+    "successor": "1367fd9f3fff36c9e35eab1028a49f1bd2537b87a3cc8f263ddf55c8ba706dec__file",
+    "signature": "fits-file-bytes/v1",
+    "fingerprint": "552d2cde6a815f5d971161527a51fa8c140167172e302d8e9376236e944ac21b",
+    "mode": "write"
+  },
+  "participants": [
+    {
+      "root": "/fixtures/worker/image.fits",
+      "field": "file",
+      "element_index": null,
+      "label": "file",
+      "successor": "1367fd9f3fff36c9e35eab1028a49f1bd2537b87a3cc8f263ddf55c8ba706dec__file",
+      "signature": "fits-file-bytes/v1",
+      "fingerprint": "552d2cde6a815f5d971161527a51fa8c140167172e302d8e9376236e944ac21b",
+      "mode": "write"
+    }
+  ],
+  "worker_identity": {
+    "bundle_digest": "bf4707b20d6046bff120ad0a7eb1a6e509624f52db9583305cf725e27233d70b",
+    "workflow_id": "29a94a58-292e-4492-842d-afcd7b22b4c7",
+    "workspace": "/fixtures/worker"
+  },
+  "lifecycle_step_path": "fits-worker.tool"
+}

@@ -1,0 +1,201 @@
+{
+  "schema_version": 3,
+  "workflow_id": "29a94a58-292e-4492-842d-afcd7b22b4c7",
+  "bundle_digest": "bf4707b20d6046bff120ad0a7eb1a6e509624f52db9583305cf725e27233d70b",
+  "worker": {
+    "python": "/opt/shinobi/bin/python",
+    "source": "/fixtures/worker/runs/29a94a58-292e-4492-842d-afcd7b22b4c7/worker-src",
+    "source_digest": "d9dc1c693bed0edb6c7ee5ece9d956ea806bc9cbb98f09184b3471bf9e1ac884",
+    "shinobi_version": "0.2.0b1",
+    "python_version": "3.13.18",
+    "platform": "linux-x86_64-glibc-2.43",
+    "distributions_digest": "ed03c471db2bd901df76b9b852c5b55480295785bcdf12742dedb107b9fdf23e"
+  },
+  "attempts": [
+    {
+      "step_path": "tool",
+      "attempt_id": "b29e3c43-8d5b-4773-9a40-c1468f01a9b0"
+    }
+  ],
+  "ownership_required": true,
+  "ownership_workspace": "/fixtures/worker",
+  "ownership_registry": "/fixtures/worker/registry.json",
+  "accesses": [
+    {
+      "path": "/fixtures/worker/image.fits",
+      "writes": true
+    }
+  ],
+  "execution_blocked_reason": null,
+  "dataset_lifecycle": null,
+  "fits_lifecycle": {
+    "schema_version": 1,
+    "storage_namespace": "/fixtures/worker",
+    "qualification": {
+      "schema_version": 1,
+      "profile": "slurm-shared-storage/v1",
+      "qualification_id": "e903dca9-666e-44ed-ae72-de082e87c2ed",
+      "storage_root": "/fixtures/worker",
+      "verified_at": 1798010667.669277,
+      "workers": [
+        "test-worker-a",
+        "test-worker-b"
+      ],
+      "evidence": "pytest fixture standing in for a completed physical M2 probe"
+    },
+    "qualification_path": "/fixtures/worker/shared-storage-qualification.json",
+    "qualification_digest": "b2c5507ba034d60309ff1bba1c4fa9711962adad963de03a8402b88f1d38bdb9",
+    "mutation": true,
+    "capability": {
+      "profile": "fits-backend-route/v1",
+      "backend": "slurm-worker",
+      "lifecycle": "contained-fits-mutation/v1",
+      "status": "tested",
+      "namespace_mode": "shared-identity",
+      "reason": "site qualification e903dca9-666e-44ed-ae72-de082e87c2ed covers /fixtures/worker; the immutable plan records an identity mapping for that shared storage; the compute worker re-resolves it under the workflow claim and performs lifecycle observation and recovery locally"
+    },
+    "tool_capabilities": [
+      {
+        "profile": "fits-backend-route/v1",
+        "backend": "native",
+        "lifecycle": "contained-fits-mutation/v1",
+        "status": "tested",
+        "namespace_mode": "local",
+        "reason": "execution, under-claim inspection and exact recovery use one local filesystem namespace"
+      }
+    ],
+    "initial_snapshot": {
+      "accesses": [
+        {
+          "field": "file",
+          "element_index": null,
+          "declaration": {
+            "field": "file",
+            "mode": "write",
+            "hdu": {
+              "index": 0,
+              "extname": null,
+              "extver": null
+            }
+          },
+          "expected": {
+            "kind": "fits-image",
+            "profile": "fits-image/v1"
+          },
+          "root": "/fixtures/worker/image.fits",
+          "resources": [
+            "/fixtures/worker/image.fits"
+          ],
+          "mode": "write"
+        }
+      ],
+      "observations": [
+        {
+          "root": "/fixtures/worker/image.fits",
+          "byte_profile": "fits-file-bytes/v1",
+          "sha256": "9b97298e656a20288bbb1aafce15bd6348a4544fa202bb073839d724236f0612",
+          "size": 5760,
+          "descriptor": {
+            "path": "/fixtures/worker/image.fits",
+            "expected": {
+              "kind": "fits-image",
+              "profile": "fits-image/v1"
+            },
+            "selector": {
+              "index": 0,
+              "extname": null,
+              "extver": null
+            },
+            "status": "valid",
+            "message": "valid structural fits-image/v1",
+            "parser_version": "8.0.3",
+            "hdus": [
+              {
+                "index": 0,
+                "kind": "primary-image",
+                "extname": null,
+                "extver": 1,
+                "bitpix": 16,
+                "shape_fits": [
+                  3,
+                  2
+                ],
+                "shape_numpy": [
+                  2,
+                  3
+                ],
+                "header_offset": 0,
+                "header_bytes": 2880,
+                "data_offset": 2880,
+                "data_bytes": 12,
+                "padded_data_bytes": 2880,
+                "scale": null,
+                "zero": null,
+                "columns": [],
+                "row_bytes": null,
+                "row_count": null,
+                "heap_offset": null,
+                "heap_bytes": null,
+                "wcs": {
+                  "status": "valid",
+                  "message": "",
+                  "pixel_dimensions": 2,
+                  "world_dimensions": 2,
+                  "pixel_shape": [
+                    3,
+                    2
+                  ],
+                  "axis_names": [
+                    "",
+                    ""
+                  ],
+                  "axis_units": [
+                    "",
+                    ""
+                  ],
+                  "physical_types": [
+                    null,
+                    null
+                  ],
+                  "warnings": []
+                }
+              }
+            ],
+            "selected_index": 0
+          }
+        }
+      ],
+      "absent_roots": []
+    },
+    "steps": [
+      {
+        "step_path": "tool",
+        "accesses": [
+          {
+            "field": "file",
+            "element_index": null,
+            "declaration": {
+              "field": "file",
+              "mode": "write",
+              "hdu": {
+                "index": 0,
+                "extname": null,
+                "extver": null
+              }
+            },
+            "expected": {
+              "kind": "fits-image",
+              "profile": "fits-image/v1"
+            },
+            "root": "/fixtures/worker/image.fits",
+            "resources": [
+              "/fixtures/worker/image.fits"
+            ],
+            "mode": "write"
+          }
+        ]
+      }
+    ],
+    "cache_dir": "/fixtures/worker/cache"
+  }
+}

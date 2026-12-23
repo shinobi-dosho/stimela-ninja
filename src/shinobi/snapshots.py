@@ -110,6 +110,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
 
+from shinobi._strict_profiles import FITS_BYTE_PROFILE, commit_protocols, strict_profile, strict_profiles
 from shinobi.cache import ProvenanceKey, _hash_path
 from shinobi.clonefs import CloneTier, can_afford, clone_tree, probe, tree_size
 from shinobi.exceptions import DatasetLifecycleUnavailableError
@@ -246,13 +247,14 @@ class Generation:
     fits_commit: dict[str, Any] | None = None
 
     def __post_init__(self):
-        if self.fits_commit is not None:
-            from shinobi.fits_commit import FITSCommitReference
-
-            try:
-                self.fits_commit = FITSCommitReference.model_validate(self.fits_commit).model_dump(mode="json")
-            except ValueError as exc:
-                raise DatasetLifecycleUnavailableError("FITS generation commit reference is malformed") from exc
+        for name, protocol in commit_protocols():
+            reference = getattr(self, protocol.field)
+            if reference is not None:
+                try:
+                    reference = protocol.model.model_validate(reference).model_dump(mode="json")
+                except ValueError as exc:
+                    raise DatasetLifecycleUnavailableError(f"{strict_profiles()[name].format_name} generation commit reference is malformed") from exc
+                setattr(self, protocol.field, reference)
 
     def as_json(self) -> dict[str, Any]:
         data: dict[str, Any] = {"name": self.name, "size": self.size, "snapshot_present": self.snapshot_present}
@@ -265,8 +267,10 @@ class Generation:
             data["parent"] = self.parent
         if self.identity_profile is not None:
             data["identity_profile"] = self.identity_profile
-        if self.fits_commit is not None:
-            data["fits_commit"] = self.fits_commit
+        for _, protocol in commit_protocols():
+            reference = getattr(self, protocol.field)
+            if reference is not None:
+                data[protocol.field] = reference
         return data
 
 
@@ -390,19 +394,20 @@ class Chain:
             tainted_through=data.get("tainted_through"),
         )
 
-        for generation in result.generations:
-            if generation.fits_commit is not None:
-                from shinobi.fits_commit import FITSCommitReference
-
-                own = FITSCommitReference.model_validate(generation.fits_commit).participant
+        for name, protocol in commit_protocols():
+            for generation in result.generations:
+                reference = getattr(generation, protocol.field)
+                if reference is None:
+                    continue
+                own = protocol.model.model_validate(reference).participant
                 if (
-                    generation.identity_profile != "fits-file-bytes/v1"
+                    generation.identity_profile != name
                     or str(own.root) != result.path
                     or own.successor != generation.name
                     or own.signature != generation.structural_signature
                     or own.fingerprint != generation.content_fingerprint
                 ):
-                    raise DatasetLifecycleUnavailableError("FITS generation reference contradicts its journal binding")
+                    raise DatasetLifecycleUnavailableError(f"{strict_profiles()[name].format_name} generation reference contradicts its journal binding")
         return result
 
     def generation(self, name: str) -> Generation | None:
@@ -778,7 +783,7 @@ class _FieldPlan:
     rollback_state: str | None = None
     rollback_source: Path | None = None
     rollback_identity: StateIdentity | None = None
-    rollback_fits_commit: dict[str, Any] | None = None
+    rollback_references: dict[str, dict[str, Any]] = dataclass_field(default_factory=dict)
     outcome: str = "pending"
 
 
@@ -979,7 +984,10 @@ class SnapshotGuard:
                 continue
             frozen_chain = self.journal.get(plan.cid)
             frozen_generation = frozen_chain.generation(plan.rollback_state) if frozen_chain else None
-            plan.rollback_fits_commit = frozen_generation.fits_commit if frozen_generation else None
+            if frozen_generation is not None:
+                plan.rollback_references = {
+                    protocol.field: reference for _, protocol in commit_protocols() if (reference := getattr(frozen_generation, protocol.field)) is not None
+                }
             plan.rollback_source = self.journal.snapshot_dir(plan.rollback_state)
             plan.rollback_identity = self._identity(plan, plan.rollback_source)
             if plan.rollback_state == state_name(self.cache_key, plan.address.field, plan.address.element_index):
@@ -991,43 +999,40 @@ class SnapshotGuard:
                 clone_tree(original, backup, tier=tier)
                 if self._identity(plan, backup) != plan.rollback_identity:
                     self._refuse(plan, "same-key rollback backup does not preserve the frozen identity")
+        profiles = [strict_profile(self.strict.profiles.get(plan.field)) for plan in self.plans]
         self.group = (
-            [
-                {
-                    "path": str(plan.path),
-                    "field": plan.address.field,
-                    "element_index": plan.address.element_index,
-                    "label": plan.field,
-                    "rollback": plan.rollback_state,
-                    "predecessor": plan.required,
-                    "rollback_source": str(plan.rollback_source) if plan.rollback_source is not None else None,
-                    "rollback_signature": plan.rollback_identity.signature if plan.rollback_identity is not None else None,
-                    "rollback_fingerprint": plan.rollback_identity.fingerprint if plan.rollback_identity is not None else None,
-                    **({"rollback_fits_commit": plan.rollback_fits_commit} if self.strict.profiles.get(plan.field) == "fits-file-bytes/v1" else {}),
-                    "absent": plan.path_was_absent,
-                    "successor": state_name(self.cache_key, plan.address.field, plan.address.element_index),
-                    **(
-                        {
-                            "identity_profile": self.strict.profiles[plan.field],
-                            **(
-                                {"dataset_address": {"field": plan.address.field, "element_index": plan.address.element_index}}
-                                if self.strict.profiles[plan.field] == "fits-file-bytes/v1"
-                                else {"derived_address": plan.address.model_dump(mode="json")}
-                            ),
-                        }
-                        if plan.field in self.strict.profiles
-                        else {}
-                    ),
-                }
-                for plan in self.plans
-            ]
-            if len(self.plans) > 1 or any(self.strict.profiles.get(plan.field) == "fits-file-bytes/v1" for plan in self.plans)
-            else None
+            [self._group_participant(plan) for plan in self.plans] if len(self.plans) > 1 or any(profile is not None and profile.always_grouped for profile in profiles) else None
         )
+
+    def _group_participant(self, plan: _FieldPlan) -> dict[str, Any]:
+        profile_name = self.strict.profiles.get(plan.field)
+        profile = strict_profile(profile_name)
+        item = {
+            "path": str(plan.path),
+            "field": plan.address.field,
+            "element_index": plan.address.element_index,
+            "label": plan.field,
+            "rollback": plan.rollback_state,
+            "predecessor": plan.required,
+            "rollback_source": str(plan.rollback_source) if plan.rollback_source is not None else None,
+            "rollback_signature": plan.rollback_identity.signature if plan.rollback_identity is not None else None,
+            "rollback_fingerprint": plan.rollback_identity.fingerprint if plan.rollback_identity is not None else None,
+        }
+        if profile is not None and profile.commit is not None:
+            item[profile.commit.rollback_field] = plan.rollback_references.get(profile.commit.field)
+        item.update(absent=plan.path_was_absent, successor=state_name(self.cache_key, plan.address.field, plan.address.element_index))
+        if plan.field in self.strict.profiles:
+            item["identity_profile"] = profile_name
+            if profile is not None and profile.address_key == "dataset_address":
+                item[profile.address_key] = {"field": plan.address.field, "element_index": plan.address.element_index}
+            else:
+                item["derived_address"] = plan.address.model_dump(mode="json")
+        return item
 
     def _refuse(self, plan: _FieldPlan, reason: str) -> None:
         """A strict guard's replacement for "warn and run against live disk"."""
-        format_name = "FITS" if self.strict and self.strict.profiles.get(plan.field) == "fits-file-bytes/v1" else "MSv2"
+        profile = strict_profile(self.strict.profiles.get(plan.field)) if self.strict else None
+        format_name = profile.format_name if profile is not None else strict_profiles()[None].format_name
         raise DatasetLifecycleUnavailableError(f"strict {format_name} mutation of '{plan.field}' at {plan.path} refused before launch: {reason}")
 
     def _verify_predecessor(self, plan: _FieldPlan) -> None:
@@ -1622,11 +1627,9 @@ class SnapshotGuard:
         consumed_key = f"{self.step_path}::{plan.address.field}"
         consumed_name = plan.required
         successor = self.successor_identities.get(plan.field)
-        reference = None
-        if self.strict is not None and self.strict.profiles.get(plan.field) == "fits-file-bytes/v1":
-            from shinobi.fits_commit import make_commit_reference
-
-            reference = make_commit_reference(self, plan)
+        profile = strict_profile(self.strict.profiles.get(plan.field)) if self.strict else None
+        protocol = profile.commit if profile is not None else None
+        reference = protocol.make_reference(self, plan) if protocol is not None else None
 
         def mutate(chain: Chain | None) -> Chain:
             if chain is None:
@@ -1652,14 +1655,15 @@ class SnapshotGuard:
                         content_fingerprint=successor.fingerprint if successor is not None else None,
                         parent=parent,
                         identity_profile=self.strict.profiles.get(plan.field) if self.strict else None,
-                        fits_commit=reference,
+                        **({protocol.field: reference} if protocol is not None else {}),
                     )
                 )
             elif self.strict is not None:
                 generation.structural_signature = successor.signature if successor is not None else None
                 generation.content_fingerprint = successor.fingerprint if successor is not None else None
                 generation.parent = parent
-                generation.fits_commit = reference
+                for _, entry in commit_protocols():
+                    setattr(generation, entry.field, reference if entry is protocol else None)
             chain.head = produced
             chain.status = HeadStatus.TRUSTED
             if consumed_name is not None:
@@ -1793,7 +1797,8 @@ class SnapshotGuard:
                     generation = chain.generation(plan.rollback_state)
                     generation.structural_signature = plan.rollback_identity.signature
                     generation.content_fingerprint = plan.rollback_identity.fingerprint
-                    generation.fits_commit = plan.rollback_fits_commit
+                    for _, protocol in commit_protocols():
+                        setattr(generation, protocol.field, plan.rollback_references.get(protocol.field))
                     generation.snapshot_present = True
                     return chain
 
@@ -2129,20 +2134,16 @@ def _validate_group_evidence(leaf, participants):
         )
         for item in participants
     }
-    actual = {
-        (
-            item.field,
-            item.element_index,
-            str(item.root),
-            item.successor_state,
-            getattr(item, "profile", None),
-            json.dumps({"field": item.field.removesuffix(f"[{item.element_index}]"), "element_index": item.element_index}, sort_keys=True)
-            if getattr(item, "profile", None) == "fits-file-bytes/v1"
-            else "null",
-        )
-        for item in mutations
-        if item.outcome is DatasetMutationOutcome.COMMITTED
-    }
+    actual = set()
+    for item in mutations:
+        if item.outcome is not DatasetMutationOutcome.COMMITTED:
+            continue
+        profile_name = getattr(item, "profile", None)
+        profile = strict_profile(profile_name)
+        address = None
+        if profile is not None and profile.address_key == "dataset_address":
+            address = {"field": item.field.removesuffix(f"[{item.element_index}]"), "element_index": item.element_index}
+        actual.add((item.field, item.element_index, str(item.root), item.successor_state, profile_name, json.dumps(address, sort_keys=True)))
     actual.update(
         (item.address.field, None, str(item.path), item.successor_state, item.profile, json.dumps(item.address.model_dump(mode="json"), sort_keys=True))
         for item in auxiliary
@@ -2160,7 +2161,8 @@ def _marker_completed(marker: Marker, manifest, *, strict: bool = False) -> bool
     oracle; the mutable cache manifest is only an index and cannot turn a
     missing attempt result into success.
     """
-    if strict and marker.success_kind not in (None, "dataset-lifecycle", "fits-lifecycle"):
+    oracle = next((profile.mutation_committed for profile in strict_profiles().values() if profile.success_kind == marker.success_kind), None)
+    if strict and marker.success_kind is not None and oracle is None:
         raise DatasetLifecycleUnavailableError("strict success oracle kind is unknown")
     if marker.success_record is None:
         if strict and marker.strict_group is not None:
@@ -2168,13 +2170,8 @@ def _marker_completed(marker: Marker, manifest, *, strict: bool = False) -> bool
         entry = manifest.entry(marker.step_path)
         return entry is not None and entry.get("cache_key") == marker.cache_key and marker.cache_key is not None and entry.get("run_id") == marker.run_id
 
-    if marker.success_kind in ("dataset-lifecycle", "fits-lifecycle"):
-        if marker.success_kind == "fits-lifecycle":
-            from shinobi.fits_lifecycle import mutation_committed
-        else:
-            from shinobi.dataset_lifecycle import mutation_committed
-
-        return mutation_committed(
+    if oracle is not None:
+        return oracle(
             Path(marker.success_record),
             attempt_id=marker.run_id,
             step_path=marker.success_step_path or marker.step_path,
@@ -2194,14 +2191,16 @@ def _marker_completed(marker: Marker, manifest, *, strict: bool = False) -> bool
             raise DatasetLifecycleUnavailableError("strict success oracle is unreadable or malformed") from exc
         return False
     if marker.worker_identity is not None:
-        from shinobi.fits_commit import read_worker_oracle
-
+        profile = strict_profile(marker.identity_profile)
+        if profile is None or profile.commit is None:
+            # The original detached worker identity field denotes FITS evidence.
+            profile = strict_profiles()[FITS_BYTE_PROFILE]
         try:
-            record = read_worker_oracle(
+            record = profile.commit.read_worker_oracle(
                 Path(marker.success_record), identity=marker.worker_identity, attempt_id=marker.run_id, step_path=marker.success_step_path or marker.step_path
             )
         except (OSError, ValueError) as exc:
-            raise DatasetLifecycleUnavailableError("FITS detached oracle identity is invalid") from exc
+            raise DatasetLifecycleUnavailableError(f"{profile.format_name} detached oracle identity is invalid") from exc
     expected_step_path = marker.success_step_path or marker.step_path
     committed = record.committed and str(record.attempt_id) == marker.run_id and record.step_path == expected_step_path and record.cache_key == marker.cache_key
     if strict and record.committed and not committed and marker.strict_group is not None:
@@ -2256,48 +2255,49 @@ def _reconcile_group(journal, manifest, chains, group, selected, exact):
     if not exact or selected is None:
         raise DatasetLifecycleUnavailableError("grouped strict mutation requires exact participant paths for recovery")
     required = {"path", "field", "element_index", "label", "rollback", "rollback_source", "rollback_signature", "rollback_fingerprint", "absent", "successor"}
-    if (
-        not isinstance(group, list)
-        or not group
-        or (len(group) == 1 and group[0].get("identity_profile") != "fits-file-bytes/v1")
-        or any(
-            not isinstance(item, dict)
-            or not required <= set(item)
-            or set(item) - required - {"predecessor", "identity_profile", "derived_address", "dataset_address", "rollback_fits_commit"}
-            for item in group
-        )
-    ):
+    rollback_protocols = {protocol.rollback_field: name for name, protocol in commit_protocols()}
+    optional = {"predecessor", "identity_profile", "derived_address", "dataset_address", *rollback_protocols}
+    if not isinstance(group, list) or not group or any(not isinstance(item, dict) or not required <= set(item) or set(item) - required - optional for item in group):
         raise DatasetLifecycleUnavailableError("strict mutation group participant payload is malformed")
+    if len(group) == 1:
+        profile = strict_profile(group[0].get("identity_profile"))
+        if profile is None or not profile.always_grouped:
+            raise DatasetLifecycleUnavailableError("strict mutation group participant payload is malformed")
     from shinobi.dataset_access import DatasetAddress
+    from shinobi.derived import DerivedAddress
 
     for item in group:
-        if "rollback_fits_commit" in item and item.get("identity_profile") != "fits-file-bytes/v1":
-            raise DatasetLifecycleUnavailableError("FITS rollback reference on an incompatible participant")
+        profile_name = item.get("identity_profile")
+        profile = strict_profile(profile_name)
+        for field in rollback_protocols.keys() & item.keys():
+            name = rollback_protocols[field]
+            if profile_name != name:
+                raise DatasetLifecycleUnavailableError(f"{strict_profiles()[name].format_name} rollback reference on an incompatible participant")
         if "identity_profile" in item:
-            from shinobi.derived import DerivedAddress
-
-            if item["identity_profile"] == "fits-file-bytes/v1":
-                if item.get("rollback_fits_commit") is not None:
-                    from shinobi.fits_commit import FITSCommitReference
-
-                    frozen_reference = FITSCommitReference.model_validate(item["rollback_fits_commit"])
-                    own = frozen_reference.participant
+            if profile is not None and profile.address_key == "dataset_address":
+                if profile.commit is not None and (frozen := item.get(profile.commit.rollback_field)) is not None:
+                    own = profile.commit.model.model_validate(frozen).participant
                     if (
                         str(own.root) != item["path"]
                         or own.successor != item["rollback"]
                         or own.fingerprint != item["rollback_fingerprint"]
                         or own.signature != item["rollback_signature"]
                     ):
-                        raise DatasetLifecycleUnavailableError("FITS frozen reference contradicts rollback identity")
-                address = item.get("dataset_address")
+                        raise DatasetLifecycleUnavailableError(f"{profile.format_name} frozen reference contradicts rollback identity")
+                address = item.get(profile.address_key)
                 if (
                     not isinstance(address, dict)
                     or set(address) != {"field", "element_index"}
                     or address != {"field": item["field"], "element_index": item["element_index"]}
                     or "derived_address" in item
                 ):
-                    raise DatasetLifecycleUnavailableError("invalid FITS mutation profile/address")
-            elif item["identity_profile"] != "regular-file/v1" or "dataset_address" in item or DerivedAddress.model_validate(item.get("derived_address")).field != item["field"]:
+                    raise DatasetLifecycleUnavailableError(f"invalid {profile.format_name} mutation profile/address")
+            elif (
+                profile is None
+                or profile.address_key != "derived_address"
+                or "dataset_address" in item
+                or DerivedAddress.model_validate(item.get(profile.address_key)).field != item["field"]
+            ):
                 raise DatasetLifecycleUnavailableError("invalid auxiliary mutation profile/address")
         if (
             not isinstance(item["path"], str)
@@ -2348,26 +2348,26 @@ def _reconcile_group(journal, manifest, chains, group, selected, exact):
     for cid, chain, _, item in members:
         if completed:
             generation = chain.generation(item["successor"])
-            if item.get("identity_profile") == "fits-file-bytes/v1":
-                from shinobi.fits_lifecycle import committed_generation, committed_oracle_requires_reference
-
-                requires_reference = marker.worker_identity is not None or "rollback_fits_commit" in item or committed_oracle_requires_reference(marker)
-                if (generation is None or generation.fits_commit is None) and requires_reference:
-                    raise DatasetLifecycleUnavailableError("committed FITS successor is missing its required exact generation reference")
-            if item.get("identity_profile") == "fits-file-bytes/v1" and generation is not None and generation.fits_commit is not None:
-                reference, _ = committed_generation(
-                    generation, Path(chain.path), workspace=Path(marker.worker_identity["workspace"]) if marker.worker_identity else Path(marker.success_record).parents[2]
-                )
-                expected = {(one["path"], one["label"], one["element_index"], one["successor"]) for one in group}
-                actual = {(str(one.root), one.label, one.element_index, one.successor) for one in reference.participants}
-                if (
-                    expected != actual
-                    or reference.attempt_id != marker.run_id
-                    or reference.oracle != Path(marker.success_record)
-                    or reference.step_path != (marker.success_step_path or marker.step_path)
-                    or reference.cache_key != marker.cache_key
-                ):
-                    raise DatasetLifecycleUnavailableError("FITS successor reference contradicts exact recovery invocation")
+            profile = strict_profile(item.get("identity_profile"))
+            if profile is not None and (protocol := profile.commit) is not None:
+                requires_reference = marker.worker_identity is not None or protocol.rollback_field in item or protocol.requires_reference(marker)
+                reference_present = generation is not None and getattr(generation, protocol.field) is not None
+                if not reference_present and requires_reference:
+                    raise DatasetLifecycleUnavailableError(f"committed {profile.format_name} successor is missing its required exact generation reference")
+                if reference_present:
+                    reference, _ = protocol.committed_generation(
+                        generation, Path(chain.path), workspace=Path(marker.worker_identity["workspace"]) if marker.worker_identity else Path(marker.success_record).parents[2]
+                    )
+                    expected = {(one["path"], one["label"], one["element_index"], one["successor"]) for one in group}
+                    actual = {(str(one.root), one.label, one.element_index, one.successor) for one in reference.participants}
+                    if (
+                        expected != actual
+                        or reference.attempt_id != marker.run_id
+                        or reference.oracle != Path(marker.success_record)
+                        or reference.step_path != (marker.success_step_path or marker.step_path)
+                        or reference.cache_key != marker.cache_key
+                    ):
+                        raise DatasetLifecycleUnavailableError(f"{profile.format_name} successor reference contradicts exact recovery invocation")
             _verify_strict_snapshot_identity(journal, chain, item["successor"], journal.snapshot_dir(item["successor"]))
             _verify_strict_snapshot_identity(journal, chain, item["successor"], Path(chain.path))
     if not completed:
@@ -2423,8 +2423,9 @@ def _settle_group(journal, manifest, members, completed):
                     generation = chain.generation(item["rollback"])
                     generation.structural_signature = item["rollback_signature"]
                     generation.content_fingerprint = item["rollback_fingerprint"]
-                    if item.get("identity_profile") == "fits-file-bytes/v1":
-                        generation.fits_commit = item.get("rollback_fits_commit")
+                    profile = strict_profile(item.get("identity_profile"))
+                    if profile is not None and (protocol := profile.commit) is not None:
+                        setattr(generation, protocol.field, item.get(protocol.rollback_field))
                     generation.snapshot_present = True
                 return chain
 
