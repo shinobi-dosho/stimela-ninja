@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, Strict, StringCons
 from pydantic_core import PydanticUndefined
 
 from shinobi.dataset_access import DatasetAccess
-from shinobi.datasets import DatasetType, FITSImage, FITSTable
+from shinobi.datasets import DatasetKind, DatasetType, FITSImage, FITSTable
 from shinobi.fits_access import FITSAccess
 from shinobi.steps.schema import Mutability, ParamMeta
 
@@ -188,6 +188,8 @@ class Constraint(WireModel):
     @classmethod
     def capture(cls, value: Any) -> Constraint:
         if type(value) is DatasetType:
+            if value.kind is DatasetKind.MEASUREMENT_SET_V4:
+                raise BundleError("MSv4 dataset declarations are unsupported in execution bundles")
             return cls(name="DatasetType", attributes={"kind": pack(value.kind.value), "profile": pack(value.profile)})
         if type(value) is WithJsonSchema:
             return cls(name="WithJsonSchema", attributes={"json_schema": pack(value.json_schema), "mode": pack(value.mode)})
@@ -209,7 +211,10 @@ class Constraint(WireModel):
 
     def restore(self) -> Any:
         if self.name == "DatasetType":
-            return DatasetType(kind=unpack(self.attributes["kind"]), profile=unpack(self.attributes["profile"]))
+            kind = DatasetKind(unpack(self.attributes["kind"]))
+            if kind is DatasetKind.MEASUREMENT_SET_V4:
+                raise BundleError("MSv4 dataset declarations are unsupported in execution bundles")
+            return DatasetType(kind=kind, profile=unpack(self.attributes["profile"]))
         if self.name == "WithJsonSchema":
             return WithJsonSchema(json_schema=unpack(self.attributes["json_schema"]), mode=unpack(self.attributes["mode"]))
         if self.name == "StringPattern":

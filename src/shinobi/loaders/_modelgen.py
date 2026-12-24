@@ -23,14 +23,16 @@ from dosho.validation.modelgen import (
     resolve_package_root,
     contain_include,
 )
-from shinobi.datasets import FITSImage, FITSTable, CasaTab, DatasetDeclarationError, MSv2
+from shinobi.datasets import FITSImage, FITSTable, CasaTab, DatasetDeclarationError, MSv2, MSv4
 from shinobi.products import DirectoryBundle, ProductFamily
 
 TYPE_BINDINGS = {
-    name: TypeBinding(annotation, protect_choices=name in {"msv2", "measurementsetv2", "casatab", "casatable", "fitsimage", "fitstable"})
+    name: TypeBinding(annotation, protect_choices=name in {"msv2", "measurementsetv2", "msv4", "measurementsetv4", "casatab", "casatable", "fitsimage", "fitstable"})
     for name, annotation in {
         "msv2": MSv2,
         "measurementsetv2": MSv2,
+        "msv4": MSv4,
+        "measurementsetv4": MSv4,
         "casatab": CasaTab,
         "casatable": CasaTab,
         "fitsimage": FITSImage,
@@ -42,7 +44,6 @@ TYPE_BINDINGS = {
         "productfamily[directorybundle]": ProductFamily[DirectoryBundle],
     }.items()
 }
-TYPE_BINDINGS["msv4"] = TypeBinding(None, error="MSv4 is reserved and unsupported as a dataset dtype")
 
 
 def _call(function, *args, **kwargs):

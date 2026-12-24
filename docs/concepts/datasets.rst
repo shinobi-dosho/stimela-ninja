@@ -4,7 +4,7 @@ CASA and MeasurementSet declarations
 Explicit reusable MSv4/Zarr export and fresh native reconstruction are
 documented in :doc:`states`. Stored IDs are not recipe dataset inputs in v1.
 
-``CasaTab`` and ``MSv2`` are explicit, versioned annotations
+``CasaTab``, ``MSv2`` and ``MSv4`` are explicit, versioned annotations
 for dataset paths:
 
 .. code-block:: python
@@ -25,16 +25,15 @@ yet, recipe loading on a login node, and remote execution.  Generated JSON
 Schema carries the declaration in ``x-shinobi-dataset`` while the field value
 still serializes as a path string.
 
-The current named profiles are ``casa-table/v1`` and
-``msv2-structural/v1``.  The profile name is part of the declaration, so a
-future, stronger contract will not silently change what an existing annotation
-means. The cab-loader dtype ``MS`` maps to a plain ``Path``.
+The named profiles are ``casa-table/v1``, ``msv2-structural/v1`` and
+``shinobi-msv4-zarr3-visibility/v1``. The profile name versions each
+annotation’s contract. The cab-loader dtype ``MS`` maps to a plain ``Path``.
 
-``CasaTable`` and ``MeasurementSetV2`` are object-identical aliases for
-``CasaTab`` and ``MSv2``. Those four names also work as case-insensitive YAML
-dtypes and carry the same strict declarations. ``MSv4`` is reserved and
-rejected as a dtype, including inside composite types; no MSv4 parameter
-annotation or execution lifecycle is provided.
+``CasaTable``, ``MeasurementSetV2`` and ``MeasurementSetV4`` are object-identical
+aliases for ``CasaTab``, ``MSv2`` and ``MSv4``. The short names and aliases work
+as case-insensitive YAML dtypes. MSv4 supports declaration and explicit
+inspection. Local runs, execution previews and detached execution refuse
+MSv4 declarations in builder arguments, root fields and nested steps.
 
 Explicit structural inspection
 ------------------------------
@@ -102,6 +101,62 @@ declarations can also contain nested metadata, but current dispatch refuses
 those execution shapes. ``CasaTab`` supports declaration and inspection only:
 any atomic input or output with that annotation is refused at dispatch, even
 a referenced subtable carrying ``root_field``.
+
+MSv4 visibility structure
+-------------------------
+
+:func:`shinobi.msv4.inspect_msv4` inspects a local processing-set directory
+against ``shinobi-msv4-zarr3-visibility/v1``. It uses the standard library to
+read Zarr metadata and can run without Zarr, NumPy, xarray or msutils. Pass
+:class:`~shinobi.msv4.MSv4InspectionLimits` to bound the node depth, node count,
+bytes per document and total metadata bytes. The
+:class:`~shinobi.msv4.MSv4Descriptor` distinguishes a missing path, a
+non-directory, invalid metadata or layout, unsupported features, exceeded
+limits and a valid dataset. A valid descriptor lists the member paths
+relative to the root and the partition names.
+
+* The root is a real Zarr v3 group containing at least one visibility
+  partition. Zarr v2 and spectrum or WVR partitions are unsupported. Every
+  group entry must be its own ``zarr.json`` or a real child node directory.
+  Symlinks and special files cannot supply node directories or metadata.
+* Each node has a well-formed UTF-8 JSON document with unique object keys
+  and finite JSON numbers. Arrays declare their dtype, shape, dimension
+  names, fill value, regular chunk grid, chunk-key encoding and codecs.
+  Shape lengths may be zero. Chunk lengths must be positive and match the
+  rank. Named dimensions agree in size across sibling arrays. The
+  inspector checks codec declarations as metadata and never opens array
+  members or interprets fill values or codecs.
+* Additional metadata fields require an explicit boolean
+  ``must_understand: false``. Nonempty storage-transformer lists are
+  unsupported. Inline consolidation is optional. Each physical inline
+  index must cover all its descendants and agree with their physical
+  metadata. An omitted attributes object or array storage-transformer list
+  is equivalent to the corresponding empty value. Ancestor indexes may use
+  the synthetic empty group wrappers emitted by Zarr. The inspector checks
+  any physical index for that group independently.
+* A partition declares ``type: visibility``, a numeric ``4.minor.patch``
+  schema version, and creator, observation and processor metadata objects.
+  It has an ``antenna_xds`` group and a ``base`` data group. Every declared
+  data group references direct local correlated data, flag, weight and UVW
+  arrays, plus a group with ``type: field_and_source``. A field/source
+  reference names that local group or prefixes it with the declaring
+  partition. Path aliases, ambiguity and references to other partitions
+  are refused. Additional well-formed nodes and data groups can live
+  inside each partition.
+* Correlated data is complex, flags are boolean or unsigned integers and
+  weights are floating point, all with dimensions
+  ``(time, baseline_id, frequency, polarization)``. Floating-point UVW
+  uses ``(time, baseline_id, uvw_label)``, where ``uvw_label`` has length
+  three. The corresponding one-dimensional coordinates use floating-point
+  time and frequency, integer baseline IDs and string polarization and
+  UVW labels. String ``field_name`` and ``scan_name`` follow time. String
+  ``baseline_antenna1_name`` and ``baseline_antenna2_name`` follow baseline
+  ID. The profile checks dtype families, including named-object metadata,
+  and allows the supported widths in each family.
+
+The descriptor describes the metadata observed during one inspection.
+Chunk presence, decoded values and physical or logical identity require
+separate checks.
 
 Explicit access on neutral Python paths
 ---------------------------------------

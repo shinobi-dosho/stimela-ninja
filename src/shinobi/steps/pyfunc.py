@@ -328,7 +328,7 @@ def _missing_source_attribute(module, name):
 
 
 def _source_root_attribute(name):
-    if name in ("images", "pystep", "step", "BaseModel", "Field", "ConfigDict", "ParamMeta", "DatasetAccess", "DatasetColumns", "Recipe", "Cab", "Scope", "InputRef", "OutputRef", "MSv2", "MeasurementSetV2", "FITSImage", "ProductFamily", "DirectoryBundle"):
+    if name in ("images", "pystep", "step", "BaseModel", "Field", "ConfigDict", "ParamMeta", "DatasetAccess", "DatasetColumns", "Recipe", "Cab", "Scope", "InputRef", "OutputRef", "MSv2", "MeasurementSetV2", "MSv4", "MeasurementSetV4", "FITSImage", "ProductFamily", "DirectoryBundle"):
         return _stub_attr(name)
     return _missing_source_attribute(_OWN_PACKAGE, name)
 

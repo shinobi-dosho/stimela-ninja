@@ -10,9 +10,9 @@ import yaml
 from pydantic import BaseModel, ValidationError
 
 import shinobi
-from shinobi import Cab, CasaTab, DatasetAccess, DatasetMode, MSv2
+from shinobi import Cab, CasaTab, DatasetAccess, DatasetMode, MSv2, MSv4
 from shinobi.dataset_access import DatasetFallback, resolve_scope_dataset_accesses
-from shinobi.datasets import CASA_TABLE_V1, MSV2_STRUCTURAL_V1, dataset_declarations
+from shinobi.datasets import CASA_TABLE_V1, MSV2_STRUCTURAL_V1, MSV4_STRUCTURAL_V1, dataset_declarations
 from shinobi.exceptions import CabLoadError, DatasetLifecycleUnavailableError
 from shinobi.loaders._modelgen import build_model, dtype_to_type, is_file_dtype, narrow_choices
 from shinobi.loaders.worker_schema import load_worker_schema
@@ -61,7 +61,7 @@ def test_concise_names_are_identical_public_compatibility_aliases():
     for module in (shinobi, datasets, steps):
         assert module.MSv2 is module.MeasurementSetV2 is MSv2
         assert module.CasaTab is module.CasaTable is CasaTab
-        assert not hasattr(module, "MSv4")
+        assert module.MSv4 is module.MeasurementSetV4 is MSv4
     model = build_model(
         "Strict",
         {
@@ -85,11 +85,20 @@ def test_concise_names_are_identical_public_compatibility_aliases():
     assert path_fields(loaded.inputs_model) == {"ms", "tab"}
 
 
-@pytest.mark.parametrize("dtype", ["MSv4", "list:MSv4", "List[MSv4]", "Tuple[int, MSv4]", "Union[MS, List[MSv4]]"])
-def test_reserved_dtype_refused_recursively(dtype):
-    with pytest.raises(ValueError, match="MSv4.*reserved.*unsupported"):
-        dtype_to_type(dtype)
-    with pytest.raises(CabLoadError, match="cab 'tool'.*MSv4"):
+@pytest.mark.parametrize("dtype", ["msv4", "MeasurementSetV4"])
+def test_msv4_yaml_retains_declaration_and_path_validation(dtype):
+    cab = load_cab(inputs={"ms": {"dtype": dtype, "default": None}}, outputs={"out": {"dtype": "MSv4"}})
+    assert dataset_declarations(cab.inputs_model) == {"ms": MSV4_STRUCTURAL_V1}
+    assert dataset_declarations(cab.outputs_model) == {"out": MSV4_STRUCTURAL_V1}
+    assert path_fields(cab.inputs_model) == {"ms"}
+    assert cab.inputs_model(ms="plain-directory").ms == Path("plain-directory")
+    assert cab.inputs_model().ms is None
+
+
+@pytest.mark.parametrize("dtype", ["list:MSv4", "List[MeasurementSetV4]", "Tuple[int, MSv4]", "Union[MS, List[MSv4]]"])
+def test_msv4_composite_refused_in_executable_cab(dtype):
+    assert dtype_to_type(dtype) is not str
+    with pytest.raises(CabLoadError, match="strict dataset field"):
         load_cab(inputs={"ms": {"dtype": dtype}})
 
 
@@ -99,7 +108,7 @@ def test_registry_keeps_atomic_file_detection_and_config_composites(tmp_path):
     assert dtype_to_type("MSv2") is MSv2
     assert dtype_to_type("CasaTab") is CasaTab
     assert dtype_to_type("List[MSv2]") == list[MSv2]
-    for dtype in ("MS", " mSv2 ", "MeasurementSetV2", "CasaTab", "CasaTable"):
+    for dtype in ("MS", " mSv2 ", "MeasurementSetV2", "CasaTab", "CasaTable", " MSv4 ", "MeasurementSetV4"):
         assert is_file_dtype(dtype)
     assert not is_file_dtype("List[MSv2]")
     source = tmp_path / "config.yaml"
@@ -301,7 +310,7 @@ def test_direct_optional_strict_scalar_retains_path_and_none(dtype):
     assert "ms" in dataset_declarations(loaded.inputs_model)
 
 
-@pytest.mark.parametrize("dtype", ["MSv2", "CasaTab", "List[MSv2]"])
+@pytest.mark.parametrize("dtype", ["MSv2", "CasaTab", "List[MSv2]", "MSv4", "MeasurementSetV4"])
 def test_strict_choices_cannot_erase_declarations(dtype):
     with pytest.raises(ValueError, match="strict dataset choices"):
         narrow_choices(dtype_to_type(dtype), ["obs.ms"])
@@ -313,10 +322,10 @@ def test_strict_choices_cannot_erase_declarations(dtype):
 @pytest.mark.parametrize("dtype", ["MSv2", "List[CasaTab]", "Union[str, MSv2]", "MSv4"])
 def test_dynamic_strict_patterns_refused_in_yaml_and_python(key, dtype):
     pattern = {"segments": [{"regex": ".+"}, {"attrs": {"ms": {"dtype": dtype}}}]}
-    with pytest.raises(CabLoadError, match="strict dataset patterns|MSv4"):
+    with pytest.raises(CabLoadError, match="strict dataset patterns"):
         load_cab(**{key: [pattern]})
     built = ParamPattern(segments=[ParamSegment(regex=".+"), ParamSegment(attrs={"ms": ParamMeta(dtype=dtype)})])
-    with pytest.raises(ValidationError, match="strict dataset patterns|MSv4"):
+    with pytest.raises(ValidationError, match="strict dataset patterns"):
         Cab(name="tool", command="true", inputs_model=BaseModel, outputs_model=BaseModel, **{key: [built]})
 
 

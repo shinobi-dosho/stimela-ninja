@@ -1,6 +1,6 @@
-"""Declarative CASA-table types and bounded structural inspection.
+"""Declarative dataset types and bounded CASA-table structural inspection.
 
-``CasaTab`` and ``MSv2`` are path-compatible annotations:
+``CasaTab``, ``MSv2`` and ``MSv4`` are path-compatible annotations:
 Pydantic validates and serializes their values exactly as ``pathlib.Path``.
 The attached :class:`DatasetType` is a declaration only.  It deliberately
 performs no filesystem or casacore work while a parameter model is built or
@@ -21,12 +21,15 @@ from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, get_origin
 
-from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema
+from pydantic import BaseModel, ConfigDict, Field, GetCoreSchemaHandler, WithJsonSchema
+from pydantic_core import CoreSchema
 
-from shinobi._annotations import cached_model_discovery, walk_annotation, walk_model_annotations
+from shinobi._annotations import cached_model_discovery, walk_annotation, walk_core_schema, walk_model_annotations
+from shinobi.exceptions import DatasetLifecycleUnavailableError
 
 CASA_TABLE_PROFILE = "casa-table/v1"
 MSV2_STRUCTURAL_PROFILE = "msv2-structural/v1"
+MSV4_STRUCTURAL_PROFILE = "shinobi-msv4-zarr3-visibility/v1"
 FITS_IMAGE_PROFILE = "fits-image/v1"
 FITS_TABLE_PROFILE = "fits-table/v1"
 
@@ -38,6 +41,17 @@ class DatasetKind(str, Enum):
     FITS_TABLE = "fits-table"
     CASA_TABLE = "casa-table"
     MEASUREMENT_SET_V2 = "measurement-set-v2"
+    MEASUREMENT_SET_V4 = "measurement-set-v4"
+
+
+class _DatasetSchemaHook:
+    """Expose the schema hook on annotation instances, not on the value type."""
+
+    def __get__(self, declaration: DatasetType | None, owner: type[DatasetType] | None = None):
+        return None if declaration is None else declaration._annotate_schema
+
+
+_MSV4_SCHEMA_METADATA = "shinobi_msv4_dataset"
 
 
 @dataclass(frozen=True)
@@ -52,6 +66,14 @@ class DatasetType:
     kind: DatasetKind
     profile: str
 
+    __get_pydantic_core_schema__ = _DatasetSchemaHook()
+
+    def _annotate_schema(self, source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
+        schema = handler(source)
+        if self.kind is DatasetKind.MEASUREMENT_SET_V4:
+            return {**schema, "metadata": {**(schema.get("metadata") or {}), _MSV4_SCHEMA_METADATA: self}}
+        return schema
+
     def __post_init__(self) -> None:
         if not isinstance(self.kind, DatasetKind):
             object.__setattr__(self, "kind", DatasetKind(self.kind))
@@ -61,6 +83,7 @@ class DatasetType:
 
 CASA_TABLE_V1 = DatasetType(kind=DatasetKind.CASA_TABLE, profile=CASA_TABLE_PROFILE)
 MSV2_STRUCTURAL_V1 = DatasetType(kind=DatasetKind.MEASUREMENT_SET_V2, profile=MSV2_STRUCTURAL_PROFILE)
+MSV4_STRUCTURAL_V1 = DatasetType(kind=DatasetKind.MEASUREMENT_SET_V4, profile=MSV4_STRUCTURAL_PROFILE)
 
 
 FITS_IMAGE_V1 = DatasetType(kind=DatasetKind.FITS_IMAGE, profile=FITS_IMAGE_PROFILE)
@@ -86,10 +109,15 @@ CasaTab = Annotated[Path, CASA_TABLE_V1, _json_schema(CASA_TABLE_V1)]
 MSv2 = Annotated[Path, MSV2_STRUCTURAL_V1, _json_schema(MSV2_STRUCTURAL_V1)]
 """A path declared to satisfy the bounded MSv2 structural profile v1."""
 
+MSv4 = Annotated[Path, MSV4_STRUCTURAL_V1, _json_schema(MSV4_STRUCTURAL_V1)]
+"""A path declared to satisfy the MSv4 visibility structural profile v1."""
+
 CasaTable = CasaTab
 """Object-identical compatibility alias for :data:`CasaTab`."""
 MeasurementSetV2 = MSv2
 """Object-identical compatibility alias for :data:`MSv2`."""
+MeasurementSetV4 = MSv4
+"""Object-identical compatibility alias for :data:`MSv4`."""
 
 
 class DatasetDeclarationError(ValueError):
@@ -100,6 +128,46 @@ def annotation_has_dataset(annotation: Any) -> bool:
     """Whether an annotation contains dataset metadata at any depth."""
 
     return any(isinstance(item, DatasetType) for node in walk_annotation(annotation) for item in node.metadata)
+
+
+def _compiled_schema_has_msv4(model: type[BaseModel]) -> bool:
+    if model is BaseModel:
+        return False
+    # Pydantic resolves annotations hidden by an alias or a non-model
+    # container. Build deferred trusted schemas without validating values.
+    if not model.__pydantic_complete__ and model.model_rebuild(raise_errors=False) is False:
+        return False
+    schema = getattr(model, "__pydantic_core_schema__", None)
+    for _, node in walk_core_schema(schema, path=model.__name__, include_serialization=True):
+        metadata = node.get("metadata")
+        declaration = metadata.get(_MSV4_SCHEMA_METADATA) if isinstance(metadata, dict) else None
+        if isinstance(declaration, DatasetType) and declaration.kind is DatasetKind.MEASUREMENT_SET_V4:
+            return True
+    return False
+
+
+def refuse_msv4_model(model: type[BaseModel], *, label: str, direction: str, error: type[Exception] = DatasetLifecycleUnavailableError) -> None:
+    """Keep MSv4 declarations out of executable model boundaries."""
+    reason = "supports declaration and inspection only; execution is unsupported"
+    for node in walk_model_annotations(model, declaration_shapes=True):
+        if any(isinstance(item, DatasetType) and item.kind is DatasetKind.MEASUREMENT_SET_V4 for item in node.metadata):
+            raise error(f"{label}: MSv4 {direction} field {node.path!r} {reason}")
+    if _compiled_schema_has_msv4(model):
+        raise error(f"{label}: MSv4 {direction} declaration in {model.__name__!r} {reason}")
+
+
+def refuse_msv4_execution(scope: Any, *, error: type[Exception] = DatasetLifecycleUnavailableError) -> None:
+    """Reject an MSv4 declaration anywhere in a prospective execution tree."""
+    pending = [(scope, scope.name)]
+    seen: set[int] = set()
+    while pending:
+        current, label = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        refuse_msv4_model(current.inputs_model, label=label, direction="input", error=error)
+        refuse_msv4_model(current.outputs_model, label=label, direction="output", error=error)
+        pending.extend((ref.step, f"{label}/{ref.name}") for ref in reversed(getattr(current, "steps", ())))
 
 
 class DatasetStatus(str, Enum):
@@ -629,9 +697,12 @@ __all__ = [
     "CASA_TABLE_V1",
     "MSV2_STRUCTURAL_PROFILE",
     "MSV2_STRUCTURAL_V1",
+    "MSV4_STRUCTURAL_PROFILE",
+    "MSV4_STRUCTURAL_V1",
     "CasaTable",
     "CasaTab",
     "MSv2",
+    "MSv4",
     "DatasetDeclarationError",
     "DatasetDescriptor",
     "DatasetKind",
@@ -639,6 +710,7 @@ __all__ = [
     "DatasetType",
     "InspectionLimits",
     "MeasurementSetV2",
+    "MeasurementSetV4",
     "dataset_declarations",
     "annotation_has_dataset",
     "dataset_fields",

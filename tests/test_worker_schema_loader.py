@@ -240,17 +240,20 @@ def test_scalar_choices_raises_instead_of_exploding_into_per_character_literal(t
         load_worker_schema(bad)
 
 
-@pytest.mark.parametrize(
-    "field",
-    [
-        "x: {dtype: MSv4}",
-        "x: {dtype: MSv2, choices: [one.ms]}",
-    ],
-)
-def test_strict_dataset_dtype_failures_are_config_load_errors(tmp_path, field):
+def test_msv4_dtype_retains_worker_schema_metadata(tmp_path):
+    from shinobi.datasets import MSV4_STRUCTURAL_V1, dataset_declarations
+
+    source = tmp_path / "schema.yaml"
+    source.write_text("name: worker\ninputs:\n  x: {dtype: MeasurementSetV4}\n  group: {members: {dtype: 'List[MSv4]'}}\n")
+    schema = load_worker_schema(source)
+    assert dataset_declarations(schema.inputs_model) == {"x": MSV4_STRUCTURAL_V1, "group.members[]": MSV4_STRUCTURAL_V1}
+
+
+@pytest.mark.parametrize("dtype", ["MSv2", "MSv4", "List[MeasurementSetV4]"])
+def test_strict_dataset_choices_are_config_load_errors(tmp_path, dtype):
     bad = tmp_path / "bad.yaml"
-    bad.write_text(f"name: bad\ninputs:\n  {field}\n")
-    with pytest.raises(ConfigLoadError, match="MSv4|strict dataset choices"):
+    bad.write_text(f"name: bad\ninputs:\n  x: {{dtype: '{dtype}', choices: [one.ms]}}\n")
+    with pytest.raises(ConfigLoadError, match="strict dataset choices"):
         load_worker_schema(bad)
 
 

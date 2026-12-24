@@ -185,8 +185,16 @@ jobs:
       - name: Run FITS structure, lifecycle, and product tests
         run: uv run --no-sync pytest -q --durations=25 -o pythonpath= tests/test_fits.py tests/test_fits_lifecycle.py tests/test_fits_products.py tests/test_offload_fits.py tests/test_selected_family_handoffs.py
 
+      - name: Install isolated xradio MSv4 producer
+        run: |
+          producer_env="$RUNNER_TEMP/msv4-xradio"
+          zarr_version=$(uv run --no-sync python -c 'from importlib.metadata import version; print(version("zarr"))')
+          uv venv --python ${{ matrix.python-version }} "$producer_env"
+          uv pip install --python "$producer_env/bin/python" 'msutils[convert]==3.2.0' 'xradio==1.4.0' 'xarray==2026.9.0' 'numcodecs==0.16.6' "zarr==$zarr_version"
+          echo "SHINOBI_MSV4_XRADIO_MSUTILS=$producer_env/bin/msutils" >> "$GITHUB_ENV"
+
       - name: Run real state export, materialization and process-death recovery
-        run: uv run --no-sync pytest -q --durations=25 -o pythonpath= tests/test_dataset_state.py tests/test_dataset_state_live.py tests/test_state_precision.py tests/test_state_metadata.py tests/test_state_qualification.py tests/test_state_replay_structure.py
+        run: uv run --no-sync pytest -q --durations=25 -o pythonpath= tests/test_dataset_state.py tests/test_dataset_state_live.py tests/test_state_precision.py tests/test_state_metadata.py tests/test_state_qualification.py tests/test_state_replay_structure.py tests/test_msv4_state_conformance.py
 
   noise-analysis:
     if: github.event_name != 'schedule'

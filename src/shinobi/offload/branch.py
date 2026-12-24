@@ -19,6 +19,7 @@ from uuid import uuid4
 from pydantic import Field, JsonValue
 
 from shinobi.config import AppConfig
+from shinobi.datasets import refuse_msv4_execution
 from shinobi.graph import build_graph
 from shinobi.offload._codec import BundleError, WireModel, pack
 from shinobi.offload.bundle import ScopeSpec, fingerprint, write_new
@@ -70,6 +71,7 @@ def _file_digest(path):
 def _local_images(recipe, default_backend):
     if not isinstance(recipe, Recipe):
         raise BundleError("a branch builder must return a declared Recipe")
+    refuse_msv4_execution(recipe, error=BundleError)
     build_graph(recipe)
     images = set()
 

@@ -30,7 +30,7 @@ from shinobi.steps.schema import (
     StepRef,
     path_fields,
 )
-from shinobi.datasets import CasaTab, CasaTable, MSv2, MeasurementSetV2
+from shinobi.datasets import CasaTab, CasaTable, MSv2, MSv4, MeasurementSetV2, MeasurementSetV4
 from shinobi.dataset_access import (
     DatasetAccess,
     DatasetColumns,
@@ -46,6 +46,7 @@ __all__ = [
     "CasaTable",
     "CasaTab",
     "MSv2",
+    "MSv4",
     "DatasetAccess",
     "DatasetColumns",
     "DatasetFallback",
@@ -58,6 +59,7 @@ __all__ = [
     "LoopRef",
     "Mutability",
     "MeasurementSetV2",
+    "MeasurementSetV4",
     "OutputRef",
     "ParamMeta",
     "ParamPattern",

@@ -78,8 +78,12 @@ records the exact commit. The record key is ``msutils_commit`` in both cases.
 The development group requires a release and the lockfile pins one. There
 is no implicit migration: recovery of a published-but-uncommitted attempt also
 needs its original stack, so settle attempts before upgrading.
-The MSv4 adapter contract identifies
-xarray-ms 0.5.8's schema; no universal upstream schema version is invented.
+The state adapter contract ``xarray-ms-0.5.8-msv4/v1`` identifies the
+exporter's schema. Default state exports, losslessly rewritten
+representations and precision-derived exports satisfy
+:doc:`the MSv4 visibility structural profile <datasets>`. That profile
+has its own identifier, ``shinobi-msv4-zarr3-visibility/v1``, and also
+admits visibility processing sets produced by xradio.
 Verification reads every physical file and both logical trees. This is
 integrity, not authentication, for caller-owned local stores.
 

@@ -98,11 +98,13 @@ The following features are not evaluated by the loader:
 Strict dataset declarations
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Case-insensitive ``dtype: MSv2`` and ``dtype: CasaTab`` preserve the same
-versioned dataset metadata as their Python annotations. The compatibility
-spellings ``MeasurementSetV2`` and ``CasaTable`` do likewise. ``MS``
-is a plain ``Path``, including ``List[MS]``. ``MSv4`` is reserved and
-unsupported, even inside a list, tuple or union.
+Case-insensitive ``dtype: MSv2``, ``dtype: CasaTab`` and ``dtype: MSv4``
+preserve the same versioned metadata as their Python annotations. The aliases
+``MeasurementSetV2``, ``CasaTable`` and ``MeasurementSetV4`` do likewise.
+``MS`` is a plain ``Path``, including ``List[MS]``. MSv4 supports scalar
+declarations for cabs and nested or composite declarations in worker and
+configuration schemas. Cab loading preserves the declaration for CLI options
+and JSON Schema. Preview and dispatch refuse workflows using MSv4.
 
 Cab-level ``dataset_accesses`` is a list of mappings validated by
 :class:`~shinobi.DatasetAccess`. For example:
@@ -191,9 +193,8 @@ inferred writes, ``MUTABLE``, ``write_path``, creates and other strict container
 and strict ``choices`` are refused. See :doc:`datasets` for indexed records,
 closure overlap refusals and the multi-root execution boundary. Worker/config schemas may retain strict composite annotations.
 Legacy ``MS`` containers, patterns and choices retain their existing behavior.
-``CasaTab`` can be loaded and structurally inspected, but current dispatch
-supports only the bounded MSv2 lifecycle. Any ``CasaTab`` field in an atomic
-input or output is refused at execution, including a subtable with
+``CasaTab`` and ``MSv4`` support declaration and structural inspection.
+Execution refuses these fields, including ``CasaTab`` subtables that declare
 ``root_field``. A strict cab must also enter through the top-level dataset
 lifecycle: dispatch refuses strict declarations beneath a cache path or an
 already claimed workspace rather than letting nested execution bypass claims,
