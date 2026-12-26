@@ -124,10 +124,6 @@ def test_exception_boundaries_follow_exact_oracle(tmp_path, stage):
 
 
 def test_later_rollback_failure_retains_every_fence_and_subset_refused(tmp_path, monkeypatch):
-    # The export below only reaches its pending-mutation refusal once it has
-    # qualified the state stack; casacore alone (e.g. via simms) is not enough.
-    pytest.importorskip("msutils", reason="requires measurement-set group")
-    pytest.importorskip("xarray_ms", reason="requires measurement-set group")
     import shinobi.snapshots as snapshots
 
     paths = roots(tmp_path)
@@ -150,7 +146,6 @@ def test_later_rollback_failure_retains_every_fence_and_subset_refused(tmp_path,
         bad(ms=paths, **kwargs(tmp_path))
     journal = get_journal(str(tmp_path / "cache"))
     assert all(journal.get(chain_id(path)).marker is not None for path in paths)
-    from shinobi.dataset_state import DatasetStateStore, StateError
 
     @pystep()
     def reader(ms: MSv2) -> None:
@@ -159,8 +154,6 @@ def test_later_rollback_failure_retains_every_fence_and_subset_refused(tmp_path,
     for path in paths:
         with pytest.raises(DatasetLifecycleUnavailableError):
             reader(ms=path, **kwargs(tmp_path))
-        with pytest.raises(StateError, match="recover it through its workflow"):
-            DatasetStateStore(tmp_path / "states", cache_dir=tmp_path / "cache").export(path)
     manifest = get_cache_manifest(str(tmp_path / "cache"))
     before = values(paths)
     with pytest.raises(DatasetLifecycleUnavailableError, match="every exact participant"):

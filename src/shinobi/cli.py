@@ -18,7 +18,6 @@ from typing import NoReturn
 import click
 
 import shinobi
-from shinobi._state_cli import state
 from shinobi.backends import registered_backend_names
 from shinobi.backends._stream import TeardownIncomplete, exception_behind, forget_unconfirmed, install_signal_handlers, still_running, terminate_all
 from shinobi.clickutil import build_options, input_files_argument, resolve_inputs
@@ -1057,13 +1056,6 @@ def clean(ctx: click.Context, runs: bool, cache: bool, sandboxes: bool, launches
     if not runs and not cache and not sandboxes and not launches:
         raise click.ClickException("nothing selected: pass --runs/--cache/--sandboxes/--launches")
 
-    state_root = Path(config.state.dir).expanduser().resolve()
-    if state_root.exists():
-        for label, path in targets:
-            canonical = path.expanduser().resolve()
-            if paths_overlap(state_root, canonical):
-                raise click.ClickException(f"refusing to clean {label}: {canonical} overlaps reusable state storage {state_root}")
-
     # Resolved before anything is cleared: the list is derived from the chain
     # journal whose contents are part of that reset.
     pending = _unreconciled_trash(config) if cache else []
@@ -1076,6 +1068,13 @@ def clean(ctx: click.Context, runs: bool, cache: bool, sandboxes: bool, launches
         raise click.ClickException(
             f"refusing to clear the step cache while quarantined trees are outstanding -- clearing the journal would leave these unexplained:\n  {listing}\nRun 'stimela-ninja cache check' to see why, or pass --force to remove them too."
         )
+
+    state_root = config._legacy_state_root_for_cleanup()
+    if state_root.exists():
+        for label, path in targets + [("quarantined tree", path) for path in pending]:
+            canonical = path.expanduser().resolve()
+            if paths_overlap(state_root, canonical):
+                raise click.ClickException(f"refusing to clean {label}: {canonical} overlaps reusable state storage {state_root}")
 
     for label, path in targets:
         if not path.exists():
@@ -1937,9 +1936,6 @@ def download(cult_cargo: bool, dest_dir: str, version: str) -> None:
     click.echo(f"Downloaded cult-cargo {result['version']}")
     click.echo(f"  Files: {result['file_count']}")
     click.echo(f"  Destination: {result['dest_dir']}")
-
-
-main.add_command(state)
 
 
 if __name__ == "__main__":

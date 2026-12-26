@@ -9,9 +9,10 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, ClassVar, Literal, NamedTuple
+import warnings
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ModelWrapValidatorHandler, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 from shinobi.resources import ResourceBudget
@@ -132,12 +133,6 @@ class CacheConfig(BaseModel):
     # because turning it on changes every boundary-input key, so the first
     # run after enabling recomputes that whole layer.
     content_sample: bool = False
-
-
-class StateConfig(BaseModel):
-    """Explicit reusable dataset state storage, independent of step caching."""
-
-    dir: str = ".shinobi/states"
 
 
 class LogConfig(BaseModel):
@@ -282,6 +277,13 @@ class _YamlFileSource(PydanticBaseSettingsSource):
         return self._data
 
 
+class _LegacyCleanupSettings(BaseSettings):
+    """Read the old state environment overrides when planning cleanup."""
+
+    model_config = SettingsConfigDict(env_prefix="SHINOBI_", env_nested_delimiter="__")
+    state: dict[str, Any] = Field(default_factory=dict)
+
+
 class AppConfig(BaseSettings):
     """Precedence, highest to lowest: CLI overrides > env vars (SHINOBI_*)
     > config file > built-in defaults.
@@ -290,14 +292,34 @@ class AppConfig(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="SHINOBI_", env_nested_delimiter="__")
 
     _config_file: ClassVar[Path] = DEFAULT_CONFIG_FILE
+    _legacy_state_dir: str = PrivateAttr(default=".shinobi/states")
 
     backend: BackendConfig = Field(default_factory=BackendConfig)
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
     log: LogConfig = Field(default_factory=LogConfig)
     cache: CacheConfig = Field(default_factory=CacheConfig)
-    state: StateConfig = Field(default_factory=StateConfig)
     provenance: ProvenanceConfig = Field(default_factory=ProvenanceConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _drop_legacy_state_section(cls, value: Any, handler: ModelWrapValidatorHandler[AppConfig]) -> AppConfig:
+        if not isinstance(value, dict) or "state" not in value:
+            return handler(value)
+        warnings.warn("AppConfig.state is ignored for execution: reusable dataset state storage is deferred from v1.0", UserWarning, stacklevel=2)
+        settings = value.copy()
+        state = settings.pop("state")
+        config = handler(settings)
+        if isinstance(state, dict) and isinstance(state.get("dir"), str):
+            config._legacy_state_dir = state["dir"]
+        return config
+
+    def _legacy_state_root_for_cleanup(self) -> Path:
+        """Resolve the legacy store path with the former environment precedence."""
+        directory = _LegacyCleanupSettings().state.get("dir", self._legacy_state_dir)
+        if not isinstance(directory, str):
+            raise ValueError("legacy SHINOBI_STATE directory must be a string")
+        return Path(directory).expanduser().resolve()
 
     @classmethod
     def settings_customise_sources(

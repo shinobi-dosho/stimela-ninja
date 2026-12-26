@@ -1,12 +1,6 @@
 Command-line interface
 ======================
 
-``stimela-ninja state --store DIR export|list|verify|materialize|recover`` manages
-explicit reusable Measurement Set states. All accept ``--json``;
-``verify``/``materialize`` accept ``--representation ID``. ``list`` reports
-metadata only. See :doc:`concepts/states` for syntax, installation, identity,
-ownership, fidelity and recovery contracts.
-
 The ``stimela-ninja`` command is the primary way to run cabs and recipes. It takes
 global options followed by a subcommand:
 
@@ -461,8 +455,10 @@ Run manifests, cache, and sandboxes are selected by default; narrow them with
 default** and require ``--launches``: deleting one does not stop a detached
 job, but destroys ``stimela-ninja status``'s local record. ``--workdir DIR`` affects
 only launch discovery; configured run/cache/sandbox paths are unchanged.
-Cleanup refuses any selected target that overlaps ``AppConfig.state.dir``;
-reusable dataset states are never a ``stimela-ninja clean`` target. ``--launches`` also
+Cleanup refuses any target that overlaps an existing legacy reusable state
+store, including under ``--force``. See :doc:`concepts/config` for how the path
+is resolved.
+``--launches`` also
 skips, with a message, any launch dir that holds a staged submission record
 (``bundle.json``, ``submission.json``, ``execution.json``, ``mixed.json``,
 ``submission-claim.json``, ``launch.json`` or ``jobs/``) rather than delete it.

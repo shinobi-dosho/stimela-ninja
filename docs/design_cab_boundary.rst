@@ -108,8 +108,8 @@ function includes both its code identity and cab argument semantics.
 Access-bearing cabs additionally include versioned ``cab-access-v1``
 semantics: DatasetAccess/FITSAccess declarations and effective read-only input
 metadata and patterns. Frozen bundle schema version 3 verifies these semantics
-on restoration. Output-only product declarations, non-cab identities, dataset
-state IDs, snapshots, worker source digests and worker attempt IDs keep their
+on restoration. Output-only product declarations, non-cab identities,
+snapshots, worker source digests and worker attempt IDs keep their
 separate contracts.
 
 Planning and guarded readers

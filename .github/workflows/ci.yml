@@ -12,8 +12,6 @@ on:
       dosho-ref:
         type: string
         default: main
-  schedule:
-    - cron: "17 3 * * *"
   push:
     branches:
       - main
@@ -23,7 +21,6 @@ on:
 
 jobs:
   test:
-    if: github.event_name != 'schedule'
     name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     strategy:
@@ -80,7 +77,6 @@ jobs:
         run: uv run --no-sync pytest -q --durations=25 -o pythonpath=
 
   docs:
-    if: github.event_name != 'schedule'
     name: Strict documentation build
     runs-on: ubuntu-latest
 
@@ -140,11 +136,6 @@ jobs:
       - name: Install Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
 
-      # Refresh to the latest msutils release on every integration run,
-      # including the daily scheduled check.
-      - name: Resolve latest msutils release
-        run: uv lock --upgrade-package msutils
-
       - name: Install all locked inspectors and candidate wheels
         run: |
           uv sync --python ${{ matrix.python-version }} --locked --group dev --group measurement-set --extra fits
@@ -154,12 +145,14 @@ jobs:
         run: |
           uv run --no-sync python - <<'PY'
           import importlib.metadata as metadata
+          import sys
+          from pathlib import Path
 
-          print({"msutils": metadata.version("msutils")}, flush=True)
+          import casacore, casacore.tables, msutils
 
-          import casacore.tables, xarray_ms, zarr, msutils
-          from shinobi._state_adapter import runtime
-          print(runtime())
+          cli = Path(sys.executable).with_name("msutils")
+          assert cli.is_file(), f"missing msutils executable at {cli}"
+          print({"casacore": casacore.__version__, "msutils": metadata.version("msutils")}, flush=True)
           PY
 
       # No test may read the config of whoever runs it: one that does fails here.
@@ -185,19 +178,7 @@ jobs:
       - name: Run FITS structure, lifecycle, and product tests
         run: uv run --no-sync pytest -q --durations=25 -o pythonpath= tests/test_fits.py tests/test_fits_lifecycle.py tests/test_fits_products.py tests/test_offload_fits.py tests/test_selected_family_handoffs.py
 
-      - name: Install isolated xradio MSv4 producer
-        run: |
-          producer_env="$RUNNER_TEMP/msv4-xradio"
-          zarr_version=$(uv run --no-sync python -c 'from importlib.metadata import version; print(version("zarr"))')
-          uv venv --python ${{ matrix.python-version }} "$producer_env"
-          uv pip install --python "$producer_env/bin/python" 'msutils[convert]==3.2.0' 'xradio==1.4.0' 'xarray==2026.9.0' 'numcodecs==0.16.6' "zarr==$zarr_version"
-          echo "SHINOBI_MSV4_XRADIO_MSUTILS=$producer_env/bin/msutils" >> "$GITHUB_ENV"
-
-      - name: Run real state export, materialization and process-death recovery
-        run: uv run --no-sync pytest -q --durations=25 -o pythonpath= tests/test_dataset_state.py tests/test_dataset_state_live.py tests/test_state_precision.py tests/test_state_metadata.py tests/test_state_qualification.py tests/test_state_replay_structure.py tests/test_msv4_state_conformance.py
-
   noise-analysis:
-    if: github.event_name != 'schedule'
     name: Noise example measurement (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
@@ -241,7 +222,6 @@ jobs:
         run: uv run --no-sync pytest -q --durations=25 -o pythonpath= -rs tests/test_noise_measure_example.py
 
   audit:
-    if: github.event_name != 'schedule'
     name: Dependency audit
     runs-on: ubuntu-latest
 

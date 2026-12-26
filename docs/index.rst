@@ -61,7 +61,6 @@ or CARACal, start with :doc:`migration`.
    concepts/results
    concepts/products
    concepts/datasets
-   concepts/states
    concepts/provenance
    concepts/sandbox
 

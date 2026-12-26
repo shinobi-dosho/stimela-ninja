@@ -240,7 +240,7 @@ become files. ``StoreRef`` and remote storage adapters are deferred.
 
 Legacy static argv compilation rejects family declarations/selections; use
 the detached worker path. Families cannot represent strict mutable MS states
-or replace ``dataset_accesses``, snapshots or reusable state-store contracts.
+or replace ``dataset_accesses`` or mutation-snapshot contracts.
 Cab migration, image bumps and scientific-tool product completeness remain
 separate downstream work. Engine fixture tests cover naming, sparse capture,
 evidence, cache deletion, bundles, selection, mounts and worker transport;

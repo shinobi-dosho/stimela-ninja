@@ -1,20 +1,6 @@
 Provenance
 ==========
 
-Reusable-state precision lineage
---------------------------------
-
-The explicit approximate MSv4 path is separate from the exact native-state
-store. An exact state can have several lossless physical representations with
-one native identity. A derived artifact records its exact parent native ID,
-parent MSv4 logical ID, versioned precision policy and transformed MSv4
-logical ID in its logical identity. Its physical record separately identifies
-the exact source representation and a complete file/metadata inventory.
-Recompressing the parent MSv4 without changing its logical contents cannot
-change the derived logical identity. Exact materialization and rollback do
-not use these approximate artifacts. See :doc:`states` for verification and
-CLI operations.
-
 Detached worker provenance
 --------------------------
 
@@ -59,7 +45,7 @@ streams the run manifest and commits its byte digest and length in its terminal
 record. ``mixed.current_manifest`` verifies that binding and all current dependency
 evidence without loading the manifest or concatenating logs. Explicit full-result
 reconstruction remains eager. Scheduler invocation IDs, logical node addresses,
-artifact digests, cache keys and dataset-state identities remain distinct.
+artifact digests and cache keys remain distinct.
 
 The offline ``python -m shinobi.offload.mixed convert-records --submission PATH``
 command converts existing version-6 dependency closures to bound version-7
@@ -207,22 +193,6 @@ The manifest freezes the resolved run as a tree of steps:
       },
       "pinned": true
     }
-
-Reusable Measurement Set state provenance is a separate durable record because
-the immutable state store, skip cache, native mutation snapshots and run
-manifest have different identities and lifetimes.  State export and
-materialization write a versioned attempt whose nested closed provenance binds
-the native logical state, selected MSv4/Zarr representation, mapping and schema
-profiles, software stack, reconstruction sidecar, evidence coverage and exact
-fidelity decision.  See :doc:`states`.  Recipes cannot consume state IDs in the
-current profile, so ordinary run replay never substitutes a stored state for a
-recorded path.
-
-The state record and attempt provenance carry the same validated native
-profile/model pair reported by msutils. Native v1/v1 records use their canonical
-serialization; v2/v2 source content uses representation schema v3. Verification
-compares the recorded pair with the preservation bundle before materialization
-and requires the exact producer stack for every state.
 
 A recipe's sub-steps appear, in declaration order, under ``steps``.
 
@@ -423,7 +393,7 @@ cache identity. Scalar-only cache keys and snapshot names are unchanged.
 Indexed snapshot names use a separate namespace containing the full hash of
 the raw field and the element index, including index zero for a singleton list.
 They cannot collide with sanitized scalar field names. These names are
-provenance states, not reusable dataset-state IDs, observed fingerprints or
+provenance states, not observed fingerprints or
 worker attempt IDs. A same-key reexecution can require a separately frozen
 physical rollback copy; its identity is not replaced by the new generation's
 observation until the invocation's exact success oracle decides the outcome.
@@ -438,8 +408,7 @@ selections; scalar scientific keys contain no coordinate address. Coordinates
 never reuse the strict MS list ``element_index``. Whole-family values and
 bundle roots use the shared path walker for boundary fingerprints and mounts.
 Family product declarations and recursive kind inventories are product-cache
-evidence, independent of scientific keys, mutation snapshots and reusable
-dataset-state identities.
+evidence, independent of scientific keys and mutation snapshots.
 
 FITS byte observations and exact recovery
 -----------------------------------------
@@ -447,7 +416,7 @@ FITS byte observations and exact recovery
 Strict FITS records use closed ``fits-lifecycle/v1`` observations and attempts,
 with selected HDU layout, declared WCS diagnostics, parser version and the
 whole-file ``fits-file-bytes/v1`` SHA256 identity. These are independent of
-cache keys, physical snapshots, logical states and attempt identities.
+cache keys, physical snapshots and attempt identities.
 
 Scalar and indexed file mutations freeze one exact participant set in a single
 journal transaction. All predecessor and pre-run rollback copies are verified

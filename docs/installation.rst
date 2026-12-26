@@ -96,10 +96,10 @@ Install extras in the environment that runs the checks. For remote Slurm
 workflows, this includes the shared worker interpreter and the environments
 that prepare and finalize the run. Installing them only inside an astronomy
 tool's container is not enough. See :doc:`concepts/datasets` for supported
-workflows and :doc:`concepts/states` for Measurement Set state operations.
+workflows.
 
 For contributors
 ----------------
 
-Source checkout setup, tests, documentation builds and Measurement Set state
-development are covered in :doc:`contributing`.
+Source checkout setup, tests and documentation builds are covered in
+:doc:`contributing`.

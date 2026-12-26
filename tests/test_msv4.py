@@ -1,12 +1,28 @@
 """Qualify the dependency-free MSv4 metadata inspector."""
 
+import json
 import os
+from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
 from shinobi.datasets import MSV4_STRUCTURAL_V1, DatasetKind
 from shinobi.msv4 import MSv4Descriptor, MSv4InspectionLimits, MSv4Status, inspect_msv4
 from tests._msv4_fixtures import array, consolidate, group, make_msv4, read_metadata, write_metadata
+
+
+def test_xradio_visibility_metadata_matches_zarr_inventory(tmp_path):
+    fixture = Path(__file__).parent / "fixtures" / "msv4_xradio"
+    with ZipFile(fixture / "metadata.zip") as archive:
+        archive.extractall(tmp_path)
+
+    report = inspect_msv4(tmp_path)
+    inventory = json.loads((fixture / "nodes.json").read_text())
+    assert report.status is MSv4Status.VALID, report.message
+    assert report.expected is MSV4_STRUCTURAL_V1
+    assert report.partitions == ("source_0",)
+    assert list(report.nodes) == inventory
 
 
 @pytest.mark.parametrize("consolidated", [True, False])

@@ -46,8 +46,6 @@ Settings
       content_sample: false       # sample file extents into boundary fingerprints
       snapshots:
         mode: auto                # auto | copy | off -- mutation-chain snapshots
-    state:
-      dir: ".shinobi/states"      # reusable MSv2 state store (separate from cache)
     provenance:
       enabled: false              # default for manifest and pin, off by default
       manifest: null              # write run manifests; null follows enabled
@@ -187,10 +185,12 @@ Programmatic runs never write a log file (shinobi's modules only emit
 through the ``shinobi.*`` logger hierarchy); attach your own handler to
 ``logging.getLogger("shinobi")`` instead.
 
-``state.dir`` (default ``.shinobi/states``) selects the explicit reusable
-Measurement Set state store. ``stimela-ninja state --store DIR`` overrides it.
-It must not overlap ``cache.dir`` and is independent of skip-cache
-invalidation, eviction and cleanup; see :doc:`states`.
+Legacy ``state:`` blocks in pre-v1.0 ``config.yml`` files or frozen offload
+bundles are ignored for execution with a ``UserWarning``. Other unknown
+top-level keys remain rejected. ``stimela-ninja clean`` still protects the
+legacy store path. It uses the environment override (``SHINOBI_STATE__DIR``
+or ``SHINOBI_STATE``), then the configured ``state.dir``, then the default
+``.shinobi/states`` in the current workspace.
 
 ``cache.enabled`` turns on step-level result caching: a step with an
 unchanged cache key is skipped and its prior result reused. It's off by

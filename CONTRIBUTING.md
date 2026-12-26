@@ -56,27 +56,14 @@ git config core.hooksPath .githooks
 
 (You can equivalently use `uv run pytest` / `uv run ruff check .`.)
 
-### Measurement Set state development
+### Measurement Set development
 
-Explicit MSv2 state operations currently require a source checkout and
-`uv sync --group measurement-set`. The group requires
-`msutils[exact-native]>=3.1.0` for the preservation v2 public APIs, while
-`uv.lock` records the resolved release and complete stack
-for reproducible local installs. Refresh it with
-`uv lock --upgrade-package msutils` then
-`uv sync --locked --group measurement-set`. The group is unpublished, so
-the optional Measurement Set stack stays out of a plain install. State
-operations check that msutils supplies the preservation v2 public APIs and
-accept two provenances: an ordinary release install, which records the msutils
-version, or a Git install of the upstream repository, which records the exact
-commit. Local paths, editable installs and other repositories are refused.
-
-The other qualified packages remain pinned: xarray-ms, xarray, arcae,
-numcodecs, and Zarr (3.1.6 on Python 3.11 and 3.3.0 on newer Python).
-Measurement Set CI refreshes to the latest msutils release on every
-integration run and daily, making regressions in a new release visible
-promptly.
-See [dataset states](https://stimela-ninja.readthedocs.io/en/latest/concepts/states.html) for the profile and local Linux requirement.
+Real CASA-table MSv2 tests require `python-casacore` (plus base `msutils` for
+native `msutils-flags-*` exclusive-read tests), installed in a source checkout
+via `uv sync --group dev --group measurement-set`. Keeping this separate from
+`dev` lets ordinary contributors and unsupported platforms keep a lightweight
+environment while ensuring real-table MSv2 lifecycle and recovery tests run in
+CI without silently skipping.
 
 ### The lockfile
 
@@ -84,24 +71,6 @@ See [dataset states](https://stimela-ninja.readthedocs.io/en/latest/concepts/sta
 runs ordinary test and audit jobs with `--locked`, so their versions match
 the committed lock. When a build goes red, that keeps "this branch broke it"
 and "a dependency broke it" as separate, answerable questions.
-
-The Measurement Set integration job refreshes `msutils[exact-native]` to the
-latest release with `uv lock --upgrade-package msutils` before its locked
-installs on every run. It also runs daily after the workflow is merged to
-`main`; ordinary tests and audits skip scheduled runs. Its installation log
-records the resolved runtime, including the installed msutils version, so
-failures from a new release can be attributed. To check the latest release
-locally:
-
-```bash
-uv lock --upgrade-package msutils
-uv sync --locked --group dev --group measurement-set
-```
-
-Review and commit the resulting lock diff to make that release the new local
-baseline. State provenance records the installed msutils version (or the
-commit, for a Git install of upstream), and verification and materialization
-require the original exact runtime even if a newer release exists.
 
 The floors in `pyproject.toml` still define what a downstream `pip install`
 resolves. The lock binds only this repo's checkouts and CI.

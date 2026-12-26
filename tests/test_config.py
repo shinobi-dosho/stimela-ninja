@@ -161,3 +161,24 @@ def test_provenance_dump_without_the_separate_switches_follows_enabled():
     config = AppConfig().model_dump(mode="json")
     config["provenance"] = {"enabled": True, "dir": ".shinobi/runs"}
     assert AppConfig.model_validate(config).provenance.resolve() == (True, True)
+
+
+def test_legacy_state_section_is_ignored_with_warning(tmp_path, monkeypatch):
+    config_file = tmp_path / "config.yml"
+    config_file.write_text("state:\n  dir: .shinobi/states\n")
+    with pytest.warns(UserWarning, match="AppConfig.state is ignored"):
+        loaded = AppConfig.load(config_file=config_file)
+    assert isinstance(loaded, AppConfig)
+
+    # Reset the class-level config file so model_validate tests only the dict payload.
+    monkeypatch.setattr(AppConfig, "_config_file", tmp_path / "missing.yml")
+
+    dumped = loaded.model_dump(mode="json")
+    assert "state" not in dumped
+    dumped["state"] = {"dir": ".shinobi/states"}
+    with pytest.warns(UserWarning, match="AppConfig.state is ignored"):
+        restored = AppConfig.model_validate(dumped)
+    assert restored == loaded
+
+    with pytest.raises(ValidationError):
+        AppConfig.model_validate({"unknown_section": {"x": 1}})
