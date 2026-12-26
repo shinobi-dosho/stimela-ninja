@@ -8,7 +8,7 @@ locally. A top-level `gather` step, placed in one more allocation with the
 same `sbatch_opts`, then tabulates every case's metrics.
 
 This file imports `noise_pipeline`, so put this directory on PYTHONPATH and
-pass it to `ninja compile --code-root` (see README.md).
+pass it to `stimela-ninja compile --code-root` (see README.md).
 """
 
 from __future__ import annotations

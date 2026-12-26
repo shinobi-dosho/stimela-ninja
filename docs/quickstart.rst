@@ -85,9 +85,9 @@ needed. Dosho is installed with Shinobi; inspect its ready-made WSClean cab:
 
 .. code-block:: console
 
-    $ ninja run dosho.cabs:wsclean --help
+    $ stimela-ninja run dosho.cabs:wsclean --help
 
-``ninja run`` accepts ``module:attribute`` targets and derives the command's
+``stimela-ninja run`` accepts ``module:attribute`` targets and derives the command's
 options from the cab's input schema. The hand-defined ``wsclean`` above is
 used in the recipe below to illustrate cab declaration and step wiring.
 
@@ -127,7 +127,7 @@ produces for a given set of inputs:
 
 .. code-block:: console
 
-    $ ninja run myrecipe.py:selfcal --ms data.ms --dryrun
+    $ stimela-ninja run myrecipe.py:selfcal --ms data.ms --dryrun
           image
             │
             │
@@ -148,7 +148,7 @@ Drop ``--dryrun`` to execute it for real:
 
 .. code-block:: console
 
-    $ ninja run myrecipe.py:selfcal --ms data.ms
+    $ stimela-ninja run myrecipe.py:selfcal --ms data.ms
 
 Where to next
 -------------

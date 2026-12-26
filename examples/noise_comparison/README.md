@@ -51,10 +51,10 @@ with absolute SIF paths under `simms`, `wsclean`, `ddfacet`, `casa-tasks` and
 From the repository root:
 
 ```sh
-ninja --config examples/noise_comparison/config.yaml run examples/noise_comparison/noise_pipeline.py:recipe examples/noise_comparison/settings.yaml --dryrun
-ninja --config examples/noise_comparison/config.yaml run examples/noise_comparison/noise_pipeline.py:recipe examples/noise_comparison/settings.yaml
+stimela-ninja --config examples/noise_comparison/config.yaml run examples/noise_comparison/noise_pipeline.py:recipe examples/noise_comparison/settings.yaml --dryrun
+stimela-ninja --config examples/noise_comparison/config.yaml run examples/noise_comparison/noise_pipeline.py:recipe examples/noise_comparison/settings.yaml
 # Smoke test: the same recipe on the smaller grid in smoke.yaml.
-ninja --config examples/noise_comparison/config.yaml run examples/noise_comparison/noise_pipeline.py:recipe examples/noise_comparison/settings.yaml examples/noise_comparison/smoke.yaml
+stimela-ninja --config examples/noise_comparison/config.yaml run examples/noise_comparison/noise_pipeline.py:recipe examples/noise_comparison/settings.yaml examples/noise_comparison/smoke.yaml
 ```
 
 Every scalar setting is also an option, and options override the file:
@@ -125,15 +125,15 @@ can see. `noise_slurm.py` imports `noise_pipeline.py`, so put this directory on
 export PYTHONPATH="$PWD/examples/noise_comparison${PYTHONPATH:+:$PYTHONPATH}"
 # Validate and print the plan: one local driver per case, then the gather.
 # Nothing is submitted. Add smoke.yaml after settings.yaml for one case.
-ninja --config examples/noise_comparison/config.yaml compile examples/noise_comparison/noise_slurm.py:recipe examples/noise_comparison/settings.yaml --code-root examples/noise_comparison
+stimela-ninja --config examples/noise_comparison/config.yaml compile examples/noise_comparison/noise_slurm.py:recipe examples/noise_comparison/settings.yaml --code-root examples/noise_comparison
 # Submit and detach.
-ninja --config examples/noise_comparison/config.yaml compile examples/noise_comparison/noise_slurm.py:recipe examples/noise_comparison/settings.yaml --code-root examples/noise_comparison --submit --worker-python /shared/env/bin/python
+stimela-ninja --config examples/noise_comparison/config.yaml compile examples/noise_comparison/noise_slurm.py:recipe examples/noise_comparison/settings.yaml --code-root examples/noise_comparison --submit --worker-python /shared/env/bin/python
 ```
 
-Submission prints a `handle.json` path; pass it to `ninja status` and
-`ninja logs`. The same options and settings overrides as `ninja run` apply,
-for example `--declinations -25` to submit six cases. `ninja run` with
-`--dryrun` shows the placed scatter and the case DAG, and `ninja run` without
+Submission prints a `handle.json` path; pass it to `stimela-ninja status` and
+`stimela-ninja logs`. The same options and settings overrides as `stimela-ninja run` apply,
+for example `--declinations -25` to submit six cases. `stimela-ninja run` with
+`--dryrun` shows the placed scatter and the case DAG, and `stimela-ninja run` without
 it executes the same declaration locally, up to `max_parallel` cases at a time.
 Outputs use the same layout as the local recipe. See `docs/offloading.rst` for
 the mixed execution route, its records and its limits.

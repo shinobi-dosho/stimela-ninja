@@ -1,6 +1,6 @@
 # stimela-ninja -- agent notes
 
-`stimela-ninja` (import `shinobi`, CLI `ninja`) is the spiritual successor to
+`stimela-ninja` (import `shinobi`, CLI `stimela-ninja`) is the spiritual successor to
 Stimela classic, using Python to declare workflow DAGs. Read first:
 
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): design philosophy, setup, lockfile and

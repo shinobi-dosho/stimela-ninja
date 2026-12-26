@@ -324,7 +324,7 @@ def compile_slurm(
     declares resources (see `build_container_argv`).
 
     `log_dir` is where each job's `--output`/`--error` land. It defaults to
-    `<workdir>/.shinobi/<recipe>`; `ninja compile --submit` passes its
+    `<workdir>/.shinobi/<recipe>`; `stimela-ninja compile --submit` passes its
     launch's own `<workdir>/.shinobi/<launch_id>` so a relaunch does not
     overwrite the logs of a run that may still be going. The recipe name is
     validated either way.
@@ -416,7 +416,7 @@ def compile_slurm(
         )
         resolved_outputs[name] = own_outputs
 
-    blocked = "MSv2 dataset contracts are planning-only in the legacy compiler; use `ninja compile --worker` for detached lifecycle enforcement" if planning_only else None
+    blocked = "MSv2 dataset contracts are planning-only in the legacy compiler; use `stimela-ninja compile --worker` for detached lifecycle enforcement" if planning_only else None
     return SlurmWorkflow(recipe=recipe.name, jobs=jobs, log_dir=log_dir, execution_blocked_reason=blocked)
 
 
@@ -506,7 +506,7 @@ def _squeue_state(stdout: str, job_id: str) -> str | None:
 def query_job_states(job_ids: Mapping[str, str]) -> dict[str, str]:
     """Ask Slurm, read-only, what state each job is in: {name -> state}.
 
-    For status displays only (`ninja status`, `ninja runs`, `ninja logs`).
+    For status displays only (`stimela-ninja status`, `stimela-ninja runs`, `stimela-ninja logs`).
     One batched `sacct` covers every job; one `squeue` then covers those
     accounting does not list yet (a job can sit in the queue before it
     reaches the accounting database). A job neither knows is `"UNKNOWN"`,
@@ -1133,7 +1133,7 @@ def _claim_submission(directory: Path, *, engine: str):
         with contextlib.suppress(OSError):
             pointer.parent.rmdir()  # only if empty: never anything another writer put there
 
-    # Published before ownership and before the first sbatch, so `ninja runs`
+    # Published before ownership and before the first sbatch, so `stimela-ninja runs`
     # lists the submission whatever happens to this process from here on.
     # Published as `tracking.publish_handle` publishes a launch handle, not as
     # a worker record: the workspace need not be on the submission's storage,
@@ -1194,7 +1194,7 @@ def submit_worker_slurm(workflow: WorkerSlurmWorkflow) -> WorkerSlurmHandle:
     Before the first `sbatch`, and before workspace ownership is taken, a
     `WorkerPointer` is published no-replace at
     `tracking.pointer_path(<workspace>, workflow_id)`, so the submission is
-    discoverable by `ninja runs` even if this process dies part-way. If the
+    discoverable by `stimela-ninja runs` even if this process dies part-way. If the
     pointer cannot be published, or ownership cannot be acquired, the
     one-shot claim and the pointer are withdrawn and nothing is submitted.
 
@@ -1230,7 +1230,7 @@ def submit_worker_slurm(workflow: WorkerSlurmWorkflow) -> WorkerSlurmHandle:
     def withdraw_unused() -> None:
         # With ownership held the pointer stays: the owning authority is
         # derived from the write targets and need not be this workspace, so
-        # `ninja workspace inspect` here may report it free, while the
+        # `stimela-ninja workspace inspect` here may report it free, while the
         # pointer's status names the exact authority and release command.
         if not sbatch_ran and not plan.ownership_required:
             withdraw_pointer()

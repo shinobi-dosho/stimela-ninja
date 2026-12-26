@@ -145,7 +145,7 @@ class LogConfig(BaseModel):
     level: str = "INFO"
     # Live-echo a running cab's stdout/stderr to the terminal as it runs
     # (native/container backends only -- see shinobi.backends._stream).
-    # Default on: `ninja run --quiet` opts out for one invocation.
+    # Default on: `stimela-ninja run --quiet` opts out for one invocation.
     stream: bool = True
     # How many lines of a cab's stdout/stderr to hold in memory, from the
     # start and from the end of each stream; the middle is elided with a
@@ -211,7 +211,7 @@ class ProvenanceConfig(BaseModel):
     # before running (pin-then-run -- so what executes is what gets recorded,
     # but the run now needs a registry round-trip and executes
     # `repo@sha256:...` instead of `repo:tag`). `enabled` is the default for
-    # both, and `ninja run --provenance/--no-provenance` sets both for one
+    # both, and `stimela-ninja run --provenance/--no-provenance` sets both for one
     # run. Off by default so the pinning behaviour is never a surprise.
     enabled: bool = False
     # None means "follow `enabled`". The value itself has to say so, because

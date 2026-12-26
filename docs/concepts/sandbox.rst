@@ -29,7 +29,7 @@ argument > the scope's own ``sandbox`` > the enclosing recipe's > config):
 
 .. code-block:: console
 
-    $ ninja run myrecipe.py:selfcal --ms data.ms --sandbox
+    $ stimela-ninja run myrecipe.py:selfcal --ms data.ms --sandbox
 
 .. code-block:: python
 
@@ -70,7 +70,7 @@ How a sandboxed step runs
    tool never wrote into are removed first, so only what the tool actually
    produced comes back. Everything else is deleted with the sandbox.
 #. On failure, nothing is harvested and the sandbox is deliberately *kept*
-   for post-mortem; a warning reports its path. ``ninja clean`` removes
+   for post-mortem; a warning reports its path. ``stimela-ninja clean`` removes
    leftover sandboxes (it targets ``sandbox.dir`` by default).
 
 Contained dataset execution checks both workspace declarations and the actual

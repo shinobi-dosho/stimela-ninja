@@ -2,8 +2,8 @@ Offloading to a cluster
 =======================
 
 A recipe that is *purely declarative* can be compiled to a cluster workflow and
-handed off, so the pipeline runs without a live ``ninja`` process babysitting
-it. This is what ``ninja compile`` does.
+handed off, so the pipeline runs without a live ``stimela-ninja`` process babysitting
+it. This is what ``stimela-ninja compile`` does.
 
 Declared allocation boundaries
 ------------------------------
@@ -22,16 +22,16 @@ DAG and scatters local to that allocation::
         ),
     )
 
-The lists are zipped using ordinary scatter semantics. ``ninja run`` executes
+The lists are zipped using ordinary scatter semantics. ``stimela-ninja run`` executes
 this same declaration locally, sharing a resource budget between branch roots.
-``ninja run --dryrun`` displays placement. ``ninja compile`` detects placement
+``stimela-ninja run --dryrun`` displays placement. ``stimela-ninja compile`` detects placement
 and freezes the recursively constructed graph; it does not need ``--worker``.
 Without ``--submit`` compilation only validates and prints the plan: it creates
 no submission directory, provisions no environment, resolves no image tags and
 submits no jobs. For example::
 
-    ninja compile workflow.py:campaign --workdir /data/project --code-root /data/source
-    ninja compile workflow.py:campaign --submit --workdir /data/project \
+    stimela-ninja compile workflow.py:campaign --workdir /data/project --code-root /data/source
+    stimela-ninja compile workflow.py:campaign --submit --workdir /data/project \
         --code-root /data/source --worker-python /data/env/bin/python
 
 Submission writes an immutable version-4 RecipeBundle, captured Python source,
@@ -97,13 +97,13 @@ configured to terminate rather than remain pending forever.
 The discoverable ``.shinobi/<submission-uuid>/handle.json`` points to the
 immutable submission. It exists before the first scheduler request; accepted
 job records and uncertain submission intents survive interruption. A submission
-claim prevents accidental resubmission. ``ninja status`` and ``ninja runs`` use
+claim prevents accidental resubmission. ``stimela-ninja status`` and ``stimela-ninja runs`` use
 the finalizer records together with scheduler state as the success oracle.
 A pending or running requeued array task takes precedence over an older successful
 finalizer, even before the replacement worker publishes its invocation. Unknown
 scheduler state cannot certify success. Once a new invocation starts, old gathers
 and finalizers are stale; requeueing a producer does not automatically rerun
-already completed downstream jobs. ``ninja logs`` follows shared
+already completed downstream jobs. ``stimela-ninja logs`` follows shared
 scheduler logs and separate invocation logs. Cache and provenance switches
 retain their configured policy; canonical leaf names and scientific relative
 paths agree between local and compiled runs. In
@@ -130,7 +130,7 @@ continues to describe scheduler dependencies, separately from child references.
 Each node records its own shallow observation and typed I/O. Effective model
 schemas are stored once under ``schemas/<sha256>.json``; leaf and exceptional
 composite captured diagnostics are stored under ``artifacts/logs/<sha256>``.
-Independent live ``run.log`` and scheduler logs remain available to ``ninja logs``;
+Independent live ``run.log`` and scheduler logs remain available to ``stimela-ninja logs``;
 workers no longer write redundant aggregate ``stdout.log``/``stderr.log`` snapshots. Ordinary
 composite streams are ordered concatenations of nonempty child streams, with a
 newline between children. They are not copied into every ancestor. Schemas and
@@ -208,7 +208,7 @@ Shared-storage worker bundles
 The supported shared-storage path provides a **plan and result protocol**
 through ``shinobi.offload.bundle`` and ``shinobi.offload.records``, plus an
 opt-in short-lived compute worker.
-The argv compiler remains the default. ``ninja compile --worker
+The argv compiler remains the default. ``stimela-ninja compile --worker
 --submit`` stages and submits the worker lifecycle; ``--worker`` without
 ``--submit`` is refused because immutable source and environment staging is a
 submission-preparation side effect.
@@ -374,7 +374,7 @@ otherwise pre-populate their runtime storage) during provisioning.
 For example, from a cluster driver whose workspace and interpreter paths are
 shared with the workers::
 
-  ninja compile recipe.py:pipeline --worker --submit \
+  stimela-ninja compile recipe.py:pipeline --worker --submit \
       --workdir /data/project \
       --submission-root /data/project/.shinobi/submissions \
       --worker-python /data/worker-env/bin/python \
@@ -410,7 +410,7 @@ installed-distribution digest as applicable. Worker packaging is not part of
 a scientific step key, so updating the staged Shinobi worker does not evict
 unrelated branches. A venv fingerprint establishes package-version parity,
 not an exact binary/OS pin; venv-backed results therefore remain unpinned even
-when cached. ``ninja compile --worker --submit --cache`` and ``--no-cache``
+when cached. ``stimela-ninja compile --worker --submit --cache`` and ``--no-cache``
 override scope/config settings, while ``--cache-dir`` selects the shared store
 without enabling it by itself. These options are refused by the argv
 compiler rather than silently ignored.
@@ -459,7 +459,7 @@ resolved accesses, contained closure identities, cache store, tool-backend
 capabilities and an explicit identity mapping for the site's shared storage.
 That mapping is not inferred from path spelling: ``prepare_worker_slurm``
 requires a persisted ``slurm-shared-storage/v1`` qualification emitted by the
-physical M2 checker, and ``ninja compile --worker --submit`` accepts it through
+physical M2 checker, and ``stimela-ninja compile --worker --submit`` accepts it through
 ``--dataset-storage-qualification PATH``. The qualification, its exact byte
 digest and its absolute path are frozen in ``execution.json``. Workspace,
 submission directory, cache and every dataset closure resource must lie under
@@ -495,7 +495,7 @@ Dataset reconciliation holds a persistent cache-wide recovery lock across the
 complete marker read, physical tree replacement and journal update. This is
 longer-lived than an ordinary metadata transaction by design: concurrent
 manual and scheduled finalizers may reconstruct the same result, but they may
-not operate on the same rollback trash path at once. ``ninja clean --cache``
+not operate on the same rollback trash path at once. ``stimela-ninja clean --cache``
 preserves this lock inode along with the journal and manifest lock domains.
 
 Scientific-workspace ownership is deliberately coarser than the per-step
@@ -534,8 +534,8 @@ that generation before execution. Downstream workers and finalization select
 the newest published generation, so a started/final record from an earlier
 invocation cannot validate the retry. No elapsed-time timeout steals an owner.
 
-Use ``ninja workspace inspect --workdir PATH`` for a read-only report and
-``ninja workspace reconcile --workdir PATH`` to release only an owner proven
+Use ``stimela-ninja workspace inspect --workdir PATH`` for a read-only report and
+``stimela-ninja workspace reconcile --workdir PATH`` to release only an owner proven
 dead by its local liveness lock or terminal Slurm accounting. A run whose
 steps another engine starts is released by its finalizer alone (see
 :ref:`offload-commands`). Missing or
@@ -544,7 +544,7 @@ planned job lacks a durable accepted-job record, the submission is likewise
 uncertain even when every recorded job is terminal: the submitter may have
 crashed after ``sbatch`` accepted the omitted job. After inspecting such a
 workflow and cancelling any remaining scheduler work, an operator may use
-``ninja workspace release --workdir PATH --workflow-id UUID --force``. The exact workflow
+``stimela-ninja workspace release --workdir PATH --workflow-id UUID --force``. The exact workflow
 identity must still match: force never releases a newer owner. The immutable
 ownership format may contain several compatible read-only workflows. In that
 case the unqualified report is deliberately uncertain; use ``--workflow-id
@@ -562,7 +562,7 @@ storage ownership is separate from cache/snapshot metadata synchronization.
 Before its first ``sbatch`` call, and before it takes workspace ownership,
 submission publishes a pointer at ``<workspace>/.shinobi/<workflow-id>/handle.json``
 (engine ``slurm-worker``, recording the workflow id, recipe and absolute
-submission directory), so ``ninja runs`` lists the submission even if the
+submission directory), so ``stimela-ninja runs`` lists the submission even if the
 submitting process dies part-way. If the pointer cannot be published, or
 ownership cannot be acquired, the one-shot submission claim and the pointer
 are withdrawn and nothing is submitted. A later failure before any ``sbatch``
@@ -705,7 +705,7 @@ command will start. The run is settled exactly when that file exists:
 To retry after a failure, finalize, then freeze and export the recipe again.
 With caching enabled the new run skips the steps whose results are still valid.
 If a worker hangs, or its storage is lost, the run cannot be settled, and
-``ninja workspace release --force`` is the way out, as for a Slurm run.
+``stimela-ninja workspace release --force`` is the way out, as for a Slurm run.
 
 A step command stopped with SIGTERM, SIGHUP or SIGINT stops its tool before it
 exits; if the tool will not stop, the command logs that. SIGKILL gives it no
@@ -720,7 +720,7 @@ Some limits follow from the evidence being a lock held by these processes:
   step command, and does not hold the lock. If such a step was started but has
   no result, the finalizer therefore refuses to settle a run that owns its
   workspace. Check that the container is gone on the node that ran it, run the
-  ``ninja workspace release --force`` command that the finalizer prints, then
+  ``stimela-ninja workspace release --force`` command that the finalizer prints, then
   run the finalizer again; it records the step as ``unknown``.
 - A helper process started without its parent's open files does not hold the
   lock. Python's ``subprocess`` starts every process that way by default, and a
@@ -741,15 +741,15 @@ how they use a plain path, and the workspace is still claimed, but the dataset
 is neither observed nor recovered: a write that fails part-way is not rolled
 back when the run settles.
 
-``ninja runs``, ``ninja status`` and ``ninja workspace inspect`` show such a run
+``stimela-ninja runs``, ``stimela-ninja status`` and ``stimela-ninja workspace inspect`` show such a run
 (engine ``worker``) from its records and its run lock, without asking any
 scheduler. Between steps, and when the engine has died, the state is
 ``UNKNOWN`` with the finalize command: only the engine knows whether it will
-start another step. ``ninja workspace reconcile`` never releases the run.
-``ninja logs`` has nothing to show. A tool's output, trimmed as everywhere in
+start another step. ``stimela-ninja workspace reconcile`` never releases the run.
+``stimela-ninja logs`` has nothing to show. A tool's output, trimmed as everywhere in
 Shinobi, is in its step's record,
 ``<submission>/attempts/<attempt-id>/final.json``; the engine sees only Shinobi's
-own messages, which name that record when a step fails. ``ninja workspace
+own messages, which name that record when a step fails. ``stimela-ninja workspace
 inspect`` reports the owner's kind as ``slurm``, as for every detached run, and
 when the engine runs inside a Slurm allocation the attempt records carry that
 allocation's job id.
@@ -789,7 +789,7 @@ running scientific data, an operator must:
 Then compile and detach from a shared checkout, for example::
 
   export SHINOBI_OWNERSHIP_REGISTRY=/data/project/.shinobi/workspace-owners.json
-  ninja compile recipe.py:pipeline --worker --submit --cache \
+  stimela-ninja compile recipe.py:pipeline --worker --submit --cache \
       --workdir /data/project \
       --submission-root /data/project/.shinobi/submissions \
       --cache-dir /data/project/.shinobi/cache \
@@ -797,9 +797,9 @@ Then compile and detach from a shared checkout, for example::
       --code-root /data/src
 
 The resulting handle is sufficient after the submitting shell exits. Use
-``ninja status wf:<first eight>`` (the ``track:`` line the command prints),
+``stimela-ninja status wf:<first eight>`` (the ``track:`` line the command prints),
 the pointer or the submission directory for a fresh view, and
-``ninja logs`` to read the jobs' logs from ``logs/`` in the submission
+``stimela-ninja logs`` to read the jobs' logs from ``logs/`` in the submission
 directory. Status is observational: it reads ``submission.json``,
 ``execution.json``, the job and finalizer records and ``finalization.json``,
 checks that each belongs to the workflow, and never finalizes, releases
@@ -807,20 +807,20 @@ ownership or writes anything. The workflow is ``FINISHED`` only once
 ``finalization.json`` is published, which needs no scheduler query; until
 then it is ``RUNNING`` while any job or the finalizer is queued or running,
 and otherwise ``UNKNOWN`` with a hint: an incomplete submission to inspect
-with ``squeue``/``sacct`` and ``ninja workspace inspect``, a job for which
+with ``squeue``/``sacct`` and ``stimela-ninja workspace inspect``, a job for which
 Slurm reports no recognised terminal state, or the exact staged finalize
 command to run. A record that does not belong to the workflow, is not a
 regular file (a symlink included) or is implausibly large makes the state
 ``UNKNOWN``.
 
 The pointer is readable under the submitter's umask, as launch handles are,
-so other users of a shared workspace see the run in ``ninja runs``. The
+so other users of a shared workspace see the run in ``stimela-ninja runs``. The
 submission's own records stay readable by their owner only, so for anyone
 else the run is listed as ``UNKNOWN``, with a detail saying that the records
-are not readable, and ``ninja logs`` cannot follow it.
+are not readable, and ``stimela-ninja logs`` cannot follow it.
 
 Submissions made before pointers existed have no ``wf:`` row; give their
-submission directory or its ``handle.json`` to ``ninja status`` instead.
+submission directory or its ``handle.json`` to ``stimela-ninja status`` instead.
 
 The detached ``afterany`` finalizer writes ``finalization.json`` and, only when every immutable attempt
 record committed, ``manifest.json``. Re-running finalization is idempotent. A
@@ -833,7 +833,7 @@ invalidate their producer. Mutation-declaring steps additionally use the
 shared snapshot journal: a killed or requeued allocation restores the named
 predecessor state before retrying, while a committed attempt survives an
 interrupted cache update or final cleanup. Inspect ownership with
-``ninja workspace inspect --workdir PATH``. Reconcile only when Slurm and the
+``stimela-ninja workspace inspect --workdir PATH``. Reconcile only when Slurm and the
 durable job records prove the owner dead; uncertainty is deliberately not
 permission to release it.
 
@@ -841,7 +841,7 @@ The initial supported boundary is a declared flat DAG of binary cabs and
 image-backed or pre-provisioned venv-backed ``@pystep`` computations on shared
 storage. It excludes node-local staging, dynamically sized scatter, nested
 recipes and arbitrary ``@step`` orchestration functions. Those recipes remain
-valid for local execution or ``ninja run --remote``; they are not silently
+valid for local execution or ``stimela-ninja run --remote``; they are not silently
 weakened for worker offload.
 
 ``tests/slurm_physical/run_m3.py`` is the release gate for this workflow. It
@@ -877,7 +877,7 @@ When a recipe can be offloaded
 
 Offloading requires that the whole recipe be statically knowable -- the
 compiler must be able to determine every job and every dependency without
-running any Python. A recipe using the ``ninja compile`` argv path is
+running any Python. A recipe using the ``stimela-ninja compile`` argv path is
 eligible only when:
 
 * it has **no orchestration functions** (nothing whose behaviour depends on
@@ -891,7 +891,7 @@ Anything relying on live Python is rejected with an explanation. That is not
 the end of the road for a cluster: see :ref:`offload-remote` below, which runs
 any recipe on a remote host and has none of these restrictions.
 
-The shared-storage ``ninja compile --worker --submit`` path admits a wider but
+The shared-storage ``stimela-ninja compile --worker --submit`` path admits a wider but
 still declared subset: binary cabs plus image-backed or pre-provisioned
 venv-backed ``@pystep`` nodes with explicitly bundled, transportable source and
 typed data. It retains declared loops, but rejects arbitrary orchestration
@@ -905,12 +905,12 @@ an unresolved declaration is refused before any job is submitted.
 
 .. _offload-remote:
 
-The other path: ``ninja run --remote``
---------------------------------------
+The other path: ``stimela-ninja run --remote``
+----------------------------------------------
 
-``ninja compile`` is not the only way onto a cluster, and it is the more
-demanding one. ``ninja run TARGET --remote user@host:/path`` rsyncs the target
-and its cab dependencies to one host, starts ``ninja run`` there detached, and
+``stimela-ninja compile`` is not the only way onto a cluster, and it is the more
+demanding one. ``stimela-ninja run TARGET --remote user@host:/path`` rsyncs the target
+and its cab dependencies to one host, starts ``stimela-ninja run`` there detached, and
 gives you a handle to poll -- no scheduler in between.
 
 Explicit global ``--backend`` and ``--log-*`` overrides are placed before
@@ -933,17 +933,17 @@ Which to reach for:
    :widths: 22 39 39
 
    * -
-     - ``ninja compile --submit``
-     - ``ninja run --remote``
+     - ``stimela-ninja compile --submit``
+     - ``stimela-ninja run --remote``
    * - Runs on
      - Many nodes, as a scheduler-managed DAG
      - One host, start to finish
    * - Recipe must be
      - Purely declarative (see above)
-     - Anything ``ninja run`` can run
+     - Anything ``stimela-ninja run`` can run
    * - Steps are ordered by
      - Slurm ``afterok`` dependencies
-     - ninja's own scheduler, on that host
+     - stimela-ninja's own scheduler, on that host
 
 So a recipe with orchestration functions -- the kind offload rejects -- is
 still perfectly runnable on the cluster's big-memory node over ``--remote``.
@@ -958,7 +958,7 @@ inherits yours. ``--remote`` can build one:
 
 .. code-block:: console
 
-    $ ninja run myrecipe.py:selfcal --remote user@cluster:/scratch/run1 \
+    $ stimela-ninja run myrecipe.py:selfcal --remote user@cluster:/scratch/run1 \
         --venv sync --venv-package 'caracal==2.0.1'
 
 ``--venv sync`` provisions with ``uv``, installing uv itself first if the host
@@ -976,8 +976,17 @@ Two things specific to clusters:
 * **Provisioning executes build backends** for any source distribution
   involved, under your account. That is a real difference from a container
   image, which executes nothing when it is pulled.
+* **Pre-release source builds:** When running an unpublished development
+  version (such as ``1.0.0.dev0``) without a project lockfile, default
+  ``--venv sync`` cannot resolve ``stimela-ninja==<dev-version>`` from PyPI.
+  Supply an explicit matching wheel or source reference with
+  ``--venv-package`` (for example,
+  ``--venv-package 'stimela-ninja @ git+https://github.com/shinobi-dosho/stimela-ninja.git@<ref>'``
+  or a remote wheel path). ``launch_remote`` verifies that the launcher
+  executable resolves in the target environment before detaching or writing a
+  handle.
 
-``ninja compile`` has no equivalent: its jobs run whatever ``sbatch`` finds on
+``stimela-ninja compile`` has no equivalent: its jobs run whatever ``sbatch`` finds on
 the node, so a container runtime (``--container-runtime``) is the reproducible
 option there.
 
@@ -994,7 +1003,7 @@ modify it. Nothing wires them together, so the declared graph sees three
 a cluster as an unordered DAG they would run concurrently against the same
 files.
 
-``ninja compile`` therefore derives the missing edges itself. As it resolves
+``stimela-ninja compile`` therefore derives the missing edges itself. As it resolves
 each step it records its schema-declared path accesses. A path is written when
 the input is ``MUTABLE``, when the same path field appears on both the input
 and output models, when ``ParamMeta.write_path`` marks it as a destination, or
@@ -1044,7 +1053,7 @@ object, and no shared filesystem can carry one across a node boundary.
 .. warning::
 
    Canonicalisation is ``Path.resolve()``, and it runs on the machine where
-   ``ninja compile`` runs. Two steps reaching one MS by paths that are only
+   ``stimela-ninja compile`` runs. Two steps reaching one MS by paths that are only
    equal *on the compute node* are therefore not recognised as sharing it,
    and no ordering edge is emitted. In practice that means a cluster where
    the submitting host and the compute nodes disagree about the filesystem:
@@ -1142,7 +1151,7 @@ needed:
 
 .. code-block:: console
 
-    $ ninja compile myrecipe.py:pipe --target /scratch/made.ms --container-runtime none
+    $ stimela-ninja compile myrecipe.py:pipe --target /scratch/made.ms --container-runtime none
 
 This prints two ``sbatch`` scripts linked by ``--dependency=afterok``: ``make``
 first, then ``use`` once ``make`` succeeds.
@@ -1151,7 +1160,7 @@ Or run the same recipe locally instead, driven in-process:
 
 .. code-block:: console
 
-    $ ninja run myrecipe.py:pipe --target /tmp/made.ms
+    $ stimela-ninja run myrecipe.py:pipe --target /tmp/made.ms
 
 Submit and detach
 -----------------
@@ -1162,33 +1171,33 @@ and the jobs' Slurm logs go to the same directory (see :ref:`run-handles`):
 
 .. code-block:: console
 
-    $ ninja compile myrecipe.py:pipe --target /scratch/made.ms \
+    $ stimela-ninja compile myrecipe.py:pipe --target /scratch/made.ms \
         --container-runtime none --submit
 
 Check on it later
 -----------------
 
-``ninja status`` queries the engine fresh from the handle -- there is no
+``stimela-ninja status`` queries the engine fresh from the handle -- there is no
 persistent process to keep alive. Give it the handle path, the launch id (or
 a prefix of it) or the recipe name:
 
 .. code-block:: console
 
-    $ ninja status pipe
+    $ stimela-ninja status pipe
 
 For a plain submission it prints each job's Slurm state, from one batched
 ``sacct`` query plus one ``squeue`` for jobs accounting does not list yet; a
 job neither command knows is ``UNKNOWN``, never finished. The commands run
 locally, so check from a host where ``sacct`` and ``squeue`` work.
 
-``ninja runs`` does the same for *every* launch this workspace has made,
+``stimela-ninja runs`` does the same for *every* launch this workspace has made,
 including mixed and worker submissions, in one table, and
-``ninja logs <name-or-id> --follow`` streams a ``--remote`` run's output, or a
+``stimela-ninja logs <name-or-id> --follow`` streams a ``--remote`` run's output, or a
 mixed or worker submission's shared-filesystem logs, until it finishes. Both
 reconstruct state the same way and keep nothing running locally. See
 :ref:`cli-runs` and :ref:`cli-logs`.
 
-``ninja cancel <id>`` stops a ``--remote`` run; see :ref:`cli-cancel`. It does
+``stimela-ninja cancel <id>`` stops a ``--remote`` run; see :ref:`cli-cancel`. It does
 not cancel the jobs of a detached Slurm submission: use ``scancel`` for those.
 
 .. _run-handles:
@@ -1196,14 +1205,14 @@ not cancel the jobs of a detached Slurm submission: use ``scancel`` for those.
 Run handles
 ^^^^^^^^^^^
 
-Each ``ninja run --remote`` and plain ``ninja compile --submit`` mints a new
+Each ``stimela-ninja run --remote`` and plain ``stimela-ninja compile --submit`` mints a new
 launch id (a UUID4) and publishes its handle at
 ``<workdir>/.shinobi/<launch-id>/handle.json`` without replacing any existing
 file. Relaunching the same target therefore leaves the earlier handle, and the
 record of a run that may still be going, in place. A plain Slurm launch writes
 its job logs into that directory too, and a ``--remote`` run's remote log and
 exit files carry the id's first eight characters
-(``ninja-run-<ts>-<id8>.log``), so two launches in the same second never share
+(``stimela-ninja-run-<ts>-<id8>.log``), so two launches in the same second never share
 a file.
 
 A handle goes through the same no-replace publication as worker records -- an
@@ -1220,7 +1229,7 @@ the handle is then visible and is never overwritten.
 A handle is JSON with ``schema_version: 2``, ``launch_id``, ``name`` (the
 recipe name for Slurm, ``<file stem>.<target>`` for ``--remote``) and
 ``launched_at``, beside each engine's own fields, which are unchanged so an
-older ``ninja status <path>`` still reads them:
+older ``stimela-ninja status <path>`` still reads them:
 
 .. code-block:: json
 
@@ -1229,18 +1238,18 @@ older ``ninja status <path>`` still reads them:
      "jobs": {"make": "101", "use": "102"}, "workdir": "/scratch"}
 
 A ``--remote`` handle also records ``wrapper_version``, which says the run was
-launched in a way ``ninja cancel`` can verify. A handle without it, or with 0,
-is refused by ``ninja cancel`` and otherwise read as before, so
+launched in a way ``stimela-ninja cancel`` can verify. A handle without it, or with 0,
+is refused by ``stimela-ninja cancel`` and otherwise read as before, so
 ``schema_version`` stays 2. Such a run's exit file holds one line,
 ``<exit status> <launch id>``, followed by ``signalled`` if the run was sent
 SIGTERM before it ended. An exit file that holds anything else is not taken for
-this run's. ``ninja cancel`` refuses it; ``ninja status``, ``ninja runs`` and
-``ninja logs`` ignore it, so the run is ``RUNNING`` if its process is there and
+this run's. ``stimela-ninja cancel`` refuses it; ``stimela-ninja status``, ``stimela-ninja runs`` and
+``stimela-ninja logs`` ignore it, so the run is ``RUNNING`` if its process is there and
 ``UNKNOWN`` if not.
-An older ``ninja`` still reads the status, but not when the run ended.
+An older ``stimela-ninja`` still reads the status, but not when the run ended.
 
-``ninja status`` and ``ninja logs`` resolve a run reference -- typically
-something ``ninja runs`` listed -- in this order:
+``stimela-ninja status`` and ``stimela-ninja logs`` resolve a run reference -- typically
+something ``stimela-ninja runs`` listed -- in this order:
 
 1. the path of an existing handle file or launch directory (including a worker
    submission directory, whose own ``handle.json`` is read);
@@ -1251,16 +1260,16 @@ something ``ninja runs`` listed -- in this order:
    workflow id.
 
 An exact name therefore wins over an id prefix that happens to spell it.
-``wf:<id>``, the form ``ninja runs`` shows for a mixed or worker submission, is matched
+``wf:<id>``, the form ``stimela-ninja runs`` shows for a mixed or worker submission, is matched
 against workflow ids only, exactly or by a prefix of at least four characters.
 A prefix matching several launches is refused with the candidates listed as
-``ninja runs`` shows them: a launch id by its first eight characters, a
+``stimela-ninja runs`` shows them: a launch id by its first eight characters, a
 workflow id as ``wf:<first eight>``. "Newest" is the latest
 recorded launch time, which has sub-second precision; equal launch times fall
 back to publication order (the handle file's modification time), then to the
 id.
 
-``ninja cancel`` resolves references in the same order but refuses a name that
+``stimela-ninja cancel`` resolves references in the same order but refuses a name that
 several launches share, or that also spells the start of another launch's id
 (see :ref:`cli-cancel`).
 
@@ -1270,22 +1279,22 @@ submission's workflow id and not a Slurm job id, and is never reused as any of
 them. A handle has a launch id only if it records one equal to its directory.
 
 Handles written by older releases at ``.shinobi/<name>/handle.json`` are still
-listed and resolved by that name, with no launch id (``-`` in ``ninja runs``),
+listed and resolved by that name, with no launch id (``-`` in ``stimela-ninja runs``),
 and compete with newer launches of the same name on launch time. They are
 never rewritten or moved. A mixed or worker submission's pointer at
 ``.shinobi/<workflow-id>/handle.json`` has a workflow id and no launch id: it
 is listed under its recipe name, shown as ``wf:<first eight>`` in the ``ID``
-column and as ``workflow_id`` (with ``id`` null) in ``ninja runs --json``.
+column and as ``workflow_id`` (with ``id`` null) in ``stimela-ninja runs --json``.
 The workflow id is the pointer's directory, never a launch id. A handle whose
 recorded ``launch_id`` disagrees with its directory is skipped by the listing,
 and so is a pointer whose recorded ``workflow_id`` is not its directory (or
 not a canonical UUID); given by path, either is read under its recorded name
-with no launch or workflow id. ``ninja clean --launches`` removes a pointer
+with no launch or workflow id. ``stimela-ninja clean --launches`` removes a pointer
 but never the submission it points to.
 
 A plain ``--submit`` creates ``.shinobi/<launch-id>/`` for its job logs before
 submitting, so a submission that fails part-way may leave that directory with
-logs but no handle; ``ninja clean --launches`` only removes directories that
+logs but no handle; ``stimela-ninja clean --launches`` only removes directories that
 hold a handle, so such a directory has to be removed by hand. Jobs that
 ``sbatch`` accepted before the failure stay queued or running but are recorded in no
 handle, and the error names only the step whose ``sbatch`` call failed and
@@ -1293,10 +1302,10 @@ handle, and the error names only the step whose ``sbatch`` call failed and
 ``squeue`` or ``sacct``, where each job is named after its step.
 
 Once a run is done, remove its handle file and Slurm job logs with
-``ninja clean --launches --workdir <workdir>`` (or run it from ``<workdir>``;
+``stimela-ninja clean --launches --workdir <workdir>`` (or run it from ``<workdir>``;
 see :ref:`ninja-clean`) -- unlike run manifests and the step cache, this is
 opt-in, since deleting a handle for a still-running detached job doesn't
-stop it, but does destroy ``ninja status``'s only local record of it.
+stop it, but does destroy ``stimela-ninja status``'s only local record of it.
 
 .. note::
 
@@ -1411,7 +1420,7 @@ for ordinary resume/requeue.
 Recipe builders are construction boundaries
 -------------------------------------------
 
-``ninja compile`` constructs an explicit ``@recipe_builder`` target once, then
+``stimela-ninja compile`` constructs an explicit ``@recipe_builder`` target once, then
 uses the same eligibility checks, placement planning and freezing as a static
 recipe. A builder may declare the entire bounded DAG, but cannot defer graph
 structure to workers. Its returned recipe requires no caller-supplied runtime

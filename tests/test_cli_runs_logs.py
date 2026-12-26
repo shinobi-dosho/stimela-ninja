@@ -98,7 +98,7 @@ def test_logs_names_an_unknown_run_helpfully(tmp_path):
     result = CliRunner().invoke(main, ["logs", "nope", "--workdir", str(tmp_path)])
     assert result.exit_code != 0
     assert "no launch named 'nope'" in result.output
-    assert "ninja runs" in result.output
+    assert "stimela-ninja runs" in result.output
 
 
 def test_logs_prints_a_header_and_the_tail(monkeypatch, tmp_path):

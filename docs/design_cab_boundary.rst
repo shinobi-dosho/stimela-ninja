@@ -41,7 +41,7 @@ Dosho's provider returns the ``dosho-cab-v1`` dialect tag. Third-party
 
 The built-in execution default is Apptainer. Cabs without a backend selection
 need a container image and the runtime on ``PATH``. Select
-``ninja --backend native run ...`` or ``backend.default: native`` for
+``stimela-ninja --backend native run ...`` or ``backend.default: native`` for
 host-installed tools. See :doc:`concepts/backends` for override precedence.
 
 Compilation and adaptation

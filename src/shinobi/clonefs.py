@@ -48,7 +48,7 @@ a full copy is the single worst behaviour under capacity scarcity, so a
 caller either gets a cheap copy or gets told the price.
 
 Every probe decision (which filesystem, which rung, and why) is recorded
-and reported by ``ninja cache check`` -- when the space arithmetic looks
+and reported by ``stimela-ninja cache check`` -- when the space arithmetic looks
 wrong on some future Lustre or ZFS deployment, the answer should be in a
 report rather than in a re-run with debug logging.
 """
@@ -95,7 +95,7 @@ class CloneTier(str, Enum):
 
 @dataclass(frozen=True)
 class CloneDecision:
-    """Why a filesystem got the rung it got -- reported by `ninja cache check`."""
+    """Why a filesystem got the rung it got -- reported by `stimela-ninja cache check`."""
 
     device: int
     mountpoint: str
@@ -109,7 +109,7 @@ _decisions_lock = threading.Lock()
 
 
 def decisions() -> list[CloneDecision]:
-    """Every probe decision made so far, for `ninja cache check`."""
+    """Every probe decision made so far, for `stimela-ninja cache check`."""
     with _decisions_lock:
         return sorted(_decisions.values(), key=lambda d: d.mountpoint)
 

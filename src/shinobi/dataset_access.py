@@ -519,7 +519,7 @@ def _resolve_known_access(
             # CREATE then removes the output. Refuse it before dispatch.
             raise DatasetAccessError(
                 f"scope {scope.name!r} CREATE dataset field {resolved_field!r} target {requested} is outside the workspace {namespace}; "
-                "a created dataset must lie inside the workspace, so use a workspace that contains the output (for `ninja run`, the directory it runs from)"
+                "a created dataset must lie inside the workspace, so use a workspace that contains the output (for `stimela-ninja run`, the directory it runs from)"
             )
         from shinobi._required_cache import existing_create_replay
 

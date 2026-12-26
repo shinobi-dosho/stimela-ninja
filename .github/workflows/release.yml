@@ -155,8 +155,9 @@ jobs:
           assert cabs.get("wsclean").name == "wsclean"
           print(f"wheel: {shinobi.__file__}; dosho: {dosho.__file__}")
           PY
-          "$RUNNER_TEMP/wheel-smoke/bin/ninja" cabs list > "$RUNNER_TEMP/ninja-cabs.txt"
-          grep -q dosho "$RUNNER_TEMP/ninja-cabs.txt"
+          test ! -e "$RUNNER_TEMP/wheel-smoke/bin/ninja"
+          "$RUNNER_TEMP/wheel-smoke/bin/stimela-ninja" cabs list > "$RUNNER_TEMP/stimela-ninja-cabs.txt"
+          grep -q dosho "$RUNNER_TEMP/stimela-ninja-cabs.txt"
 
   publish:
     name: Publish to PyPI

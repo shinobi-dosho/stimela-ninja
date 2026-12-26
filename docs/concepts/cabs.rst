@@ -277,21 +277,21 @@ with dynamic upstream schemas. See :doc:`loaders`.
 Inspecting a cab
 ----------------
 
-The ``ninja cab`` command dumps a loaded cab's resolved schema as JSON, which
+The ``stimela-ninja cab`` command dumps a loaded cab's resolved schema as JSON, which
 is handy for checking how a YAML definition was interpreted:
 
 .. code-block:: console
 
-    $ ninja cab cabs.yml wsclean
+    $ stimela-ninja cab cabs.yml wsclean
 
 To look a cab up by name across installed ``shinobi.cabs`` providers (e.g.
 `dosho <https://github.com/shinobi-dosho/dosho>`_) instead of pointing at
-a specific YAML file, use ``ninja cabs show``/``ninja cabs list``:
+a specific YAML file, use ``stimela-ninja cabs show``/``stimela-ninja cabs list``:
 
 .. code-block:: console
 
-    $ ninja cabs list
-    $ ninja cabs show wsclean
+    $ stimela-ninja cabs list
+    $ stimela-ninja cabs show wsclean
 
 
 Dosho definitions and runtime objects

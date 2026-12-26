@@ -1,11 +1,11 @@
-"""Launch a `ninja run` invocation detached on a remote host over SSH.
+"""Launch a `stimela-ninja run` invocation detached on a remote host over SSH.
 
 This is a *sibling* of `shinobi.offload.slurm` (see that module's
 docstring for the general "compile/hand-off, detach, poll by handle"
-shape): a `ninja run TARGET --remote user@host:/path` doesn't compile
+shape): a `stimela-ninja run TARGET --remote user@host:/path` doesn't compile
 anything -- it rsyncs the target file plus its cab dependencies to the
-remote host, launches a plain `ninja run` there detached, and writes back
-enough state for `ninja status` to poll it later. No cluster scheduler
+remote host, launches a plain `stimela-ninja run` there detached, and writes back
+enough state for `stimela-ninja status` to poll it later. No cluster scheduler
 involved, just SSH.
 
 Detaching over SSH without leaving a zombie session or losing the real
@@ -27,7 +27,7 @@ pid is a known-fiddly corner, so it's worth spelling out the mechanism
   background process still holds open.
 - The `(...); echo ... > <exit_file>` wrapping (inside the same
   backgrounded subshell) is what lets `status_ssh` report real
-  success/failure rather than just alive/dead. `ninja run TARGET
+  success/failure rather than just alive/dead. `stimela-ninja run TARGET
   --remote ...` never validates the target's inputs locally (see
   `cli.py`'s `run()` -- `--remote` deliberately skips `_resolve_target`,
   since the whole point is running on a host that may have dependencies
@@ -57,7 +57,7 @@ argument is a `Path(__file__).parent / "..." ` -style expression, and
 follows cult-cargo `_include:` chains from there. It cannot see
 dependencies read by arbitrary orchestration code (a `StepRef`/
 `@shinobi.step` function that opens some other local file itself) --
-`ninja run --remote`'s `--include` option is the escape hatch for those.
+`stimela-ninja run --remote`'s `--include` option is the escape hatch for those.
 """
 
 from __future__ import annotations
@@ -372,11 +372,11 @@ class RemoteHandle:
     pid: str
     log_file: str
     exit_file: str
-    # Unix time of the launch, recorded so `ninja runs` can show how long
+    # Unix time of the launch, recorded so `stimela-ninja runs` can show how long
     # a run has been going without inferring it from a filename or from
     # the handle file's mtime (both of which it still falls back to, for
     # handles written before this field existed). A float, not the whole
-    # seconds in the filename: `ninja logs <name>` picks the newest launch
+    # seconds in the filename: `stimela-ninja logs <name>` picks the newest launch
     # by this, and two launches in one second must not tie.
     launched_at: float = 0.0
     # Trailing and defaulted so an existing caller constructing one without
@@ -683,13 +683,13 @@ def _venv_activation(remote_path: str, resolved: str | None = None) -> str:
 
     The `else` matters as much as the ordering. `--venv` defaults to `use`,
     so a remote with no venv at all used to source nothing and say nothing,
-    leaving `ninja run` to resolve against whatever the login shell's PATH
+    leaving `stimela-ninja run` to resolve against whatever the login shell's PATH
     happened to hold -- a difference that shows up as a confusing failure much
     later, if at all.
 
     No parens anywhere: `source` inside a `(...)` subshell would change only
     that subshell's PATH, discarded the instant it exits and long before
-    `ninja run` sees it. `if`/`then`/`fi` does not fork, so it satisfies that
+    `stimela-ninja run` sees it. `if`/`then`/`fi` does not fork, so it satisfies that
     as readily as the chain it replaced.
     """
     first = ""
@@ -701,7 +701,7 @@ def _venv_activation(remote_path: str, resolved: str | None = None) -> str:
     # The path is allowed to contain ordinary filesystem punctuation, including
     # quotes and shell metacharacters. Quote the complete diagnostic as one
     # shell word rather than interpolating the path inside hand-written quotes.
-    not_found = f"ninja: no venv found under {remote_path} (tried {tried}) -- running against the login shell PATH"
+    not_found = f"stimela-ninja: no venv found under {remote_path} (tried {tried}) -- running against the login shell PATH"
     return f"{first}if [ -f venv/bin/activate ]; then . venv/bin/activate; elif [ -f .venv/bin/activate ]; then . .venv/bin/activate; else echo {shlex.quote(not_found)} >&2; fi; "
 
 
@@ -724,7 +724,7 @@ def launch_remote(
     env: dict[str, str] | None = None,
     launch_id: str | None = None,
 ) -> RemoteHandle:
-    """Launch `ninja run <remote_target> <argv...>` detached on
+    """Launch `stimela-ninja run <remote_target> <argv...>` detached on
     `remote.host`, under `remote.path`. See the module docstring for the
     detach mechanism. Returns a `RemoteHandle` for later `status_ssh`
     polling.
@@ -749,7 +749,7 @@ def launch_remote(
     whatever else was passed.
 
     `launcher` is the argv prefix the target is handed to; `None` defaults to
-    `["ninja", "run"]`, while an explicitly empty prefix is rejected. A
+    `["stimela-ninja", "run"]`, while an explicitly empty prefix is rejected. A
     downstream CLI that builds shinobi recipes of its own -- caracal, whose
     targets are pipeline YAML rather than
     `file.py:name` -- passes its own entry point here instead of
@@ -763,8 +763,8 @@ def launch_remote(
     its work, it must tear that work down on SIGTERM.
 
     The log and exit filenames follow the launcher's first element, so a
-    caracal run leaves `caracal-run-<ts>-<id8>.log` beside a `ninja run`'s
-    `ninja-run-<ts>-<id8>.log` rather than overwriting it. `RemoteHandle`
+    caracal run leaves `caracal-run-<ts>-<id8>.log` beside a `stimela-ninja run`'s
+    `stimela-ninja-run-<ts>-<id8>.log` rather than overwriting it. `RemoteHandle`
     carries both names, so `status_ssh` needs no convention of its own.
 
     `launch_id` is the UUID of this hand-off (`tracking.new_launch_id`);
@@ -789,7 +789,7 @@ def launch_remote(
     if deprecation:
         warnings.warn(deprecation, DeprecationWarning, stacklevel=2)
 
-    launcher = ["ninja", "run"] if launcher is None else list(launcher)
+    launcher = ["stimela-ninja", "run"] if launcher is None else list(launcher)
     if not launcher or not isinstance(launcher[0], str) or not launcher[0].strip():
         raise ValueError("launcher must be a non-empty argv prefix")
 
@@ -818,6 +818,14 @@ def launch_remote(
             raise ValueError(f"{name!r} is not a valid environment variable name -- it is emitted into an `export`, so anything else would be shell syntax rather than a setting")
         env_snippet += f"export {name}={shlex.quote(value)}; "
 
+    missing_launcher = f"launcher {launcher[0]!r} not found in remote environment"
+    preflight = (
+        f"(cd {shlex.quote(remote.path)} || exit 1; "
+        f"{venv_snippet}{env_snippet}"
+        f"type -P -- {shlex.quote(launcher[0])} >/dev/null 2>&1 || "
+        f"{{ printf '%s\\n' {shlex.quote(missing_launcher)} >&2; exit 127; }}) >/dev/null || exit $?; "
+    )
+
     inner = f"cd {shlex.quote(remote.path)}; {venv_snippet}{env_snippet}exec -- {shlex.join(launcher)} {shlex.quote(remote_target)} {shlex.join(argv)}"
     # The listener before the trap: `cancel_command` takes the trap as the sign
     # that the pipe is there. The launcher must not inherit the pipe, or
@@ -828,7 +836,7 @@ def launch_remote(
     )
     # POSIX mode before bash 5.1 has no `>(...)`, and the wrapper would not even
     # parse. `env` execs bash, so the pid and argv are what they were.
-    remote_cmd = f"setsid env -u POSIXLY_CORRECT bash -c {shlex.quote(wrapped)} </dev/null >{shlex.quote(log_path)} 2>&1 & echo $!"
+    remote_cmd = f"{preflight}setsid env -u POSIXLY_CORRECT bash -c {shlex.quote(wrapped)} </dev/null >{shlex.quote(log_path)} 2>&1 & echo $!"
 
     proc = _ssh(remote.host, remote_cmd)
     if proc.returncode != 0:
@@ -855,8 +863,8 @@ def status_ssh(handle: dict[str, Any]) -> str:
     round-trip -- no persistent process, same contract as `status_slurm`.
 
     The probe itself lives in `offload.tracking`, which needs the state as
-    a value rather than a sentence (`ninja runs` aligns a column on it,
-    `ninja logs --follow` waits for it to stop being RUNNING). This stays
+    a value rather than a sentence (`stimela-ninja runs` aligns a column on it,
+    `stimela-ninja logs --follow` waits for it to stop being RUNNING). This stays
     the one-line rendering it has always been, pointing at the log where
     there is something to go and read.
     """
@@ -963,7 +971,7 @@ def cancel_ssh(handle: dict[str, Any], *, launch_id: str, wait: int = 30) -> Can
     the call reports again.
 
     Only the launcher is signalled, so it must tear its own work down on
-    SIGTERM, as `ninja run` does; a launcher that does not leaves the tools it
+    SIGTERM, as `stimela-ninja run` does; a launcher that does not leaves the tools it
     started in sessions of their own running. A downstream CLI that keeps its
     own handles may call this directly.
 
@@ -988,7 +996,7 @@ def cancel_ssh(handle: dict[str, Any], *, launch_id: str, wait: int = 30) -> Can
     if version == 0:
         raise BackendError("this run was launched without support for being cancelled, so its process cannot be verified; stop it on the host yourself. Nothing was signalled")
     if version != WRAPPER_VERSION:
-        raise BackendError(f"this run was launched by a newer ninja (wrapper version {version}); cancel it with that version. Nothing was signalled")
+        raise BackendError(f"this run was launched by a newer stimela-ninja (wrapper version {version}); cancel it with that version. Nothing was signalled")
     host, path, pid, exit_file = (handle.get(key) for key in ("host", "path", "pid", "exit_file"))
     # `fullmatch`, because `$` would accept a trailing newline.
     if not isinstance(host, str) or not _SAFE_HOST.fullmatch(host):
@@ -1003,7 +1011,7 @@ def cancel_ssh(handle: dict[str, Any], *, launch_id: str, wait: int = 30) -> Can
         raise malformed("exit_file", "a plain file name")
 
     exit_path = f"{path.rstrip('/')}/{exit_file}"
-    unknown = "the run may or may not have been signalled; `ninja status` shows what became of it"
+    unknown = "the run may or may not have been signalled; `stimela-ninja status` shows what became of it"
     try:
         proc = _ssh(host, cancel_command(pid, launch_id, exit_path, wait))
     except UnicodeDecodeError:

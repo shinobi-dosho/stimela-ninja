@@ -490,18 +490,18 @@ fresh shared workspace with the source checkout and worker Python visible:
 ```sh
 export SHINOBI_OWNERSHIP_REGISTRY=/data/workspace-owners.json
 export PYTHONPATH=/data/source/tests/slurm_physical:/data/source/src
-/data/env/bin/ninja run mixed_workflow:recipe --dryrun
-/data/env/bin/ninja compile mixed_workflow:recipe --workdir "$PWD" \
+/data/env/bin/stimela-ninja run mixed_workflow:recipe --dryrun
+/data/env/bin/stimela-ninja compile mixed_workflow:recipe --workdir "$PWD" \
   --code-root /data/source/tests/slurm_physical
-/data/env/bin/ninja compile mixed_workflow:recipe --submit --workdir "$PWD" \
+/data/env/bin/stimela-ninja compile mixed_workflow:recipe --submit --workdir "$PWD" \
   --code-root /data/source/tests/slurm_physical --worker-python /data/env/bin/python
-/data/env/bin/ninja runs
-/data/env/bin/ninja status .shinobi/<submission-uuid>/handle.json
-/data/env/bin/ninja logs <submission-uuid>
+/data/env/bin/stimela-ninja runs
+/data/env/bin/stimela-ninja status .shinobi/<submission-uuid>/handle.json
+/data/env/bin/stimela-ninja logs <submission-uuid>
 ```
 
 `report.json` must contain `{"values": [[1, 2], [1, 2]]}` despite reversed
-slice completion. Rerun locally with `ninja run mixed_workflow:recipe` to
+slice completion. Rerun locally with `stimela-ninja run mixed_workflow:recipe` to
 verify the same canonical leaf cache and strict CREATE lineage are reusable.
 The published submission contains per-invocation logs, terminal records and
 `results/<attempt-uuid>/manifest.json`. Select the current manifest with

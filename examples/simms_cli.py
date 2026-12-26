@@ -1,11 +1,11 @@
 """Show CLI choices and short options from vendored simms YAML cabs.
 
-Inspect the options with ``ninja run examples/simms_cli.py:skysim --help``
-or ``ninja run examples/simms_cli.py:telsim --help``. A dry run shows the
+Inspect the options with ``stimela-ninja run examples/simms_cli.py:skysim --help``
+or ``stimela-ninja run examples/simms_cli.py:telsim --help``. A dry run shows the
 argv without requiring simms::
 
-    ninja run examples/simms_cli.py:telsim --dryrun --ms sim.ms -tel meerkat -nc 16
-    ninja run examples/simms_cli.py:skysim --dryrun --ms sim.ms -as examples/input-dir/testsky.txt -fsi linear --mode add
+    stimela-ninja run examples/simms_cli.py:telsim --dryrun --ms sim.ms -tel meerkat -nc 16
+    stimela-ninja run examples/simms_cli.py:skysim --dryrun --ms sim.ms -as examples/input-dir/testsky.txt -fsi linear --mode add
 """
 
 from __future__ import annotations

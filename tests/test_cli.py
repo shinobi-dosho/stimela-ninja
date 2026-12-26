@@ -164,7 +164,7 @@ def test_worker_submit_prints_how_to_track_the_submission(monkeypatch, tmp_path)
     result = CliRunner().invoke(main, args)
     assert result.exit_code == 0, result.output
     assert f"handle: {submission / 'handle.json'}" in result.output
-    assert f"track: ninja status wf:5555eeee --workdir {tmp_path.resolve()}" in result.output
+    assert f"track: stimela-ninja status wf:5555eeee --workdir {tmp_path.resolve()}" in result.output
 
 
 def test_run_stepref_target():
@@ -655,8 +655,8 @@ def test_run_remote_twice_keeps_both_handles(monkeypatch, tmp_path):
         assert data["launch_id"][:8] in data["log_file"]
         assert str(path) in result.output
         assert data["wrapper_version"] == 1
-        assert f"ninja logs {data['launch_id'][:8]} --follow" in result.output
-        assert f"stop:   ninja cancel {data['launch_id'][:8]}" in result.output
+        assert f"stimela-ninja logs {data['launch_id'][:8]} --follow" in result.output
+        assert f"stop:   stimela-ninja cancel {data['launch_id'][:8]}" in result.output
 
 
 def test_compile_submit_writes_a_unique_handle_and_per_launch_logs(monkeypatch, tmp_path):
@@ -704,7 +704,7 @@ def test_run_remote_names_the_running_job_when_its_handle_cannot_be_written(monk
     monkeypatch.setattr("shinobi.offload.tracking.publish_handle", _refuse_handle)
     result, _ = _remote_launch_cmd(monkeypatch, tmp_path, ["run", f"{FIXTURES_ABS}:greet", "--remote", "user@host:/path", "--text", "hi"])
     assert result.exit_code == 1
-    assert "launched on user@host (detached, pid=12345, log /path/ninja-run-" in result.output
+    assert "launched on user@host (detached, pid=12345, log /path/stimela-ninja-run-" in result.output
     assert "could not write its handle" in result.output
     assert "No space left on device" in result.output
     assert "Traceback" not in result.output
@@ -815,7 +815,7 @@ def test_compile_preview_keeps_the_recipe_log_dir(tmp_path):
 
 def test_run_remote_forwards_provenance_sandbox_and_quiet(monkeypatch, tmp_path):
     """These three mean the same thing remotely as locally, so they have to
-    reach the remote `ninja run` -- they used to be swallowed by click's
+    reach the remote `stimela-ninja run` -- they used to be swallowed by click's
     typed parameters and never forwarded (issue #88).
     """
     result, remote_cmd = _remote_launch_cmd(
@@ -896,7 +896,7 @@ def test_run_remote_forwards_explicit_group_options_before_run(monkeypatch, tmp_
         ],
     )
     assert result.exit_code == 0, result.output
-    assert "ninja --backend apptainer --log-file remote.log --log-dir logs --log-level DEBUG run" in remote_cmd
+    assert "stimela-ninja --backend apptainer --log-file remote.log --log-dir logs --log-level DEBUG run" in remote_cmd
     assert remote_cmd.index("--backend") < remote_cmd.index(" run ") < remote_cmd.index("--text")
 
 
@@ -1219,3 +1219,19 @@ def test_run_writes_a_manifest_when_only_the_manifest_is_configured(tmp_path, mo
     result = CliRunner().invoke(main, ["run", f"{FIXTURES}:greet", *flags, "--text", "hi"])
     assert result.exit_code == 0, result.output
     assert len(list(tmp_path.glob("*.run.json"))) == manifests
+
+
+def test_cli_entrypoint_is_stimela_ninja_without_ninja_alias():
+    import tomllib
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    scripts = tomllib.loads(pyproject.read_text())["project"]["scripts"]
+    assert scripts == {"stimela-ninja": "shinobi.cli:main"}
+    assert "ninja" not in scripts
+
+
+def test_cli_help_reports_stimela_ninja_prog_name():
+    result = CliRunner().invoke(main, ["--help"])
+    assert result.exit_code == 0, result.output
+    assert "Usage: stimela-ninja [OPTIONS] COMMAND [ARGS]..." in result.output
+    assert "stimela-ninja -- the shinobi (Stimela Ninja) CLI." in result.output

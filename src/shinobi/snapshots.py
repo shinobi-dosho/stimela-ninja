@@ -1156,7 +1156,7 @@ class SnapshotGuard:
                 self._refuse(
                     plan,
                     "its root metadata changed since the journal last recorded it, so a write outside this pipeline may postdate every recorded state; "
-                    "inspect it, then 'ninja cache invalidate' the chain to start from the current contents",
+                    "inspect it, then 'stimela-ninja cache invalidate' the chain to start from the current contents",
                 )
             # An interrupted or reconciled chain is already known not to hold
             # its head, and the forced restore below replaces the tree
@@ -1171,7 +1171,7 @@ class SnapshotGuard:
                 self._refuse(
                     plan,
                     f"its table files changed since the journal recorded head state {chain.head}, so a write outside this pipeline "
-                    "postdates every recorded state; inspect it, then 'ninja cache invalidate' the chain to start from the current contents",
+                    "postdates every recorded state; inspect it, then 'stimela-ninja cache invalidate' the chain to start from the current contents",
                 )
         if chain is not None:
             plan.pre_run_head = chain.head
@@ -1266,7 +1266,7 @@ class SnapshotGuard:
         # Whether a state can be restored is a fact about the snapshot
         # directory, not about what the journal remembers recording. The two
         # come apart whenever something removed a snapshot behind the
-        # journal's back -- eviction, a partial `ninja clean`, a user with
+        # journal's back -- eviction, a partial `stimela-ninja clean`, a user with
         # rm -rf -- and trusting the journal there turns a recoverable
         # "warn and proceed" into a crash mid-restore.
         if not self.journal.snapshot_dir(plan.required).exists():
@@ -1873,7 +1873,7 @@ def required_predecessor(journal, step_path, derived_read):
         raise DatasetLifecycleUnavailableError(f"auxiliary file {path} has unresolved or untrusted history; inspect and reconcile it first")
     head = chain.generation(chain.head)
     if head is None or head.identity_profile != "regular-file/v1" or head.content_fingerprint != identity.fingerprint:
-        raise DatasetLifecycleUnavailableError(f"auxiliary file {path} changed outside this pipeline; inspect it, then 'ninja cache invalidate' before rerunning")
+        raise DatasetLifecycleUnavailableError(f"auxiliary file {path} changed outside this pipeline; inspect it, then 'stimela-ninja cache invalidate' before rerunning")
     selected = chain.consumed.get(f"{step_path}::{address.field}", chain.head)
     generation = chain.generation(selected)
     if generation is None or generation.identity_profile != "regular-file/v1" or chain.taint_blocks(selected):
@@ -1966,7 +1966,7 @@ class RunPresence:
     marker set makes the next restore *force* a rollback (branch 1), so
     crash recovery still happens through the normal path. What is deferred
     is only the tidying -- quarantined trees stay on disk, where
-    `ninja cache check` reports them.
+    `stimela-ninja cache check` reports them.
 
     Making concurrent runs actually *work*, rather than merely not corrupt
     each other, needs a path-scoped lock held across the mutating window and
@@ -2243,7 +2243,7 @@ def reconcile(cache_dir: str, manifest, *, paths: set[Path] | None = None, exact
     complete read/replace/journal-update sequence, so two finalizers cannot
     act on the same marker and trash path concurrently.
 
-    Returns a human-readable line per decision, for `ninja cache check`.
+    Returns a human-readable line per decision, for `stimela-ninja cache check`.
     """
     journal = get_journal(cache_dir)
     with SharedFileLock(journal.root / "recovery"):
@@ -2583,7 +2583,7 @@ def orphan_trash(cache_dir: str) -> list[Path]:
     Never swapped back automatically: without its marker there is nothing
     to say what a quarantined tree was quarantined *for*, and reinstating it
     blindly is as likely to revert good work as to recover from a crash.
-    Reported here, removed by `ninja clean --force`.
+    Reported here, removed by `stimela-ninja clean --force`.
     """
     journal = get_journal(cache_dir)
     chains = journal.all_chains().values()
@@ -2796,7 +2796,7 @@ def invalidate(cache_dir: str, step_path: str, manifest) -> list[str]:
 
 
 def check(cache_dir: str, manifest) -> dict[str, list[str]]:
-    """Everything `ninja cache check` reports, gathered in one pass.
+    """Everything `stimela-ninja cache check` reports, gathered in one pass.
 
     The point of reporting the capability-ladder decisions alongside the
     chain state is that when the space arithmetic looks wrong on some future

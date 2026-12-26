@@ -256,7 +256,7 @@ def namespace_backend_capability(backend: str, *, mutation: bool) -> DatasetBack
     The blocking Slurm backend deliberately remains unavailable: it has no
     validated submit-host-to-executor namespace mapping and does not run
     observation and recovery at the execution authority. ``remote`` is a
-    launch surface, not a local backend; the remote ``ninja run`` must make
+    launch surface, not a local backend; the remote ``stimela-ninja run`` must make
     its own decision.
     """
 
@@ -313,10 +313,10 @@ def namespace_backend_capability(backend: str, *, mutation: bool) -> DatasetBack
             lifecycle=lifecycle,
             status=DatasetBackendStatus.TESTED,
             namespace_mode=DatasetNamespaceMode.REMOTE_DELEGATED,
-            execution_location="remote ninja process",
+            execution_location="remote stimela-ninja process",
             inspection_location="remote lifecycle controller",
             recovery_location="remote lifecycle controller",
-            reason="the launcher makes no local dataset claim; the remote ninja process replans paths and applies the capability of its selected backend in the remote namespace",
+            reason="the launcher makes no local dataset claim; the remote stimela-ninja process replans paths and applies the capability of its selected backend in the remote namespace",
         )
     return DatasetBackendCapability(
         backend=backend,
@@ -402,7 +402,7 @@ def plan_dataset_backend(
     namespace = workspace.resolve()
     if capability.namespace_mode is DatasetNamespaceMode.REMOTE_DELEGATED:
         raise DatasetLifecycleUnavailableError(
-            "contained MSv2 execution refused: 'remote' is a CLI launch surface, not a local step backend; the remote ninja process must select and prove its own backend"
+            "contained MSv2 execution refused: 'remote' is a CLI launch surface, not a local step backend; the remote stimela-ninja process must select and prove its own backend"
         )
     if capability.namespace_mode is not DatasetNamespaceMode.IDENTITY_BIND:
         return DatasetBackendPlan(capability=capability, storage_namespace=namespace)

@@ -35,7 +35,7 @@ these are non-`"binary"` flavours.
 
 ### Recipes execute trusted Python
 
-**A Shinobi recipe is a Python file. `ninja run file.py:target` imports and
+**A Shinobi recipe is a Python file. `stimela-ninja run file.py:target` imports and
 executes it with your privileges**, before any cab is dispatched or any sandbox
 exists. Recipe builders use Python to select steps and declare their wiring.
 
@@ -74,7 +74,7 @@ refusal earlier, through `shinobi.policies.require_executable_flavour()`,
 before it clears stale outputs, creates a sandbox or touches the backend.
 `require_executable_steps()` applies it to every step of a recipe that runs
 its cab directly, before the first step starts and during
-`ninja run --dryrun`, so a recipe hitting an unsupported-flavour cab is
+`stimela-ninja run --dryrun`, so a recipe hitting an unsupported-flavour cab is
 reported clearly rather than silently mishandled.
 
 If proper support for a code-carrying flavour is ever added: don't
@@ -166,7 +166,7 @@ recipe gets the same guarantee as a locally-run one.
 ### Cancel never signals on a handle's word
 
 A `--remote` launch handle is a file on storage other people may be able to
-write, so `ninja cancel` treats its process id as a claim to check, never as
+write, so `stimela-ninja cancel` treats its process id as a claim to check, never as
 something to signal. The fields that reach the remote command are validated
 first: the host is a plain `[user@]hostname`, the pid a decimal integer from 2
 (`kill -- -1` would signal everything the user runs), and the exit file a bare

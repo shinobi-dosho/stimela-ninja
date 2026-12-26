@@ -642,7 +642,7 @@ def test_a_container_that_may_still_run_keeps_the_claim_until_it_is_released_by_
         assert worker.main(["finalize", "--submission", str(directory)]) == 1
         assert not (directory / "finalization.json").exists() and _records(directory) == before
         assert _owned(plan)
-        release = f"ninja workspace release --workdir {plan.ownership_workspace} --workflow-id {plan.workflow_id} --force"
+        release = f"stimela-ninja workspace release --workdir {plan.ownership_workspace} --workflow-id {plan.workflow_id} --force"
         assert "step(s) write were interrupted, and their container may still be running on the node that ran them" in caplog.text
         assert f"run `{release}`" in caplog.text
 
