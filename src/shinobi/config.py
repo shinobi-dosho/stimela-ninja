@@ -9,9 +9,10 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, ClassVar, Literal, NamedTuple
+import warnings
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 from shinobi.resources import ResourceBudget
@@ -132,12 +133,6 @@ class CacheConfig(BaseModel):
     # because turning it on changes every boundary-input key, so the first
     # run after enabling recomputes that whole layer.
     content_sample: bool = False
-
-
-class StateConfig(BaseModel):
-    """Explicit reusable dataset state storage, independent of step caching."""
-
-    dir: str = ".shinobi/states"
 
 
 class LogConfig(BaseModel):
@@ -295,9 +290,16 @@ class AppConfig(BaseSettings):
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
     log: LogConfig = Field(default_factory=LogConfig)
     cache: CacheConfig = Field(default_factory=CacheConfig)
-    state: StateConfig = Field(default_factory=StateConfig)
     provenance: ProvenanceConfig = Field(default_factory=ProvenanceConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_state_section(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "state" in value:
+            warnings.warn("AppConfig.state is ignored: reusable dataset state storage is deferred from v1.0", UserWarning, stacklevel=2)
+            return {k: v for k, v in value.items() if k != "state"}
+        return value
 
     @classmethod
     def settings_customise_sources(

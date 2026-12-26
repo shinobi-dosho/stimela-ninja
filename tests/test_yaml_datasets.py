@@ -385,10 +385,13 @@ def test_casatab_subtable_root_field_cannot_bypass_dispatch(tmp_path, outputs):
 
 
 def test_loaded_real_ms_reader_commits(tmp_path, monkeypatch):
-    from tests._state_ms import make_state_ms
+    tables = pytest.importorskip("casacore.tables")
+    np = pytest.importorskip("numpy")
+    from tests._dataset_fixtures import ROWS, make_ms
 
-    pytest.importorskip("casacore.tables")
-    root = make_state_ms(tmp_path / "obs.ms")
+    root = make_ms(tmp_path / "obs.ms")
+    with tables.table(str(root), readonly=False, ack=False) as table:
+        table.putcol("DATA", np.zeros((table.nrows(), 1, 1), dtype=np.complex64))
     monkeypatch.setenv("SHINOBI_OWNERSHIP_REGISTRY", str(tmp_path / "registry.json"))
     monkeypatch.chdir(tmp_path)
     loaded = load_cab(
@@ -396,7 +399,7 @@ def test_loaded_real_ms_reader_commits(tmp_path, monkeypatch):
         inputs={
             "script": {
                 "dtype": "str",
-                "default": "import sys; from casacore.tables import table; t=table(sys.argv[1],readonly=True,ack=False); assert t.getcol('DATA').shape[0] == 6; t.close()",
+                "default": f"import sys; from casacore.tables import table; t=table(sys.argv[1],readonly=True,ack=False); assert t.getcol('DATA').shape[0] == {ROWS}; t.close()",
                 "policies": {"positional_head": True},
             },
             "ms": {"dtype": "MSv2", "required": True, "policies": {"positional": True}},

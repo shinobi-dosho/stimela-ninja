@@ -76,12 +76,11 @@ bindings and validate inert framework declarations.
 - `Mutability.IMMUTABLE` protects Python objects, not files. Filesystem access
   comes from `writable`, declared outputs, `write_path` and dataset-access
   declarations.
-- The skip cache, mutation snapshots, reusable dataset states, ownership and
-  worker attempt records are distinct systems with distinct identities. Read
-  `docs/concepts/provenance.rst`, `docs/concepts/states.rst` and
-  `docs/offloading.rst` before changing how they interact. Never collapse an
-  observed state, cache key, snapshot name, logical state ID or attempt ID
-  because two currently hold related hashes.
+- The skip cache, mutation snapshots, ownership and worker attempt records are
+  distinct systems with distinct identities. Read `docs/concepts/provenance.rst`
+  and `docs/offloading.rst` before changing how they interact. Never collapse an
+  observed state, cache key, snapshot name or attempt ID because two currently
+  hold related hashes.
 - Keep no-replace publication, durable liveness evidence and exact-path
   recovery. Don't replace them with age tests, broad globs or PID guesses.
 

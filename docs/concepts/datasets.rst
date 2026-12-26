@@ -1,9 +1,6 @@
 CASA and MeasurementSet declarations
 ====================================
 
-Explicit reusable MSv4/Zarr export and fresh native reconstruction are
-documented in :doc:`states`. Stored IDs are not recipe dataset inputs in v1.
-
 ``CasaTab``, ``MSv2`` and ``MSv4`` are explicit, versioned annotations
 for dataset paths:
 
@@ -309,7 +306,7 @@ Recovery requires explicit authority over every frozen participant path.
 A scalar writer or a changed list containing only part of a pending group is
 refused before any member changes. No marker clears until every restore has
 verified: if a later restore fails, even successfully restored earlier roots
-remain fenced against readers and reusable-state export. Reconciliation does
+remain fenced against readers. Reconciliation does
 not expand the caller's paths. Ordinary unqualified Tier 1 recovery refuses a
 strict group. Atomic visibility applies to cooperating Shinobi consumers;
 physical filesystem restores are sequential, and external readers are outside
@@ -453,8 +450,8 @@ MAIN ``write``, never on ``read``, ``create`` or a subtable access. Each list
 element uses its own restored closure. It adds a versioned cache-key component
 containing the complete scope access declarations only when true; false is
 omitted from serialization and nongrant cache keys.
-Structural signatures, member fingerprints, snapshots and logical state
-identities retain their existing coverage and meaning.
+Structural signatures, member fingerprints and mutation snapshots
+retain their existing coverage and meaning.
 
 For a tool that writes MAIN visibility columns while refreshing existing
 subtable headers:
