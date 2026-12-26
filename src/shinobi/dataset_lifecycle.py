@@ -1467,7 +1467,7 @@ def overwrite_created_datasets(
     than remove something that is not the product. An interrupted strict
     mutation on the target is reconciled first, and the target's journal
     history is dropped because it describes a dataset that no longer
-    exists; its snapshots stay on disk for ``ninja cache evict``.
+    exists; its snapshots stay on disk for ``stimela-ninja cache evict``.
     """
 
     import os

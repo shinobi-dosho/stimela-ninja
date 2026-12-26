@@ -1,6 +1,6 @@
 """Compare dirty images and PSFs from the same simulated noise.
 
-settings.yaml supplies the settings; each scalar one is also a `ninja run`
+settings.yaml supplies the settings; each scalar one is also a `stimela-ninja run`
 option that overrides the file. Python loops declare the experiment; Shinobi schedules
 its simulations, imaging jobs and measurements.
 

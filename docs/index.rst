@@ -34,7 +34,7 @@ Names you will see
 
 * **Stimela Ninja** is the project; install it as ``stimela-ninja``.
 * **Shinobi** is its Python package: ``from shinobi import Recipe``.
-* **ninja** is the command you use in a terminal.
+* **stimela-ninja** is the command you use in a terminal.
 
 Stimela Ninja builds on `Stimela classic
 <https://github.com/ratt-ru/Stimela-classic>`_. If you already use Stimela 2
@@ -67,7 +67,7 @@ or CARACal, start with :doc:`migration`.
 
 .. toctree::
    :maxdepth: 2
-   :caption: Using ninja
+   :caption: Using stimela-ninja
 
    cli
    offloading

@@ -1,4 +1,4 @@
-"""Static execution-graph *renderer* for `ninja run --dryrun`.
+"""Static execution-graph *renderer* for `stimela-ninja run --dryrun`.
 
 Recipes are declared DAGs: a `Recipe`'s `steps` list plus
 its wiring already *is* the graph. The graph itself -- nodes, true

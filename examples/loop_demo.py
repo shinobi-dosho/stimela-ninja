@@ -1,7 +1,7 @@
 """Show a bounded ``Recipe.add_loop`` using shell commands.
 
 Each cycle appends a line; a sentinel ends work after three cycles. Inspect
-all five declared cycles with ``ninja run examples/loop_demo.py:pipeline --dryrun``.
+all five declared cycles with ``stimela-ninja run examples/loop_demo.py:pipeline --dryrun``.
 """
 
 from pathlib import Path

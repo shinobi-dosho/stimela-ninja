@@ -953,8 +953,8 @@ class Scope(BaseModel):
     @field_serializer("inputs_model", "outputs_model")
     def _serialize_param_model(self, model: type[BaseModel]) -> dict[str, Any]:
         """`inputs_model`/`outputs_model` are pydantic model *classes*, not
-        instances -- not JSON-serializable by default (used by `ninja cab`/
-        `ninja cabs show`'s `model_dump_json()`). Dump each field's
+        instances -- not JSON-serializable by default (used by `stimela-ninja cab`/
+        `stimela-ninja cabs show`'s `model_dump_json()`). Dump each field's
         annotation/required-ness/default as a plain dict instead of the
         class object itself.
         """
@@ -981,7 +981,7 @@ class Scope(BaseModel):
 
         `overwrite_steps` names steps whose existing strict MSv2 CREATE
         targets are deleted first, invalidating the cache downstream (the
-        Python spelling of ``ninja run --overwrite``).
+        Python spelling of ``stimela-ninja run --overwrite``).
         """
         from shinobi.steps.dispatch import _dispatch
 
@@ -1302,7 +1302,7 @@ class StepRef(BaseModel):
     @field_serializer("func")
     def _serialize_func(self, func: Callable | None) -> str | None:
         """`func` is a live Python callable (e.g. a `@shinobi.pystep`'s
-        adapter), not JSON-serializable by default -- used by `ninja cabs
+        adapter), not JSON-serializable by default -- used by `stimela-ninja cabs
         show` on a pystep-backed provider entry. Dump its `__name__`
         instead of the callable itself, same reasoning as `Scope`'s own
         `inputs_model`/`outputs_model` field_serializer.

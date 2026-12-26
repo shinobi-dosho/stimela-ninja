@@ -1,7 +1,7 @@
 """A two-step Recipe wiring an image into a FITS mask.
 
-Inspect a single cab:   ninja run examples/simple_selfcal.py:wsclean --help
-Dry-run the recipe:     ninja run examples/simple_selfcal.py:selfcal --dryrun
+Inspect a single cab:   stimela-ninja run examples/simple_selfcal.py:wsclean --help
+Dry-run the recipe:     stimela-ninja run examples/simple_selfcal.py:selfcal --dryrun
 """
 
 from __future__ import annotations

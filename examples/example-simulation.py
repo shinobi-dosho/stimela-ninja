@@ -1,6 +1,6 @@
 """Simulate an MS, solve gains with QuartiCal, then image three weightings.
 
-Run with ``ninja run examples/example-simulation.py:recipe --dryrun``.
+Run with ``stimela-ninja run examples/example-simulation.py:recipe --dryrun``.
 Native simms steps require simms installed for a real run.
 """
 

@@ -1,6 +1,6 @@
-"""Finding, querying and following the runs `ninja` has offloaded.
+"""Finding, querying and following the runs `stimela-ninja` has offloaded.
 
-`ninja status HANDLE` answers one question about one handle you already
+`stimela-ninja status HANDLE` answers one question about one handle you already
 know the path of. That is the whole of run tracking today, which is thin
 for a tool whose runs last hours: a `--remote` launch prints a handle
 path and an `ssh host tail -f ...` line, and from then on keeping track
@@ -14,7 +14,7 @@ became of its run (`probe`), and streams a running one's log locally
 mixed and worker submissions). Presentation lives in the CLI; nothing here
 imports `rich` or `click`.
 
-Each `ninja run --remote` and `ninja compile --submit` writes a new
+Each `stimela-ninja run --remote` and `stimela-ninja compile --submit` writes a new
 version-2 handle at `.shinobi/<launch_id>/handle.json`, published
 no-replace, so relaunching a target never overwrites the handle of a run
 that may still be going. The launch id is a UUID4 minted per hand-off.
@@ -43,7 +43,7 @@ run itself, but it does not rewrite the handle either.
 The contract `shinobi.offload` established for status holds throughout:
 state is reconstructed *fresh* on every call, from the handle plus one
 round trip to the engine. No daemon, no local state file that can
-disagree with the cluster, nothing to leave running. A `ninja runs` on a
+disagree with the cluster, nothing to leave running. A `stimela-ninja runs` on a
 laptop that has been asleep for two days is as accurate as one issued a
 second after launch.
 """
@@ -70,13 +70,13 @@ from shinobi.backends.slurm_script import SLURM_ACTIVE_STATES, SLURM_FAILED_STAT
 from shinobi.exceptions import BackendError
 from shinobi.storage import open_regular_file, publish_new_file, read_regular_file
 
-# The timestamp `launch_remote` embeds in `ninja-run-<ts>[-<id8>].log`, for
+# The timestamp `launch_remote` embeds in `stimela-ninja-run-<ts>[-<id8>].log` (and legacy `ninja-run-...`), for
 # handles written before `launched_at` was recorded as a field of its own.
 _LOG_TS = re.compile(r"-run-(\d+)(?:-[0-9a-f]{8})?\.log\Z")
 
 # Version 2 handles carry `schema_version`, `launch_id`, `name` and
 # `launched_at` beside each engine's own fields, which are unchanged so an
-# older `ninja status <path>` still reads them.
+# older `stimela-ninja status <path>` still reads them.
 HANDLE_SCHEMA_VERSION = 2
 # The largest handle file that will be read. A handle holds a few strings and
 # at most one short `step: job id` entry per step, so this leaves room for tens
@@ -132,7 +132,7 @@ class RunState:
         return self.state == FINISHED and self.exit_code not in (0, None)
 
     def describe(self) -> str:
-        """One-line rendering, matching what `ninja status` has always
+        """One-line rendering, matching what `stimela-ninja status` has always
         printed for an ssh handle so the existing command's output does
         not shift under anyone parsing it.
         """
@@ -154,7 +154,7 @@ class CancelResult:
             no exit status within the wait. The run signals itself on that
             request, so `REQUESTED` does not say that it already has.
         exit_code: The recorded exit status; `None` for `REQUESTED`.
-            `STOPPED` alone does not mean an orderly stop: `ninja run` exits
+            `STOPPED` alone does not mean an orderly stop: `stimela-ninja run` exits
             130 when interrupted and 1 when a step could not be stopped.
     """
 
@@ -233,7 +233,7 @@ class Launch:
 def new_launch_id() -> str:
     """Mint the id of one hand-off: a fresh UUID4 in canonical form.
 
-    Minted per `ninja run --remote` or `ninja compile --submit`, never
+    Minted per `stimela-ninja run --remote` or `stimela-ninja compile --submit`, never
     derived from anything else and never reused as a run id, attempt id,
     workflow id or job id.
     """
@@ -280,7 +280,7 @@ def publish_handle(base: Path | str, handle: Mapping[str, Any]) -> Path:
     overwritten, and a clash raises `FileExistsError`. Only the directories
     this call creates and the handle's own directory are synced, never the
     ancestors of `base`. A launch directory that already exists is not
-    re-synced: a caller that creates it first (as `ninja compile --submit`
+    re-synced: a caller that creates it first (as `stimela-ninja compile --submit`
     does, for its job logs) must create it with `storage.ensure_directory`.
     On a filesystem without hard links the handle is created exclusively
     instead. An `OSError` raised after the link (a
@@ -392,8 +392,8 @@ def discover(base: Path | str | None = None) -> list[Launch]:
     """Every launch handle under `base`, oldest first.
 
     Handles live at `.shinobi/<launch_id>/handle.json` -- the layout
-    `ninja run --remote` and `ninja compile --submit` write and
-    `ninja clean --launches` removes -- beside older handles at
+    `stimela-ninja run --remote` and `stimela-ninja compile --submit` write and
+    `stimela-ninja clean --launches` removes -- beside older handles at
     `.shinobi/<name>/handle.json` and mixed and worker submissions'
     pointers at `.shinobi/<workflow_id>/handle.json` (see `_launch_from`
     and `pointer_path`). Each launch has a name an operator can type; a
@@ -409,7 +409,7 @@ def discover(base: Path | str | None = None) -> list[Launch]:
     A handle that will not parse is skipped rather than fatal: one
     truncated file (a launch interrupted mid-write) must not take down the
     listing of every other run. So is one that is not a regular file or is
-    a symlink: `ninja` only ever publishes regular files there, and nobody
+    a symlink: `stimela-ninja` only ever publishes regular files there, and nobody
     chose this path by hand.
     """
     root = Path(base) if base is not None else Path.cwd()
@@ -511,8 +511,8 @@ def _match_ids(ref: str, launches: list[Launch], ids) -> Launch | None:
 
 
 def find(name_or_path: str, base: Path | str | None = None, *, unique: bool = False) -> Launch:
-    """Resolve one launch from a run reference, so `ninja runs`,
-    `ninja status` and `ninja logs` accept each other's output.
+    """Resolve one launch from a run reference, so `stimela-ninja runs`,
+    `stimela-ninja status` and `stimela-ninja logs` accept each other's output.
 
     In order, the reference is: the path of an existing handle file or of
     a launch directory holding one (including a worker submission
@@ -522,7 +522,7 @@ def find(name_or_path: str, base: Path | str | None = None, *, unique: bool = Fa
     characters matching exactly one launch id or workflow id. An exact
     name therefore wins over an id prefix that happens to spell it.
 
-    `wf:<id>` -- the form `ninja runs` shows for a submission pointer -- is
+    `wf:<id>` -- the form `stimela-ninja runs` shows for a submission pointer -- is
     matched against workflow ids only, exactly or by a prefix of at least
     `MIN_ID_PREFIX` characters.
 
@@ -613,7 +613,7 @@ def cancel(launch: Launch, *, wait: int = 30) -> CancelResult:
     """
     if launch.engine != "ssh":
         hint = "; cancel its jobs with `scancel`" if launch.engine in ("slurm", "slurm-worker") else ""
-        raise BackendError(f"only `ninja run --remote` launches can be cancelled, and this one's engine is {launch.engine!r}{hint}. Nothing was signalled")
+        raise BackendError(f"only `stimela-ninja run --remote` launches can be cancelled, and this one's engine is {launch.engine!r}{hint}. Nothing was signalled")
     if launch.launch_id is None:
         recorded = launch.handle.get("launch_id")
         if recorded is None:
@@ -621,7 +621,7 @@ def cancel(launch: Launch, *, wait: int = 30) -> CancelResult:
                 "this handle records no launch id (it was launched before handles carried one), so its process cannot be verified; stop it on the host yourself. Nothing was signalled"
             )
         raise BackendError(
-            f"this handle records launch id {recorded!r} but was not read from a directory of that name, as a copied or moved handle is not; use the launch id from `ninja runs`. Nothing was signalled"
+            f"this handle records launch id {recorded!r} but was not read from a directory of that name, as a copied or moved handle is not; use the launch id from `stimela-ninja runs`. Nothing was signalled"
         )
     from shinobi.offload.ssh import cancel_ssh
 

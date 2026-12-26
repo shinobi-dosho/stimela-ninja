@@ -113,7 +113,7 @@ class RunManifest(BaseModel):
     nullable and only populated once those provenance sources are wired --
     they are honest nulls, never fabricated. `target` records the CLI target
     string ('path/to/file.py:name' or 'pkg.mod:name') that produced the run,
-    so `ninja replay` can find the recipe again; it is null for programmatic
+    so `stimela-ninja replay` can find the recipe again; it is null for programmatic
     runs and manifests written before the field existed. `error` is set only
     by a recipe that failed (see `RunError`); it is additive, so manifests
     written before it existed still load.

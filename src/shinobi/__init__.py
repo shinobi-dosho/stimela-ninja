@@ -3,7 +3,7 @@ from importlib.metadata import PackageNotFoundError, version as _dist_version
 
 # Read the version off the installed distribution rather than restating it
 # here. A hand-maintained literal is a second place to bump, and it silently
-# rotted: it still said "0.1.0b1" three releases later, so `ninja version`
+# rotted: it still said "0.1.0b1" three releases later, so `stimela-ninja version`
 # lied and every run manifest recorded `shinobi_version: "0.1.0b1"` -- the
 # one field whose whole job is telling you which shinobi produced a result.
 # Derived, it cannot drift from pyproject.toml.

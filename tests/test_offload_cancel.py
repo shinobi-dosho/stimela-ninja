@@ -177,8 +177,9 @@ def _wrapper_text(monkeypatch, work: Path, launcher: list[str]) -> str:
         patch.setattr(ssh, "_ssh", lambda host, command: (sent.append(command), subprocess.CompletedProcess([], 0, "2\n", ""))[1])
         _launch(work, launcher)
     words = shlex.split(sent[0])
-    assert words[:6] == ["setsid", "env", "-u", "POSIXLY_CORRECT", "bash", "-c"]
-    return words[6]
+    start = words.index("setsid")
+    assert words[start : start + 6] == ["setsid", "env", "-u", "POSIXLY_CORRECT", "bash", "-c"]
+    return words[start + 6]
 
 
 NINJA = "from shinobi.cli import main; main()"
@@ -351,12 +352,7 @@ def test_the_wrapper_leaves_nothing_behind_and_lends_the_launcher_nothing(local_
         (["tool", "run"], 0, "args=run target --a b c FROM_VENV=1"),
         (["env", "X=7", "tool"], 0, "X=7"),
         (["env", "RC=3", "tool"], 3, ""),
-        (["no-such-launcher"], 127, "not found"),
-        (["./not-executable"], 126, "Permission denied"),
-        (["-c", "tool"], 127, "not found"),
         (["self-kill"], 137, ""),
-        # The documented exception: an `exec`ed launcher must be an executable.
-        (["X=7", "tool"], 127, "not found"),
     ],
 )
 def test_the_wrapper_records_the_launchers_own_exit_status(local_host, tmp_path, launcher, code, logged):
@@ -365,11 +361,69 @@ def test_the_wrapper_records_the_launchers_own_exit_status(local_host, tmp_path,
     (bin_dir / "activate").write_text(f"export PATH='{bin_dir}':\"$PATH\" FROM_VENV=1\n")
     _script(bin_dir / "tool", 'echo "args=$* FROM_VENV=$FROM_VENV X=$X"\nexit ${RC:-0}')
     _script(bin_dir / "self-kill", "kill -9 $$")
-    (tmp_path / "not-executable").write_text("#!/bin/sh\n")
 
     handle = launch_remote(RemoteSpec("host", str(tmp_path)), "target", ["--a", "b c"], launcher=launcher)
     assert _recorded(tmp_path, dataclasses.asdict(handle)) == f"{code} {handle.launch_id}\n"
     assert logged in (tmp_path / handle.log_file).read_text()
+    state = tracking.probe_ssh(dataclasses.asdict(handle))
+    assert (state.state, state.exit_code) == (tracking.FINISHED, code)
+    assert state.finished_at == int((tmp_path / handle.exit_file).stat().st_mtime)
+
+
+@real_processes
+@pytest.mark.parametrize(
+    "launcher",
+    [
+        ["no-such-launcher"],
+        ["./not-executable"],
+        ["-c", "tool"],
+        # The documented exception: an `exec`ed launcher must be an executable.
+        ["X=7", "tool"],
+    ],
+)
+def test_launch_remote_refuses_unresolvable_launchers_before_detaching(local_host, tmp_path, launcher):
+    bin_dir = tmp_path / "venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "activate").write_text(f"export PATH='{bin_dir}':\"$PATH\" FROM_VENV=1\n")
+    _script(bin_dir / "tool", "exit 0")
+    (tmp_path / "not-executable").write_text("#!/bin/sh\n")
+
+    with pytest.raises(BackendError, match="not found in remote environment"):
+        launch_remote(RemoteSpec("host", str(tmp_path)), "target", ["--a", "b c"], launcher=launcher)
+    assert list(tmp_path.glob("*.log")) == []
+    assert list(tmp_path.glob("*.exit")) == []
+
+
+@real_processes
+@pytest.mark.parametrize(
+    "launcher, code, logged",
+    [
+        (["no-such-launcher"], 127, "not found"),
+        (["./not-executable"], 126, "Permission denied"),
+        (["-c", "tool"], 127, "not found"),
+        (["X=7", "tool"], 127, "not found"),
+    ],
+)
+def test_the_wrapper_records_exec_failure_if_launcher_fails_after_preflight(monkeypatch, local_host, tmp_path, launcher, code, logged):
+    bin_dir = tmp_path / "venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "activate").write_text(f"export PATH='{bin_dir}':\"$PATH\" FROM_VENV=1\n")
+    _script(bin_dir / "tool", "exit 0")
+    (tmp_path / "not-executable").write_text("#!/bin/sh\n")
+
+    sent: list[str] = []
+    with monkeypatch.context() as patch:
+        patch.setattr(ssh, "_ssh", lambda host, command: (sent.append(command), subprocess.CompletedProcess([], 0, "2\n", ""))[1])
+        handle = launch_remote(RemoteSpec("host", str(tmp_path)), "target", ["--a", "b c"], launcher=launcher, launch_id=ID)
+
+    words = shlex.split(sent[0])
+    wrapped = words[words.index("setsid") + 6]
+    log_path = tmp_path / handle.log_file
+    with log_path.open("wb") as log:
+        subprocess.run(["env", "-u", "POSIXLY_CORRECT", "bash", "-c", wrapped], stdout=log, stderr=subprocess.STDOUT, check=False)
+
+    assert _recorded(tmp_path, dataclasses.asdict(handle)) == f"{code} {handle.launch_id}\n"
+    assert logged in log_path.read_text()
     state = tracking.probe_ssh(dataclasses.asdict(handle))
     assert (state.state, state.exit_code) == (tracking.FINISHED, code)
     assert state.finished_at == int((tmp_path / handle.exit_file).stat().st_mtime)
@@ -736,7 +790,7 @@ def test_a_run_launched_without_cancel_support_is_refused(no_ssh):
 
 
 def test_a_run_launched_by_a_newer_ninja_is_refused(no_ssh):
-    with pytest.raises(BackendError, match="newer ninja.*Nothing was signalled"):
+    with pytest.raises(BackendError, match="newer stimela-ninja.*Nothing was signalled"):
         cancel_ssh(_handle(2, wrapper_version=WRAPPER_VERSION + 1), launch_id=ID)
 
 
@@ -759,7 +813,7 @@ def test_only_remote_launches_can_be_cancelled(no_ssh, monkeypatch, engine, hint
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("a process was started"))
     for extra in ({}, {"mixed": True}):
         launch = Launch(name="pipe", handle_path=Path("h"), engine=engine, handle={"engine": engine, "jobs": {"a": "1"}, **extra}, launch_id=ID)
-        with pytest.raises(BackendError, match=f"only `ninja run --remote` launches.*{hint}.*") as caught:
+        with pytest.raises(BackendError, match=f"only `stimela-ninja run --remote` launches.*{hint}.*") as caught:
             tracking.cancel(launch)
         assert "Nothing was signalled" in str(caught.value)
 
@@ -772,7 +826,7 @@ def test_a_handle_without_a_usable_launch_id_is_refused(no_ssh, tmp_path):
         path.write_text(text)
     with pytest.raises(BackendError, match="records no launch id.*Nothing was signalled"):
         tracking.cancel(tracking.find("my.run", tmp_path, unique=True))
-    with pytest.raises(BackendError, match=f"records launch id '{ID}'.*copied or moved.*use the launch id from `ninja runs`.*Nothing was signalled"):
+    with pytest.raises(BackendError, match=f"records launch id '{ID}'.*copied or moved.*use the launch id from `stimela-ninja runs`.*Nothing was signalled"):
         tracking.cancel(tracking.find(str(copied), unique=True))
 
 
@@ -818,7 +872,7 @@ def test_no_usable_answer_leaves_open_whether_the_run_was_signalled(monkeypatch,
     assert "no usable answer from host" in message
     assert "client_loop: send disconnect: Broken pipe" in message
     assert "may or may not have been signalled" in message
-    assert "`ninja status` shows what became of it" in message
+    assert "`stimela-ninja status` shows what became of it" in message
     assert "nothing was signalled" not in message.lower() and "reach" not in message
 
 

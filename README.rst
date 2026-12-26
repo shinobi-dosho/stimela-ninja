@@ -22,11 +22,12 @@ Citation information can be found in `CITATION.cff <CITATION.cff>`_.
 Installation
 ------------
 
-Requires Python 3.11 or newer::
+Requires Python 3.11 or newer. Until ``v1.0.0`` is published on PyPI, install
+from source (the earlier ``0.2.0b1`` beta on PyPI installed only ``ninja``)::
 
-    pip install "stimela-ninja>=0.2.0b1"
+    pip install "git+https://github.com/shinobi-dosho/stimela-ninja.git"
 
-This includes the ``ninja`` command, the ``shinobi`` Python package, and
+This includes the ``stimela-ninja`` command, the ``shinobi`` Python package, and
 Dosho. Install ``stimela-ninja`` even though Python examples import
 ``shinobi``. Python dependencies are installed automatically.
 
@@ -52,7 +53,7 @@ Save this minimal Python step as ``myrecipe.py``:
 
 Run it from the command line::
 
-    ninja --backend native run myrecipe.py:greet --name astronomer
+    stimela-ninja --backend native run myrecipe.py:greet --name astronomer
 
 This prints ``Hello, astronomer!``. The ``native`` option runs the example
 on your computer, so you can try it without containers or astronomy data.

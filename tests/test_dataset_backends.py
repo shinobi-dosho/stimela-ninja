@@ -95,7 +95,7 @@ def test_remote_launch_delegates_identity_to_the_remote_lifecycle():
 
     assert capability.status is DatasetBackendStatus.TESTED
     assert capability.namespace_mode is DatasetNamespaceMode.REMOTE_DELEGATED
-    assert "remote ninja process" in capability.reason
+    assert "remote stimela-ninja process" in capability.reason
 
 
 @pytest.mark.parametrize(

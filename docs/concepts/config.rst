@@ -149,7 +149,7 @@ shared cab repo. See :doc:`backends` and :doc:`provenance`.
 ``log.stream`` (default ``True``) live-echoes a running cab's stdout/stderr as
 it runs (native/container backends only); set to ``False`` to capture output
 silently and display it when the run ends. Overridable per-invocation with
-``ninja run --quiet``.
+``stimela-ninja run --quiet``.
 
 ``log.file`` (default ``None`` = off) turns on the run-log file, written to
 ``log.dir/log.file`` and filtered at ``log.level``. Every step -- cab,
@@ -161,7 +161,7 @@ and the step's captured stdout/stderr at ``INFO``, failures and exceptions at
 logged from the captured text after each step completes, so the log covers
 non-streaming backends too and is unaffected by ``--quiet`` -- within the
 capture limits below. All three settings are overridable per-invocation with
-the global ``ninja --log-file/--log-dir/--log-level`` options.
+the global ``stimela-ninja --log-file/--log-dir/--log-level`` options.
 
 ``log.capture_head_lines`` / ``log.capture_tail_lines`` (default ``5000``
 each) bound how much of a cab's stdout and stderr is held in memory. Radio
@@ -188,16 +188,16 @@ through the ``shinobi.*`` logger hierarchy); attach your own handler to
 ``logging.getLogger("shinobi")`` instead.
 
 ``state.dir`` (default ``.shinobi/states``) selects the explicit reusable
-Measurement Set state store. ``ninja state --store DIR`` overrides it.
+Measurement Set state store. ``stimela-ninja state --store DIR`` overrides it.
 It must not overlap ``cache.dir`` and is independent of skip-cache
 invalidation, eviction and cleanup; see :doc:`states`.
 
 ``cache.enabled`` turns on step-level result caching: a step with an
 unchanged cache key is skipped and its prior result reused. It's off by
 default; ``Scope.cache`` may override it per step or enclosing recipe -- see
-``shinobi.cache``. ``ninja run --cache-dir``/``--no-cache`` override this per
+``shinobi.cache``. ``stimela-ninja run --cache-dir``/``--no-cache`` override this per
 invocation. Detached worker submissions preserve those same scope/config
-settings. ``ninja compile --worker --submit`` additionally accepts
+settings. ``stimela-ninja compile --worker --submit`` additionally accepts
 ``--cache``/``--no-cache`` and ``--cache-dir`` as frozen invocation-level
 overrides; the cache decision itself still happens inside each allocation.
 
@@ -229,13 +229,13 @@ temporary by atomic replacement and directory sync. Readers replay the log, so
 a failed refresh leaves a warning and a recoverable commit instead of falsely
 reporting that the transaction failed;
 an incomplete trailing record is ignored, while corruption in a completed
-record fails closed. ``ninja clean --cache`` is the explicit recovery when the
+record fails closed. ``stimela-ninja clean --cache`` is the explicit recovery when the
 cache can be discarded. JSON files provide snapshot views of the committed
 log. Every cache and journal writer must participate in this transaction
 protocol; the log is authoritative.
 
 Lock/log files are intentionally left in place, including during
-``ninja clean --cache``, because deleting one while a process holds it could
+``stimela-ninja clean --cache``, because deleting one while a process holds it could
 create two unrelated lock domains. JSON views and newly-created locks use
 ordinary collaborative permissions (``0666`` filtered by umask/default ACLs).
 Readers open an existing lock read-only, so group and read-only-mount cache
@@ -283,7 +283,7 @@ before the step that needs it re-runs.
   with ``reflink=1``, Btrfs, or ZFS with block cloning enabled, a snapshot
   shares blocks with the original and costs almost nothing; elsewhere it is a
   full copy, and a snapshot that would not fit is refused loudly rather than
-  half-written. ``ninja cache check`` reports what was chosen for each
+  half-written. ``stimela-ninja cache check`` reports what was chosen for each
   filesystem and why.
 * ``copy``: always take full copies. For measuring the real cost, or for a
   filesystem whose clone support you don't trust.
@@ -331,20 +331,20 @@ key, so the first run afterwards recomputes that whole layer.
 Cache tooling
 ~~~~~~~~~~~~~
 
-``ninja cache check`` reports anything the cache cannot vouch for: steps
+``stimela-ninja cache check`` reports anything the cache cannot vouch for: steps
 interrupted mid-run, paths whose content is not vouched for, quarantined
 trees left by a crash, journal/manifest disagreements, and the clone
 capability chosen per filesystem. It only reads.
 
-``ninja cache invalidate <step-path>`` forgets a step's cached result *and*
+``stimela-ninja cache invalidate <step-path>`` forgets a step's cached result *and*
 rolls its snapshots back, then forces the rest of its chain to re-run. Use it
 when a step exited zero but wrote something wrong -- dropping the cache entry
 alone would leave that output snapshotted and reachable.
 
-``ninja cache evict --bytes N`` frees snapshot space, dropping unreachable
+``stimela-ninja cache evict --bytes N`` frees snapshot space, dropping unreachable
 states first and never one a live chain still needs.
 
-``ninja clean --cache`` resets the manifest and snapshot journal under their
+``stimela-ninja clean --cache`` resets the manifest and snapshot journal under their
 exclusive transaction locks, removes snapshot payloads, and retains the lock
 inodes and directories. It refuses while a quarantined tree is outstanding --
 the journal is the only thing that explains what such a tree was set aside for.
@@ -359,7 +359,7 @@ pinning changes how containers execute. ``provenance.manifest`` and
 ``provenance.pin`` set the two separately, so ``manifest: true`` alone records
 runs without pinning. A specific key wins over ``enabled`` whatever its source:
 ``SHINOBI_PROVENANCE__ENABLED=false`` does not switch off a file's
-``manifest: true``. ``ninja run --provenance`` and ``--no-provenance`` set both
+``manifest: true``. ``stimela-ninja run --provenance`` and ``--no-provenance`` set both
 for one invocation, so ``--no-provenance`` is the way to turn everything off
 for a run. See :doc:`provenance`.
 
@@ -367,18 +367,18 @@ for a run. See :doc:`provenance`.
 subprocess-backed step runs with its cwd inside a private scratch directory
 under ``sandbox.dir``, and on success only declared outputs are moved back to
 the workspace -- auxiliary droppings (tool logfiles etc.) are deleted with the
-scratch dir. It's off by default. ``ninja run --sandbox``/``--no-sandbox``
+scratch dir. It's off by default. ``stimela-ninja run --sandbox``/``--no-sandbox``
 override this per invocation. See :doc:`sandbox`.
 
 Config file location
 ---------------------
 
-By default ``ninja`` reads ``~/.shinobi/config.yml`` if it exists. Point it at
+By default ``stimela-ninja`` reads ``~/.shinobi/config.yml`` if it exists. Point it at
 a different file with the global ``--config`` option:
 
 .. code-block:: console
 
-    $ ninja --config ./my-config.yml run myrecipe.py:selfcal --ms data.ms
+    $ stimela-ninja --config ./my-config.yml run myrecipe.py:selfcal --ms data.ms
 
 Environment variables
 ----------------------

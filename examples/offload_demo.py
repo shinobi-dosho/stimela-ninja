@@ -1,6 +1,6 @@
 """Two path-wired steps that can compile to a Slurm workflow.
 
-Compile without submitting with ``ninja compile examples/offload_demo.py:pipe --target /scratch/made.ms --container-runtime none``.
+Compile without submitting with ``stimela-ninja compile examples/offload_demo.py:pipe --target /scratch/made.ms --container-runtime none``.
 """
 
 from __future__ import annotations

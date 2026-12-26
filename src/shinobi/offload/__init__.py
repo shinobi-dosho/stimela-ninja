@@ -12,8 +12,8 @@ run a recipe's frozen worker DAG from `export_command_graph`, which returns it
 as step commands with their dependencies.
 
 `shinobi.offload.ssh` is a simpler sibling: no DAG compilation, just
-"rsync the target file + its cab deps, SSH in, launch `ninja run`
-detached" for `ninja run TARGET --remote user@host:/path`.
+"rsync the target file + its cab deps, SSH in, launch `stimela-ninja run`
+detached" for `stimela-ninja run TARGET --remote user@host:/path`.
 """
 
 from __future__ import annotations

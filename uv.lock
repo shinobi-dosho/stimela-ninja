@@ -1940,7 +1940,7 @@ wheels = [
 
 [[package]]
 name = "stimela-ninja"
-version = "0.2.0b1"
+version = "1.0.0.dev0"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
