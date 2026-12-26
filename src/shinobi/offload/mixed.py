@@ -21,6 +21,7 @@ from pydantic import Field, JsonValue, ValidationError
 from shinobi.backends.slurm_script import SLURM_ACTIVE_STATES, is_slurm_job_id, slurm_state_name
 from shinobi.config import AppConfig
 from shinobi.cache import recipe_output_keys
+from shinobi.datasets import refuse_msv4_execution
 from shinobi.graph import build_graph
 from shinobi.offload._codec import BundleError, WireModel, pack, pack_model, unpack
 from shinobi.offload.bundle import Binding, FrozenStep, RecipeBundle, ScopeSpec, Submission, walk_frozen, write_new
@@ -50,6 +51,7 @@ def freeze_mixed(recipe, inputs, *, config, workspace, code_roots=(), include_mo
     from shinobi.dataset_access import scope_tree_has_dataset_contract
     from shinobi.policies import is_executable_flavour
 
+    refuse_msv4_execution(recipe, error=BundleError)
     _reject_mixed_loops(recipe)
     build_graph(recipe)
     if scope_tree_has_fits_contract(recipe):
@@ -144,6 +146,7 @@ def plan_declared(recipe, values, workspace, digest="local", *, config=None, cac
     from shinobi.offload.slurm import _require_static_write_declarations
     from shinobi.steps.schema import static_wiring_values, gathered_output_values, planned_output_values
 
+    refuse_msv4_execution(recipe, error=BundleError)
     _reject_mixed_loops(recipe)
     config = config or AppConfig()
     graph = build_graph(recipe)
@@ -1017,6 +1020,7 @@ def run_local_mixed(
     from shinobi.products import resolve_reference
     from shinobi.provenance import emit_run_manifest
 
+    refuse_msv4_execution(recipe, error=BundleError)
     _reject_mixed_loops(recipe)
     declared = recipe  # what a failed run's partial result belongs to, not the copy
     recipe = _local_code_identity(recipe)

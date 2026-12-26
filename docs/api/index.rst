@@ -113,6 +113,11 @@ Datasets
 
    A path annotated with the versioned ``msv2-structural/v1`` declaration.
 
+.. py:data:: MSv4
+
+   A path annotated with the versioned ``shinobi-msv4-zarr3-visibility/v1``
+   declaration for structural inspection.
+
 .. py:data:: CasaTable
 
    Object-identical alias for :data:`CasaTab`.
@@ -120,6 +125,20 @@ Datasets
 .. py:data:: MeasurementSetV2
 
    Object-identical alias for :data:`MSv2`.
+
+.. py:data:: MeasurementSetV4
+
+   Object-identical alias for :data:`MSv4`.
+
+.. autofunction:: shinobi.msv4.inspect_msv4
+
+.. autoclass:: shinobi.msv4.MSv4Descriptor
+   :members:
+
+.. autoclass:: shinobi.msv4.MSv4InspectionLimits
+
+.. autoclass:: shinobi.msv4.MSv4Status
+   :members:
 
 .. autoclass:: shinobi.datasets.DatasetType
 

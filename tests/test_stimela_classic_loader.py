@@ -67,16 +67,19 @@ MSUTILS_JSON = json.dumps(
 )
 
 
-@pytest.mark.parametrize(
-    "parameter",
-    [
-        {"name": "ms", "dtype": "MSv4"},
-        {"name": "ms", "dtype": "MSv2", "choices": ["one.ms"]},
-    ],
-)
-def test_strict_dataset_dtype_failures_are_cab_load_errors(parameter):
+@pytest.mark.parametrize("dtype", ["MSv4", "MeasurementSetV4"])
+def test_classic_loader_preserves_msv4_dtype(dtype):
+    from shinobi.datasets import MSV4_STRUCTURAL_V1, dataset_declarations
+
+    document = json.dumps({"task": "reader", "binary": "tool", "parameters": [{"name": "ms", "dtype": dtype}]})
+    assert dataset_declarations(loads(document).inputs_model) == {"ms": MSV4_STRUCTURAL_V1}
+
+
+@pytest.mark.parametrize("dtype", ["MSv2", "MSv4", "MeasurementSetV4"])
+def test_strict_dataset_choices_are_cab_load_errors(dtype):
+    parameter = {"name": "ms", "dtype": dtype, "choices": ["one.ms"]}
     document = json.dumps({"task": "bad", "binary": "bad", "parameters": [parameter]})
-    with pytest.raises(CabLoadError, match="MSv4|strict dataset choices"):
+    with pytest.raises(CabLoadError, match="strict dataset choices"):
         loads(document)
 
 

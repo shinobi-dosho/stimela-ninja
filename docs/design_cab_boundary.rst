@@ -61,11 +61,14 @@ functions retain their signatures, annotations, docstrings and source identity.
 Shinobi's ``@pystep`` returns ``StepRef`` and supplies runtime metadata
 validation and execution around these shared schemas.
 
-Shinobi supplies explicit trusted dtype bindings for MSv2, CasaTab, FITS,
+Shinobi supplies explicit trusted dtype bindings for MSv2, MSv4, CasaTab, FITS,
 ProductFamily and DirectoryBundle. Recursive list/tuple/union compilation uses
-that mapping; a known strict dtype without a binding is an error, never a
-string fallback. Documents cannot select imports, callbacks, validators or
+that mapping. Dosho refuses an unbound dtype in its strict dtype registry.
+Shinobi's map also binds its compatibility spellings. Documents cannot
+select imports, callbacks, validators or
 schema hooks. Unknown ordinary dtypes use the string fallback.
+The MSv4 binding preserves path typing and metadata for declaration and
+inspection. Shinobi refuses it at execution boundaries.
 
 Dosho's compiled record carries framework declaration fragments as inert JSON.
 The Shinobi adapter validates them using its authoritative FamilySpec,

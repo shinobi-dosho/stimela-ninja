@@ -30,7 +30,7 @@ import re
 from dataclasses import dataclass
 
 from shinobi.policies import is_executable_flavour
-from shinobi.datasets import dataset_declarations
+from shinobi.datasets import dataset_declarations, refuse_msv4_execution
 from shinobi.steps.schema import Cab, InputRef, Mutability, OutputRef, Recipe, path_fields
 from shinobi.wranglers import parse_output_action
 
@@ -405,6 +405,7 @@ def check_offloadable(recipe: "Recipe", *, worker: bool = False, allow_dataset_p
     def has_fits_products(current):
         return bool(fits_product_contract(current)) or any(has_fits_products(ref.step) for ref in getattr(current, "steps", ()))
 
+    refuse_msv4_execution(recipe, error=RecipeNotOffloadableError)
     if not worker and (scope_tree_has_fits_contract(recipe) or has_fits_products(recipe)):
         raise RecipeNotOffloadableError("strict FITS requires qualified worker lifecycle preparation; legacy compilation is unsupported")
     graph = build_graph(recipe)  # valid graph is a precondition

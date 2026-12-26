@@ -53,6 +53,7 @@ from shinobi.cache import (
 )
 from shinobi.snapshots import SnapshotGuard, announce_run, eligible_fields, get_journal, mutation_paths, new_run_id, reconcile, singleton_boundary_fields
 from shinobi.config import AppConfig
+from shinobi.datasets import refuse_msv4_execution
 from shinobi.exceptions import BackendError, CabRunError, DatasetLifecycleUnavailableError, DatasetLifecycleViolationError, ParameterError, ShinobiError, StepError
 from shinobi.graph import build_graph
 from shinobi.policies import build_argv, is_executable_flavour, require_executable_flavour, require_executable_steps
@@ -537,6 +538,7 @@ def _validate_dataset_inputs(scope: Scope, kwargs: dict[str, Any], *, route: Lif
 
 def _prepare_step_preview(scope: Scope, func: Callable | None, kwargs: dict[str, Any], *, backend: str | None, config: AppConfig) -> dict[str, Any]:
     """Prepare an atomic CLI preview, applying strict refusals without a lifecycle attempt."""
+    refuse_msv4_execution(scope)
     _require_scalar_fits_inputs(scope, func)
     if not _scope_dataset_declarations(scope):
         return _prepare_inputs(scope, kwargs)
@@ -951,6 +953,7 @@ class ExecContext:
                 (a plain-function step must return its result directly
                 instead of calling `ctx.run()`).
         """
+        refuse_msv4_execution(self.scope)
         raw = {**self._raw, **overrides}
         # No overrides -> `raw` is exactly what `self.inputs` already
         # validated in __init__; reuse it instead of re-validating.
@@ -1351,6 +1354,7 @@ def _dispatch(
     overwrite_steps: Sequence[str] = (),
     **kwargs: Any,
 ) -> StepResult:
+    refuse_msv4_execution(scope)
     try:
         validate_scope_input_models(scope)
     except ValueError as exc:

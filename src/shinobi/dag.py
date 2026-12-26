@@ -86,11 +86,13 @@ def graph_nodes(recipe: "Recipe", inputs: dict[str, Any] | None = None, *, works
     `UnsupportedFlavourError`, as the run would before dispatching anything.
     """
     from shinobi.dataset_access import plan_recipe_accesses
+    from shinobi.datasets import refuse_msv4_execution
     from shinobi.graph import build_graph
     from shinobi.policies import require_executable_steps
 
     from shinobi.offload.mixed import has_placement, plan_declared
 
+    refuse_msv4_execution(recipe)
     require_executable_steps(recipe)
 
     if inputs is not None and has_placement(recipe):
@@ -194,9 +196,11 @@ def render_step(scope: "Scope", func: Any, prepared: dict[str, Any]) -> str:
     validated inputs as keyword arguments, each value bounded like a recipe
     dry run's parameter previews.
     """
+    from shinobi.datasets import refuse_msv4_execution
     from shinobi.policies import build_argv
     from shinobi.steps.schema import Cab
 
+    refuse_msv4_execution(scope)
     if isinstance(scope, Cab):
         return " ".join(build_argv(scope, prepared))
     if func is None:

@@ -24,6 +24,7 @@ from shinobi.backends._stream import TeardownIncomplete, exception_behind, forge
 from shinobi.clickutil import build_options, input_files_argument, resolve_inputs
 from shinobi.config import AppConfig
 from shinobi.dag import graph_nodes, render_dag, render_step
+from shinobi.datasets import refuse_msv4_execution, refuse_msv4_model
 from shinobi.backends._stream import set_capture_limits
 from shinobi.logsetup import setup_file_logging
 from shinobi.exceptions import ShinobiError
@@ -274,6 +275,7 @@ def _require_runnable(target: str, scope: Scope, func) -> None:
     """
     if func is None and not isinstance(scope, (Cab, Recipe)):
         raise click.ClickException(f"{target!r} is a bare Scope with no function to run; target a Cab, Recipe, @shinobi.step or @shinobi.pystep")
+    refuse_msv4_execution(scope, error=click.ClickException)
 
 
 def _builder_options(builder, ctx):
@@ -291,7 +293,9 @@ def _builder_options(builder, ctx):
     return options
 
 
-def _construct_builder(builder, values):
+def _construct_builder(builder, input_files, overrides):
+    refuse_msv4_model(builder.inputs_model, label=builder.__name__, direction="builder input", error=click.ClickException)
+    values = resolve_inputs(builder.inputs_model, input_files, overrides)
     try:
         inputs = builder.validate_inputs(values)
         arguments = inputs.model_dump(mode="json")
@@ -791,7 +795,7 @@ def run(
             _require_runnable(target, scope, func)
         builder_origin = None
         if builder is not None:
-            scope, arguments = _construct_builder(builder, resolve_inputs(builder.inputs_model, _input_files, kwargs))
+            scope, arguments = _construct_builder(builder, _input_files, kwargs)
             builder_origin = {"target": target, "arguments": arguments}
             call_kwargs = {}
         else:
@@ -1387,9 +1391,10 @@ def compile_recipe(
         if builder is not None:
             if Path(workdir or os.getcwd()).resolve() != Path.cwd().resolve():
                 raise click.ClickException("recipe builders require --workdir to be the invocation working directory")
-            recipe, _ = _construct_builder(builder, resolve_inputs(builder.inputs_model, _input_files, kwargs))
+            recipe, _ = _construct_builder(builder, _input_files, kwargs)
             inputs = {}
         else:
+            refuse_msv4_execution(recipe, error=click.ClickException)
             inputs = resolve_inputs(recipe.inputs_model, _input_files, kwargs)
         mixed = _validate_compile_options(recipe)
         if mixed:

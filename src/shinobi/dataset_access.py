@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from shinobi._annotations import annotation_cache, walk_annotation
 from shinobi._lifecycle_route import LifecycleFamily, has_strict_contract, lifecycle_family
 from shinobi.dataset_closure import DatasetClosure, ClosureStatus, escapes_namespace, resolve_dataset_closure
-from shinobi.datasets import DatasetDeclarationError, DatasetKind, dataset_declarations, executable_dataset_fields, executable_dataset_list_fields
+from shinobi.datasets import DatasetDeclarationError, DatasetKind, dataset_declarations, executable_dataset_fields, executable_dataset_list_fields, refuse_msv4_execution
 from shinobi.exceptions import ShinobiError
 
 
@@ -636,6 +636,7 @@ def resolve_scope_dataset_accesses(
     use a fresh cache.
     """
 
+    refuse_msv4_execution(scope, error=DatasetAccessError)
     workspace = workspace.resolve()
     from shinobi.steps.schema import static_output_values
 
@@ -964,6 +965,7 @@ def plan_recipe_accesses(
     from shinobi.ownership import _model_values
     from shinobi.steps.schema import Recipe, gathered_output_values, planned_output_values, static_wiring_values
 
+    refuse_msv4_execution(recipe, error=DatasetAccessError)
     if recipe.dataset_accesses:
         raise DatasetAccessError(f"recipe {recipe.name!r} declares dataset access metadata; attach access to the atomic steps that touch the dataset")
     graph = build_graph(recipe)

@@ -858,6 +858,9 @@ def _prepare_worker(
 
     if not isinstance(bundle, RecipeBundle):
         raise TypeError("prepare_worker_slurm expects a RecipeBundle")
+    # Restore the declarations before probing images or staging, including
+    # in-memory bundles edited through model_copy without wire validation.
+    bundle.declaration()
     pinned = _pin_worker_bundle(bundle)
     submission_dir = pinned.stage(submission_root)
     staged.append(submission_dir)
