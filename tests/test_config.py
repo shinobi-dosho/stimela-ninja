@@ -174,6 +174,7 @@ def test_legacy_state_section_is_ignored_with_warning(tmp_path, monkeypatch):
     monkeypatch.setattr(AppConfig, "_config_file", tmp_path / "missing.yml")
 
     dumped = loaded.model_dump(mode="json")
+    assert "state" not in dumped
     dumped["state"] = {"dir": ".shinobi/states"}
     with pytest.warns(UserWarning, match="AppConfig.state is ignored"):
         restored = AppConfig.model_validate(dumped)

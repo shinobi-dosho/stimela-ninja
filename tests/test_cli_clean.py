@@ -81,6 +81,64 @@ def test_clean_missing_dirs_is_graceful(tmp_path, monkeypatch):
     assert "nothing at" in result.output
 
 
+@pytest.mark.parametrize(
+    "environment",
+    [{}, {"SHINOBI_STATE__DIR": "runs/states", "SHINOBI_STATE": '{"dir": "elsewhere"}'}, {"SHINOBI_STATE": '{"dir": "runs/states"}'}],
+    ids=["yaml", "nested-env", "json-env"],
+)
+def test_clean_protects_configured_legacy_state_store(tmp_path, monkeypatch, environment):
+    runs, cache = _seed(tmp_path, monkeypatch)
+    state = runs / "states"
+    state.mkdir()
+    marker = state / "keep"
+    marker.write_text("state")
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "config.yml"
+    yaml_dir = "elsewhere" if environment else "runs/states"
+    config.write_text(f"state:\n  dir: {yaml_dir}\n")
+
+    with pytest.warns(UserWarning, match="AppConfig.state is ignored"):
+        result = CliRunner().invoke(main, ["--config", str(config), "clean", "--force"], env=environment)
+
+    assert result.exit_code != 0, result.output
+    assert "overlaps reusable state storage" in result.output
+    assert marker.read_text() == "state"
+    assert (cache / "manifest.json").is_file()
+
+
+def test_clean_protects_default_legacy_state_store(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    workspace = tmp_path / ".shinobi"
+    state = workspace / "states"
+    state.mkdir(parents=True)
+    marker = state / "keep"
+    marker.write_text("state")
+    monkeypatch.setenv("SHINOBI_CACHE__DIR", str(workspace))
+
+    result = CliRunner().invoke(main, ["clean", "--no-runs", "--no-sandboxes"])
+
+    assert result.exit_code != 0, result.output
+    assert "overlaps reusable state storage" in result.output
+    assert marker.read_text() == "state"
+
+
+def test_clean_protects_legacy_state_store_from_forced_quarantine_cleanup(tmp_path, monkeypatch):
+    _, cache = _seed(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / ".shinobi" / "states"
+    state.mkdir(parents=True)
+    marker = state / "keep"
+    marker.write_text("state")
+    monkeypatch.setattr("shinobi.cli._unreconciled_trash", lambda config: [state.parent])
+
+    result = CliRunner().invoke(main, ["clean", "--no-runs", "--no-sandboxes", "--force"])
+
+    assert result.exit_code != 0, result.output
+    assert "quarantined tree" in result.output
+    assert marker.read_text() == "state"
+    assert (cache / "manifest.json").is_file()
+
+
 def test_clean_waits_for_metadata_transaction_and_preserves_lock_domain(tmp_path, monkeypatch):
     _runs, cache = _seed(tmp_path, monkeypatch)
     manifest = CacheManifest(cache / "manifest.json")

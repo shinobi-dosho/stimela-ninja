@@ -40,7 +40,7 @@ from shinobi.offload import (
 from shinobi.offload.ssh import MAX_CANCEL_WAIT
 from shinobi.storage import SharedStorageError
 from shinobi.steps.dispatch import _dispatch, _prepare_step_preview
-from shinobi.steps.schema import Cab, Recipe, Scope, StepRef
+from shinobi.steps.schema import Cab, Recipe, Scope, StepRef, paths_overlap
 
 
 @click.group(name="stimela-ninja")
@@ -1068,6 +1068,13 @@ def clean(ctx: click.Context, runs: bool, cache: bool, sandboxes: bool, launches
         raise click.ClickException(
             f"refusing to clear the step cache while quarantined trees are outstanding -- clearing the journal would leave these unexplained:\n  {listing}\nRun 'stimela-ninja cache check' to see why, or pass --force to remove them too."
         )
+
+    state_root = config._legacy_state_root_for_cleanup()
+    if state_root.exists():
+        for label, path in targets + [("quarantined tree", path) for path in pending]:
+            canonical = path.expanduser().resolve()
+            if paths_overlap(state_root, canonical):
+                raise click.ClickException(f"refusing to clean {label}: {canonical} overlaps reusable state storage {state_root}")
 
     for label, path in targets:
         if not path.exists():

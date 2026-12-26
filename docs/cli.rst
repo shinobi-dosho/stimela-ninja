@@ -455,6 +455,9 @@ Run manifests, cache, and sandboxes are selected by default; narrow them with
 default** and require ``--launches``: deleting one does not stop a detached
 job, but destroys ``stimela-ninja status``'s local record. ``--workdir DIR`` affects
 only launch discovery; configured run/cache/sandbox paths are unchanged.
+Cleanup refuses any target that overlaps an existing legacy reusable state
+store, including under ``--force``. See :doc:`concepts/config` for how the path
+is resolved.
 ``--launches`` also
 skips, with a message, any launch dir that holds a staged submission record
 (``bundle.json``, ``submission.json``, ``execution.json``, ``mixed.json``,

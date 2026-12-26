@@ -186,8 +186,11 @@ through the ``shinobi.*`` logger hierarchy); attach your own handler to
 ``logging.getLogger("shinobi")`` instead.
 
 Legacy ``state:`` blocks in pre-v1.0 ``config.yml`` files or frozen offload
-bundles are ignored with a ``UserWarning`` (other unknown top-level keys remain
-rejected).
+bundles are ignored for execution with a ``UserWarning``. Other unknown
+top-level keys remain rejected. ``stimela-ninja clean`` still protects the
+legacy store path. It uses the environment override (``SHINOBI_STATE__DIR``
+or ``SHINOBI_STATE``), then the configured ``state.dir``, then the default
+``.shinobi/states`` in the current workspace.
 
 ``cache.enabled`` turns on step-level result caching: a step with an
 unchanged cache key is skipped and its prior result reused. It's off by
