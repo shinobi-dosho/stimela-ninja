@@ -26,7 +26,7 @@ Requires Python 3.11 or newer::
 
     pip install "stimela-ninja>=0.2.0b1"
 
-This includes the ``ninja`` command, the ``shinobi`` Python package, and
+This includes the ``stimela-ninja`` command, the ``shinobi`` Python package, and
 Dosho. Install ``stimela-ninja`` even though Python examples import
 ``shinobi``. Python dependencies are installed automatically.
 
@@ -52,7 +52,7 @@ Save this minimal Python step as ``myrecipe.py``:
 
 Run it from the command line::
 
-    ninja --backend native run myrecipe.py:greet --name astronomer
+    stimela-ninja --backend native run myrecipe.py:greet --name astronomer
 
 This prints ``Hello, astronomer!``. The ``native`` option runs the example
 on your computer, so you can try it without containers or astronomy data.

@@ -116,7 +116,7 @@ or ``unsupported`` for every effective backend in the flat workflow:
      - unproven
      - Unavailable until submission-to-compute storage mapping and lifecycle
        authority are explicit and validated.
-   * - remote ``ninja`` launch
+   * - remote ``stimela-ninja`` launch
      - remote delegated
      - The remote process replans paths, claims resources and applies the
        capability of its own selected backend; the local launcher makes no
@@ -131,13 +131,13 @@ Choosing a backend
 
 The built-in default is ``apptainer``. Install Apptainer on ``PATH`` and
 declare an ``image`` for containerized cabs. To run a cab using host-installed
-tools, select ``native`` explicitly, for example with ``ninja --backend native
+tools, select ``native`` explicitly, for example with ``stimela-ninja --backend native
 run ...``, or set ``backend.default: native`` in :doc:`config`.
 
 A backend can be selected in several places, in increasing order of specificity:
 
 * the global default in configuration (see :doc:`config`);
-* the ``--backend`` option on the ``ninja`` command line;
+* the ``--backend`` option on the ``stimela-ninja`` command line;
 * a per-step ``backend=`` on :func:`@shinobi.step <shinobi.step>`;
 * a ``backend=`` override passed to ``ctx.run()`` inside an orchestration
   function.
@@ -148,7 +148,7 @@ A backend can be selected in several places, in increasing order of specificity:
     def image(ctx):
         return ctx.run()
 
-``ninja --backend`` is checked against the list above before anything runs.
+``stimela-ninja --backend`` is checked against the list above before anything runs.
 An unrecognized backend name is rejected with the available alternatives.
 A ``@pystep`` with an ``image`` runs in a container only when the resolved
 backend is a container runtime; otherwise it runs in the calling process.
@@ -161,8 +161,8 @@ Interrupting a run
 Ctrl-C stops the work, not just the client -- for every backend that runs the
 work *here* (``native``, ``venv``, and the four container runtimes). For the
 ``slurm`` backend it cancels the job, as described further down. Each
-step's process gets its own session, so the interrupt goes to ninja alone, and
-ninja then tears the step down deliberately: SIGTERM, a grace period, SIGKILL,
+step's process gets its own session, so the interrupt goes to stimela-ninja alone, and
+stimela-ninja then tears the step down deliberately: SIGTERM, a grace period, SIGKILL,
 and it does not return until the process and its process group are confirmed
 gone. A second interrupt skips the rest of the grace period and goes straight
 to SIGKILL. It still waits for each killed step to be gone, so that it can say
@@ -171,9 +171,9 @@ each for one that does not. Both signals go to the whole group, so a process
 the tool started is stopped even when the tool itself exited on SIGTERM and it
 did not -- an MPI rank, say, or a helper that ignores the signal. A member
 that has exited but that nothing reaps, as under a container whose PID 1 is
-not an init, counts as gone -- on Linux, where ninja can read ``/proc``, and
+not an init, counts as gone -- on Linux, where stimela-ninja can read ``/proc``, and
 only if ``/proc`` is not mounted with ``hidepid``. Without ``/proc`` (macOS,
-for one) or with ``hidepid``, ninja cannot tell such a group from one still
+for one) or with ``hidepid``, stimela-ninja cannot tell such a group from one still
 running, so it counts as running and the run exits 1. ``SIGTERM`` and
 ``SIGHUP`` do the same thing as Ctrl-C, which matters because giving the child
 its own session is exactly what stopped a dropped ssh connection from reaching
@@ -185,22 +185,22 @@ grace periods run together rather than one after another.
 
 When a single step runs on its own, an interrupt that arrives while its
 process is being started is held for the moment it takes to record it, then
-acted on, so it cannot leave behind a process ninja did not yet know about.
+acted on, so it cannot leave behind a process stimela-ninja did not yet know about.
 That holds even if the start fails: the interrupt is still acted on. While it
 is held, nothing interrupts the start itself, so one that hangs -- on a hung
 filesystem, say -- cannot be interrupted until it returns. Only signals with a
-Python-level handler are held, which ``ninja`` sets up; a program that uses
+Python-level handler are held, which ``stimela-ninja`` sets up; a program that uses
 shinobi as a library and leaves ``SIGTERM`` at its default gets no such
 holding for it.
 
 A recipe's steps each run on a worker thread, even with one worker, and no
 signal interrupts those. Once a recipe is interrupted, no further step starts,
 in it or in a recipe nested in it. A step whose process is being started at
-that moment is stopped as soon as ninja has recorded it. One that is still
+that moment is stopped as soon as stimela-ninja has recorded it. One that is still
 being prepared -- its sandbox staged, its inputs hashed -- finishes that and
 then does not start, so a long preparation still delays the exit. So does a
-step whose Python function runs inside ninja's own process, with no container
-or venv: nothing can stop it from outside, and ninja waits for it to return.
+step whose Python function runs inside stimela-ninja's own process, with no container
+or venv: nothing can stop it from outside, and stimela-ninja waits for it to return.
 A tool that answers SIGTERM by exiting with status 0 has not finished its work,
 so its step counts as interrupted and its result is not cached.
 
@@ -209,13 +209,13 @@ should know that an interrupt stops all of them: every step running in the
 process is stopped, and no recipe already under way starts another. One
 started afterwards is not affected.
 
-The process group is the limit of what ninja stops. A process that left it,
+The process group is the limit of what stimela-ninja stops. A process that left it,
 for example a daemon that started a session of its own, is not part of the
 step and is not stopped. If it still holds the step's output open when the
-step is interrupted, ninja logs a warning, stops echoing that output, and
+step is interrupted, stimela-ninja logs a warning, stops echoing that output, and
 stops waiting for it after a couple of seconds.
 
-An interrupted ``ninja run`` exits with status 130, whichever of the three
+An interrupted ``stimela-ninja run`` exits with status 130, whichever of the three
 signals stopped it, so a script or batch job never mistakes it for a finished
 run. If something could not be stopped, it exits 1 and says which step is
 still running. It names, there or in the log, the pid it started or, if that
@@ -224,11 +224,11 @@ Once that is gone too, only the step's container can be left, and the message
 gives its name, ``shinobi-...``, to look for in the runtime's own ``ps``. For a
 docker or podman step, a message that names a pid or a process group gives the
 container's name too. A container counts as stopped only when the runtime says
-it is: if ``ps`` fails, ninja keeps asking until the grace period after the
+it is: if ``ps`` fails, stimela-ninja keeps asking until the grace period after the
 kill runs out, then reports the container as not confirmed gone. If ``ps``
 hangs, each attempt is given up after 30 seconds, so this can take minutes.
 
-``ninja cancel`` sends the same SIGTERM to a detached ``--remote`` run, so the
+``stimela-ninja cancel`` sends the same SIGTERM to a detached ``--remote`` run, so the
 teardown and the exit statuses are the same (see :ref:`cli-cancel`).
 
 The blocking ``slurm`` backend cancels the job it is waiting for with
@@ -244,15 +244,15 @@ the job's id is known, so that the job can be cancelled.
 Slurm decides what belongs to a job. The tool itself always does. A process the
 tool started and left behind does where Slurm tracks jobs by cgroup
 (``proctrack/cgroup``, the usual choice), but with ``proctrack/linuxproc`` one
-that ignores SIGTERM can outlive its job without Slurm, or ninja, seeing it.
+that ignores SIGTERM can outlive its job without Slurm, or stimela-ninja, seeing it.
 
 Jobs launched with :doc:`the detached Slurm routes </offloading>` are meant to
-outlive the ``ninja`` that submitted them, and an interrupt does not touch them.
+outlive the ``stimela-ninja`` that submitted them, and an interrupt does not touch them.
 
 Docker and podman need more than signals, and this is worth knowing if you
 ever inspect a run by hand: their containers are **not** descendants of the
 client. containerd-shim or conmon owns them, so killing the client (or its
-whole process group) leaves the container running. ninja therefore names
+whole process group) leaves the container running. stimela-ninja therefore names
 every container it starts ``shinobi-<random>`` and stops it with
 ``<engine> rm -f``, after a ``podman kill`` for podman, whose ``rm -f`` would
 otherwise wait 10 seconds for the tool to stop by itself. A tool in either
@@ -273,7 +273,7 @@ cleanup starts is what prevents that.
 
 The same reasoning guards the other direction. Before clearing a stale output
 so a tool can rewrite it (see ``execution.clear_stale_outputs`` in
-:doc:`config`), ninja checks whether any live process is still **writing**
+:doc:`config`), stimela-ninja checks whether any live process is still **writing**
 that path, and refuses with the offending pids rather than deleting it. That
 is the case a leaked container from an *earlier* run produces, where teardown
 never got the chance to run at all. Readers are only warned about, not
@@ -290,7 +290,7 @@ descriptors, not memory mappings, so a casacore table mapped and then closed
 does not appear. It is a safety net, not a guarantee.
 
 If a process cannot be killed -- almost always one blocked in uninterruptible
-I/O, or a container runtime that will not release it -- ninja says so, names
+I/O, or a container runtime that will not release it -- stimela-ninja says so, names
 the pid, the process group or the container left, and leaves that step's
 workspace in place rather than cleaning up around something still running.
 The run fails rather than reporting a clean cancellation, because something

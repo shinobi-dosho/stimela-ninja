@@ -13,7 +13,7 @@ def overwrite_cached_steps(scope, requested, cache_dir, *, validate_only=False, 
 
     Paths are relative to the invoked recipe, as in ``branch.image``. Selecting
     a recipe selects all its children; selecting a scatter selects all slices.
-    Use the same snapshot invalidation as ``ninja cache invalidate``. Process
+    Use the same snapshot invalidation as ``stimela-ninja cache invalidate``. Process
     consumers first so their cache keys remain available to identify snapshots.
     """
     nodes = {}

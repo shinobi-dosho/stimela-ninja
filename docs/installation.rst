@@ -21,7 +21,7 @@ If you already have a Python environment for this work, activate it and run
 just the last command. The examples in these docs use Shinobi 0.2.0b1
 and Dosho 0.2.0b2 or newer.
 
-The installation includes the ``ninja`` command, the ``shinobi`` Python
+The installation includes the ``stimela-ninja`` command, the ``shinobi`` Python
 package, and Dosho's ready-made tool definitions. Python dependencies are
 installed automatically. The package to install is ``stimela-ninja``;
 the unrelated package named ``shinobi`` on PyPI is a different project.
@@ -31,14 +31,14 @@ Check the installation
 
 .. code-block:: console
 
-    $ ninja --help
-    $ ninja cabs list
-    $ ninja cabs show wsclean
+    $ stimela-ninja --help
+    $ stimela-ninja cabs list
+    $ stimela-ninja cabs show wsclean
 
 These commands show help, list available tools, and display WSClean's
 parameters. They do not run an astronomy tool or need any data.
 
-If your terminal cannot find ``ninja``, activate the environment again with
+If your terminal cannot find ``stimela-ninja``, activate the environment again with
 ``source .venv/bin/activate``. You also need to activate it when opening a
 new terminal.
 
@@ -52,7 +52,7 @@ separately. Choose how you want to run it:
   must be available in your terminal. A cab with a container image can then
   use that image to run the tool.
 * **Already installed on your computer:** select ``native`` with
-  ``ninja --backend native run ...``. The tool's command must be available
+  ``stimela-ninja --backend native run ...``. The tool's command must be available
   in your terminal.
 * **Another container system or a cluster:** see :doc:`concepts/backends`
   for Docker, Podman and cluster setup, supported workflows and verification

@@ -1,6 +1,6 @@
 """Naming and validating the launcher venv a `--remote` run activates.
 
-`shinobi.offload.ssh` launches `ninja run` on a remote host, and `--venv
+`shinobi.offload.ssh` launches `stimela-ninja run` on a remote host, and `--venv
 sync` lets it *provision* the environment it launches into rather than
 hoping someone left one at `venv/` (see `docs/offloading.rst`).
 This module is the half of that with no side effects: it names an
@@ -495,16 +495,16 @@ def launcher_source() -> EnvSource:
     """The default when a `sync` is asked for and nothing was named.
 
     `stimela-ninja` at exactly the version running here. In the
-    `ninja run --remote` case ninja *is* the launcher, so this is not a guess
-    -- it is the one package the remote demonstrably needs, at a version this
-    process can state precisely.
+    `stimela-ninja run --remote` case `stimela-ninja` *is* the launcher, so this
+    is not a guess -- it is the one package the remote demonstrably needs, at a
+    version this process can state precisely.
 
     Note what it is not: an environment clone. It is one version number,
     resolved fresh from the index by the remote's own uv, for the remote's own
     platform. Nothing is read out of the local `site-packages`.
 
     A caller whose launcher is something else -- caracal running `caracal run`
-    -- names its own package; ninja cannot know that from here.
+    -- names its own package; `stimela-ninja` cannot know that from here.
     """
     from shinobi import __version__
 
@@ -642,7 +642,7 @@ def provision_command(staging: str, mode: str, specs: tuple[str, ...] = (), uv: 
     console-script shim that hardcodes the absolute interpreter path -- even
     under `UV_VENV_RELOCATABLE=1`, and `uv sync` has no `--relocatable` flag
     at all. After the rename in `publish_command` such a script dies with
-    `exec: /.../.venv/bin/python: not found`. `ninja` *is* a console script,
+    `exec: /.../.venv/bin/python: not found`. `stimela-ninja` *is* a console script,
     so that is the launcher failing to launch. Creating the venv first with
     `uv venv --relocatable` and populating it with `uv sync --active` keeps
     the marker, emits a `dirname $0`-relative shim, and survives the rename.
@@ -662,7 +662,7 @@ def provision_command(staging: str, mode: str, specs: tuple[str, ...] = (), uv: 
     business being installed here: its source is not among `env_id`'s inputs,
     so installing it would make the environment depend on bytes its own name
     does not cover; and nothing in this path needs it -- the launcher is
-    `ninja`, which arrives as a *dependency* of the recipe repository, and
+    `stimela-ninja`, which arrives as a *dependency* of the recipe repository, and
     the recipe file itself is rsynced separately and run by path.
 
     The consequence, which belongs in the user docs: a repository whose own
@@ -964,7 +964,7 @@ def read_sentinel(text: str | None) -> SentinelRead:
     if schema != SCHEMA:
         return SentinelRead(
             SentinelStatus.FOREIGN,
-            detail=f"sentinel schema {schema!r}, this ninja understands {SCHEMA}",
+            detail=f"sentinel schema {schema!r}, this stimela-ninja understands {SCHEMA}",
         )
 
     missing = [key for key in _REQUIRED if not isinstance(payload.get(key), str) or not payload[key]]

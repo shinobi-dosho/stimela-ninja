@@ -392,7 +392,7 @@ def check_offloadable(recipe: "Recipe", *, worker: bool = False, allow_dataset_p
       see the step's stdout. `output_wiring` (the recipe's own external
       outputs) is deliberately *not* checked: it is a reporting boundary,
       not inter-node data flow -- under detach the caller gets a handle, and
-      a downstream `ninja status` reconstructs what it can (paths yes,
+      a downstream `stimela-ninja status` reconstructs what it can (paths yes,
       dynamic values best-effort).
     """
     # Worker bundles transport structured results and explicitly identified

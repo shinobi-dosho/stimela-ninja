@@ -39,7 +39,7 @@ submission's staged worker source and interpreter, as the finalizer job does::
   env PYTHONPATH=/shared/path/to/submission/worker-src /path/to/worker/python \
       -m shinobi.offload.worker finalize --submission /shared/path/to/submission
 
-``ninja status`` prints this exact command, for the submission's own worker,
+``stimela-ninja status`` prints this exact command, for the submission's own worker,
 when every job is terminal but no ``finalization.json`` has been published.
 A plain ``python -m shinobi.offload.worker`` would run whatever Shinobi is
 installed rather than the staged, digested worker source, and is refused when
@@ -79,7 +79,7 @@ per call, or in config:
 
 .. code-block:: console
 
-    $ ninja run myrecipe.py:selfcal --ms data.ms --provenance
+    $ stimela-ninja run myrecipe.py:selfcal --ms data.ms --provenance
 
 .. code-block:: python
 
@@ -275,7 +275,7 @@ A recipe's sub-steps appear, in declaration order, under ``steps``.
 
 ``target``
     The CLI target string (``path/to/file.py:name`` or ``pkg.mod:name``) that
-    produced the run, recorded so :ref:`ninja replay <ninja-replay>` can find
+    produced the run, recorded so :ref:`stimela-ninja replay <ninja-replay>` can find
     the recipe again. ``null`` for programmatic runs (a ``StepRef`` called
     from Python) and for manifests written before the field existed.
 
@@ -354,7 +354,7 @@ A manifest is not just a record -- it can be re-run:
 
 .. code-block:: console
 
-    $ ninja replay .shinobi/runs/selfcal.20260713T140750Z.9f1c2ab47d3e8650.run.json
+    $ stimela-ninja replay .shinobi/runs/selfcal.20260713T140750Z.9f1c2ab47d3e8650.run.json
 
 Replay loads the manifest's ``target``, forces every containerized step's
 image to the recorded ``repo@sha256:...`` (an already-pinned reference passes
@@ -395,19 +395,19 @@ What replay guarantees -- and what it refuses:
   reports that rather than guessing.
 
 ``--target`` supplies the target for manifests that don't record one, and the
-global ``ninja --backend`` flag overrides the recorded backend (e.g. when
+global ``stimela-ninja --backend`` flag overrides the recorded backend (e.g. when
 replaying a Slurm run on a laptop with docker).
 
 Cleaning up
 -----------
 
 Manifests accumulate under ``provenance.dir``. Remove them (and the step
-cache) with :ref:`ninja clean <ninja-clean>`:
+cache) with :ref:`stimela-ninja clean <ninja-clean>`:
 
 .. code-block:: console
 
-    $ ninja clean --no-cache        # just the run manifests
-    $ ninja clean --dry-run         # preview without deleting
+    $ stimela-ninja clean --no-cache        # just the run manifests
+    $ stimela-ninja clean --dry-run         # preview without deleting
 
 Strict list mutation lineage
 ----------------------------
@@ -522,7 +522,7 @@ arguments. Both ordinary and placed local runs preserve this distinction.
 Compilation freezes the graph itself; this diagnostic local-run metadata is
 not carried into compiled worker manifests.
 
-``ninja replay`` refuses builder-origin manifests even with a ``--target``
+``stimela-ninja replay`` refuses builder-origin manifests even with a ``--target``
 override, and refuses targets resolving to builders before calling their bodies.
 For durable detached execution, compile a frozen bundle containing the complete
 declared graph instead of expecting replay to reconstruct mutable settings.

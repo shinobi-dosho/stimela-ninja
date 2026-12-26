@@ -306,12 +306,12 @@ class WorkerHandleRecord(WireModel):
 class WorkerPointer(WireModel):
     """The discoverable pointer to a worker submission, published at
     `tracking.pointer_path(<workspace>, workflow_id)` before the first
-    `sbatch`, or before exported commands are returned, so `ninja runs` lists
+    `sbatch`, or before exported commands are returned, so `stimela-ninja runs` lists
     the submission even if the submitter dies part-way.
 
     It names the submission and nothing more: state always comes from the
     submission's own records (`worker_status`). `jobs` is always empty; it
-    is present only so an older `ninja status <pointer>`, which indexes
+    is present only so an older `stimela-ninja status <pointer>`, which indexes
     `jobs` for every `slurm-worker` handle, does not fail on it.
     """
 
@@ -1908,7 +1908,7 @@ def _status_identity(handle: Mapping[str, Any], workflow_id: str | None) -> tupl
 
 
 def _force_release_command(workspace: str, workflow_id: UUID) -> str:
-    return f"ninja workspace release --workdir {shlex.quote(workspace)} --workflow-id {workflow_id} --force"
+    return f"stimela-ninja workspace release --workdir {shlex.quote(workspace)} --workflow-id {workflow_id} --force"
 
 
 def worker_status(handle: Mapping[str, Any], *, workflow_id: str | None = None) -> RunState:
@@ -2006,7 +2006,7 @@ def worker_status(handle: Mapping[str, Any], *, workflow_id: str | None = None) 
         if plan.ownership_required:
             workspace = plan.ownership_workspace or str(directory)
             hint += (
-                f", then `ninja workspace inspect --workdir {shlex.quote(workspace)} --workflow-id {submission.workflow_id}` and, once nothing is left running, "
+                f", then `stimela-ninja workspace inspect --workdir {shlex.quote(workspace)} --workflow-id {submission.workflow_id}` and, once nothing is left running, "
                 f"`{_force_release_command(workspace, submission.workflow_id)}`"
             )
     elif unsettled:

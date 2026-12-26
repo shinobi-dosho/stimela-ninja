@@ -1,7 +1,7 @@
 Reusable Measurement Set states
 ===============================
 
-``ninja state`` exports a supported contained MSv2 into a local immutable
+``stimela-ninja state`` exports a supported contained MSv2 into a local immutable
 store and creates a fresh runnable MSv2 from it later. It is separate from
 the skip cache and Tier 1 snapshots. Recipes and workers cannot consume
 state IDs in v1; automatic capacity tiers, GC and lossy states remain deferred.
@@ -10,11 +10,11 @@ Ordinary imports, help and metadata listing keep optional libraries unloaded.
 
 .. code-block:: console
 
-    $ ninja state --store /data/states export /data/source.ms --block-rows 128
-    $ ninja state --store /data/states list --json
-    $ ninja state --store /data/states verify 'msutils-logical-hash/v1:<digest>'
-    $ ninja state --store /data/states materialize 'msutils-logical-hash/v1:<digest>' /data/new.ms
-    $ ninja state --store /data/states recover --destination /data/new.ms
+    $ stimela-ninja state --store /data/states export /data/source.ms --block-rows 128
+    $ stimela-ninja state --store /data/states list --json
+    $ stimela-ninja state --store /data/states verify 'msutils-logical-hash/v1:<digest>'
+    $ stimela-ninja state --store /data/states materialize 'msutils-logical-hash/v1:<digest>' /data/new.ms
+    $ stimela-ninja state --store /data/states recover --destination /data/new.ms
 
 All commands accept ``--json``. ``verify`` and ``materialize`` accept
 ``--representation sha256:<digest>``; otherwise the lexically first committed

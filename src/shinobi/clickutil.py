@@ -3,7 +3,7 @@ runtime.
 
 Not tied to `Cab`/`Recipe`/`Scope`: `build_options` only needs
 `model.model_fields`, so it works for any pydantic `BaseModel` -- e.g.
-`ninja run <target>` uses it for a Cab/Recipe/StepRef's `inputs_model`
+`stimela-ninja run <target>` uses it for a Cab/Recipe/StepRef's `inputs_model`
 (see `shinobi.cli`), and a downstream project's own CLI can reuse it the
 same way for an unrelated config schema's `inputs_model` (e.g.
 `shinobi.loaders.worker_schema.ConfigSchema`) instead of writing a second
@@ -594,8 +594,8 @@ def _complete_inputs(model: type[BaseModel], values: dict[str, Any], prefix: str
 # ---------------------------------------------------------------------------
 #
 # A CLI whose subcommands are expensive to *create* -- not to run -- pays that
-# cost on every invocation, including ones that never touch them. `ninja
-# status` should not build `ninja run`'s target options; caracal's `run
+# cost on every invocation, including ones that never touch them. `stimela-ninja
+# status` should not build `stimela-ninja run`'s target options; caracal's `run
 # --remote-status` reads a JSON handle and makes one ssh call, and was paying
 # ~3s to import 19 worker schemas and their cab libraries first.
 #

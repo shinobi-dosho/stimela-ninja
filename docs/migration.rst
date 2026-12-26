@@ -245,7 +245,7 @@ naming the same file independently.
 This wiring records in-place mutations as dependencies in the graph:
 
 * the scheduler orders the segments using their dependency edges;
-* ``ninja run --dryrun`` shows the chain;
+* ``stimela-ninja run --dryrun`` shows the chain;
 * the cluster scheduler uses the same dependencies (:doc:`offloading`).
 
 The alternative -- every segment taking ``vis=recipe.inputs.ms`` and relying
@@ -285,7 +285,7 @@ The mapping, item by item
    * - Worker ordering in the config file
      - Declaration order, plus real wiring edges (:doc:`concepts/recipes`)
    * - Running the pipeline
-     - ``ninja run recipe.py:name`` (:doc:`cli`)
+     - ``stimela-ninja run recipe.py:name`` (:doc:`cli`)
 
 Keeping your schemas
 --------------------
@@ -313,3 +313,27 @@ What has no equivalent yet
   ``SlurmPlacement`` boundaries support bounded outer scatters with local
   branch DAGs; the legacy flat compiler still refuses scatter. See
   :doc:`offloading` for the supported declaration and execution limits.
+
+.. _migration-cli-rename:
+
+Migrating from ``ninja`` to ``stimela-ninja`` (pre-v1.0 CLI rename)
+-------------------------------------------------------------------
+
+Earlier beta releases installed the command-line entry point as ``ninja``.
+Before ``v1.0.0``, the installed executable was renamed to ``stimela-ninja``
+to match the distribution name and eliminate collisions with the widely
+installed ``ninja`` build system.
+
+* **No default ``ninja`` alias is installed.** Update shell scripts, Slurm
+  wrappers and documentation from ``ninja <subcommand> ...`` to
+  ``stimela-ninja <subcommand> ...``. All subcommands and options are
+  unchanged.
+* **Python imports are unchanged.** Code still imports ``shinobi``
+  (``from shinobi import Recipe``).
+* **Remote SSH launches.** ``stimela-ninja run --remote`` invokes
+  ``stimela-ninja run`` on the remote host and writes
+  ``stimela-ninja-run-<timestamp>-<id>.log`` / ``.exit`` files. Make sure
+  the remote environment has a matching ``stimela-ninja`` release installed.
+  Existing handles written by older releases (including ``ninja-run-*.log``
+  files) remain readable by ``stimela-ninja status``, ``stimela-ninja runs``,
+  ``stimela-ninja logs``, and ``stimela-ninja cancel``.

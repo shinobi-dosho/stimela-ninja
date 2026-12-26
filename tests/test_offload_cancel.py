@@ -736,7 +736,7 @@ def test_a_run_launched_without_cancel_support_is_refused(no_ssh):
 
 
 def test_a_run_launched_by_a_newer_ninja_is_refused(no_ssh):
-    with pytest.raises(BackendError, match="newer ninja.*Nothing was signalled"):
+    with pytest.raises(BackendError, match="newer stimela-ninja.*Nothing was signalled"):
         cancel_ssh(_handle(2, wrapper_version=WRAPPER_VERSION + 1), launch_id=ID)
 
 
@@ -759,7 +759,7 @@ def test_only_remote_launches_can_be_cancelled(no_ssh, monkeypatch, engine, hint
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("a process was started"))
     for extra in ({}, {"mixed": True}):
         launch = Launch(name="pipe", handle_path=Path("h"), engine=engine, handle={"engine": engine, "jobs": {"a": "1"}, **extra}, launch_id=ID)
-        with pytest.raises(BackendError, match=f"only `ninja run --remote` launches.*{hint}.*") as caught:
+        with pytest.raises(BackendError, match=f"only `stimela-ninja run --remote` launches.*{hint}.*") as caught:
             tracking.cancel(launch)
         assert "Nothing was signalled" in str(caught.value)
 
@@ -772,7 +772,7 @@ def test_a_handle_without_a_usable_launch_id_is_refused(no_ssh, tmp_path):
         path.write_text(text)
     with pytest.raises(BackendError, match="records no launch id.*Nothing was signalled"):
         tracking.cancel(tracking.find("my.run", tmp_path, unique=True))
-    with pytest.raises(BackendError, match=f"records launch id '{ID}'.*copied or moved.*use the launch id from `ninja runs`.*Nothing was signalled"):
+    with pytest.raises(BackendError, match=f"records launch id '{ID}'.*copied or moved.*use the launch id from `stimela-ninja runs`.*Nothing was signalled"):
         tracking.cancel(tracking.find(str(copied), unique=True))
 
 
@@ -818,7 +818,7 @@ def test_no_usable_answer_leaves_open_whether_the_run_was_signalled(monkeypatch,
     assert "no usable answer from host" in message
     assert "client_loop: send disconnect: Broken pipe" in message
     assert "may or may not have been signalled" in message
-    assert "`ninja status` shows what became of it" in message
+    assert "`stimela-ninja status` shows what became of it" in message
     assert "nothing was signalled" not in message.lower() and "reach" not in message
 
 

@@ -2,7 +2,7 @@
 
 This standalone loader example uses vendored cult-cargo and Stimela classic
 schemas, plus hand-declared Breizorro and CubiCal cabs. The WSClean output is
-a stub, so use ``ninja run examples/ninja_selfcal.py:selfcal --dryrun``.
+a stub, so use ``stimela-ninja run examples/ninja_selfcal.py:selfcal --dryrun``.
 """
 
 from __future__ import annotations

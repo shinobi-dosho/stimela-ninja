@@ -116,7 +116,7 @@ Documentation = "https://stimela-ninja.readthedocs.io"
 Issues = "https://github.com/shinobi-dosho/stimela-ninja/issues"
 
 [project.scripts]
-ninja = "shinobi.cli:main"
+stimela-ninja = "shinobi.cli:main"
 
 # Development tracks dosho's main branch: shinobi and dosho change together,
 # and catalogue fixes land there before a release. uv.lock pins the commit,

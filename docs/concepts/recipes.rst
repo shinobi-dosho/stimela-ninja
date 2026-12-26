@@ -3,7 +3,7 @@ Recipes
 
 A :class:`~shinobi.Recipe` composes steps into a pipeline. It is itself a
 scope, so a recipe can be a step of a larger recipe, and any recipe is a valid
-``ninja run`` target.
+``stimela-ninja run`` target.
 
 There are two ways to express the data flow between steps. Both are ordinary
 Python and produce the same wired recipe.
@@ -215,7 +215,7 @@ The rules are deliberately few:
   reading as free. Backends do not turn it into a limit flag: capping a process
   at "the whole machine" is not a cap.
 
-``ninja run --dryrun`` shows declared footprints below each step's name, so you can
+``stimela-ninja run --dryrun`` shows declared footprints below each step's name, so you can
 see before running which branches will actually overlap.
 
 Declaration is not enforcement -- locally
@@ -381,7 +381,7 @@ Rules:
 The legacy flat compiler can offload a loop as a plain dependency chain, with the
 convergence test as a guard at the top of each job's script. The exception is a
 body that names its outputs per cycle (via ``index_input`` and an ``implicit``
-template): those paths cannot be known at compile time, so ``ninja compile``
+template): those paths cannot be known at compile time, so ``stimela-ninja compile``
 rejects the recipe rather than emitting a path no job will write. Such a loop
 still runs locally.
 
@@ -442,9 +442,9 @@ running. Nested paths are relative to the recipe being invoked:
 
 .. code-block:: console
 
-   $ ninja run pipeline.py:recipe --overwrite step.child
+   $ stimela-ninja run pipeline.py:recipe --overwrite step.child
 
-This uses the same cache-and-snapshot invalidation as ``ninja cache invalidate``.
+This uses the same cache-and-snapshot invalidation as ``stimela-ninja cache invalidate``.
 It follows wiring and ``after`` dependencies across recipe boundaries, while
 keeping unrelated siblings cached. Selecting a recipe (``--overwrite step``)
 selects its whole branch; selecting a scatter selects all its slices. Repeat
@@ -477,7 +477,7 @@ receives one Pydantic model instance and returns a complete ``Recipe``:
         return declare_graph(settings)  # ordinary trusted Python
 
 ``Settings`` and ``declare_graph`` are application code. Each ``Settings``
-field with a flag form is a ``ninja run`` option, and YAML input files given
+field with a flag form is a ``stimela-ninja run`` option, and YAML input files given
 after the target supply any field, including dict-valued ones (see
 :doc:`/cli`). The CLI merges those files under the
 typed options and the model validates the result; nothing in them is

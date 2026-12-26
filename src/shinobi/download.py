@@ -109,7 +109,7 @@ def download_cultcargo(
             raise RuntimeError(
                 "This Python's tarfile module lacks the extraction filter needed to safely "
                 "extract untrusted archives (needs Python >=3.12, or a patched >=3.10.12/"
-                ">=3.11.4). Upgrade Python to use 'ninja download'."
+                ">=3.11.4). Upgrade Python to use 'stimela-ninja download'."
             )
 
         try:

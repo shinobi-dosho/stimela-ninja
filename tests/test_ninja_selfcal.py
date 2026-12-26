@@ -14,7 +14,7 @@ the simulation example -- not this one -- exercises dispatch). These tests
 therefore assert what the two documented commands actually do:
 
     python examples/ninja_selfcal.py            # renders the DAG
-    ninja run examples/ninja_selfcal.py:selfcal --dryrun
+    stimela-ninja run examples/ninja_selfcal.py:selfcal --dryrun
 """
 
 import importlib.util
@@ -32,7 +32,7 @@ def load_example():
     # Register in sys.modules *before* exec_module -- the example uses
     # `from __future__ import annotations`, so pydantic resolves field type
     # annotations lazily against `sys.modules[__module__]` (mirroring what
-    # shinobi.cli._resolve_target does for a real `ninja run`).
+    # shinobi.cli._resolve_target does for a real `stimela-ninja run`).
     spec = importlib.util.spec_from_file_location("ninja_selfcal", EXAMPLE)
     mod = importlib.util.module_from_spec(spec)
     sys.modules["ninja_selfcal"] = mod

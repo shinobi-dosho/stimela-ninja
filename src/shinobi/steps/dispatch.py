@@ -202,7 +202,7 @@ def _strict_mutation_cache_issues(scope: Scope, cache: bool | None, recipe_cache
     step's cache key (`shinobi.snapshots`). Caching is therefore turned on
     automatically for a strict writer -- whatever the configured default --
     and only an *explicit* ``cache=False`` refuses: the call argument
-    (``ninja run --no-cache``), the writer's own ``Scope.cache`` or an
+    (``stimela-ninja run --no-cache``), the writer's own ``Scope.cache`` or an
     enclosing recipe's, with the same precedence as `_dispatch`. Snapshots
     must not be ``off``, which is an explicit escape hatch rather than a
     default. Every writer must also share the workflow's cache directory:
@@ -735,7 +735,7 @@ class ExecContext:
         self._recipe_backend = recipe_backend
         self._config = config
         self._cache_enabled = cache_enabled
-        # An explicit call-level `cache=False` (`ninja run --no-cache`) is
+        # An explicit call-level `cache=False` (`stimela-ninja run --no-cache`) is
         # authoritative for the whole tree, over every step's own setting.
         self._cache_forced_off = cache_forced_off
         self._cache_dir = cache_dir
@@ -2052,7 +2052,7 @@ def _dispatch(
                 logger.warning("cache: %s", note)
         elif not alone:
             logger.warning(
-                "cache: not reconciling %s -- another shinobi process appears to be using it (or this filesystem does not support locking). Interrupted steps still recover on their own; run 'ninja cache check' when the other run has finished.",
+                "cache: not reconciling %s -- another shinobi process appears to be using it (or this filesystem does not support locking). Interrupted steps still recover on their own; run 'stimela-ninja cache check' when the other run has finished.",
                 cache_dir_value,
             )
 

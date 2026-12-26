@@ -2274,7 +2274,7 @@ def test_pointer_stays_with_a_held_lease_so_the_lease_can_be_found(tmp_path, mon
     assert inspect_workspace(Path(plan.ownership_workspace)).workflow_id == str(plan.workflow_id)
     state = probe(find(f"wf:{str(plan.workflow_id)[:8]}", tmp_path))
     assert state.state == UNKNOWN
-    assert f"ninja workspace release --workdir {plan.ownership_workspace} --workflow-id {plan.workflow_id} --force" in state.detail
+    assert f"stimela-ninja workspace release --workdir {plan.ownership_workspace} --workflow-id {plan.workflow_id} --force" in state.detail
 
 
 def test_pointer_stays_once_an_sbatch_was_attempted(tmp_path, monkeypatch):
@@ -2492,7 +2492,7 @@ def test_an_interrupted_submitter_leaves_an_incomplete_unknown_submission(tmp_pa
     assert state.state == UNKNOWN
     assert "incomplete submission: 1 of 2" in state.detail
     assert "may still be submitting" in state.detail
-    assert f"ninja workspace release --workdir {plan.ownership_workspace} --workflow-id {plan.workflow_id} --force" in state.detail
+    assert f"stimela-ninja workspace release --workdir {plan.ownership_workspace} --workflow-id {plan.workflow_id} --force" in state.detail
 
 
 def test_a_submission_from_before_pointers_resolves_by_path(tmp_path, monkeypatch):

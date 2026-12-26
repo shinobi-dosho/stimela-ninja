@@ -27,7 +27,7 @@ assignees: ""
 
 ## Environment
 
-- stimela-ninja version (`ninja version`):
+- stimela-ninja version (`stimela-ninja version`):
 - Python version:
 - Backend (native / docker / podman / apptainer / slurm):
 - OS:

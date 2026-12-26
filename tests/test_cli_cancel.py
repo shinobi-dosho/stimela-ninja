@@ -138,7 +138,7 @@ def test_cancel_refuses_a_copied_handle(host, tmp_path):
     copied.write_bytes(_publish(tmp_path).read_bytes())
     result = _cancel(tmp_path, str(copied))
     assert result.exit_code == 1
-    assert f"records launch id '{FIRST}'" in result.output and "use the launch id from `ninja runs`" in result.output
+    assert f"records launch id '{FIRST}'" in result.output and "use the launch id from `stimela-ninja runs`" in result.output
     assert host.commands == []
 
 
@@ -146,7 +146,7 @@ def test_cancel_refuses_a_slurm_launch(host, tmp_path):
     tracking.publish_handle(tmp_path, {"engine": "slurm", "name": "pipe", "launch_id": FIRST, "jobs": {"a": "1"}})
     result = _cancel(tmp_path, "pipe")
     assert result.exit_code == 1
-    assert "only `ninja run --remote` launches can be cancelled" in result.output and "scancel" in result.output
+    assert "only `stimela-ninja run --remote` launches can be cancelled" in result.output and "scancel" in result.output
     assert host.commands == []
 
 
@@ -161,10 +161,15 @@ def test_cancel_refuses_a_slurm_launch(host, tmp_path):
             "STOPPED 143",
             [],
             0,
-            "stopped {what}: exit 143. Either ninja had not started yet, or its launcher does not handle SIGTERM and may have left steps running; `ninja logs {same}`",
+            "stopped {what}: exit 143. Either stimela-ninja had not started yet, or its launcher does not handle SIGTERM and may have left steps running; `stimela-ninja logs {same}`",
         ),
         ("STOPPED 0", [], 0, "{what} exited 0 after it was signalled\n"),
-        ("STOPPED 1", [], 1, "Error: {what} ended with exit 1 after it was signalled, not as an interrupted run does; a step may still be running. Read `ninja logs {same}`"),
+        (
+            "STOPPED 1",
+            [],
+            1,
+            "Error: {what} ended with exit 1 after it was signalled, not as an interrupted run does; a step may still be running. Read `stimela-ninja logs {same}`",
+        ),
         ("STOPPED 137", [], 1, "Error: {what} ended with exit 137 after it was signalled"),
         ("FINISHED 0", [], 0, "{what} had already finished (exit 0); nothing to cancel"),
         ("FINISHED 1", [], 0, "{what} had already finished (exit 1); nothing to cancel"),
@@ -173,7 +178,7 @@ def test_cancel_refuses_a_slurm_launch(host, tmp_path):
             "REQUESTED",
             ["--wait", "5"],
             1,
-            "Error: asked {what} to stop, but it had recorded no exit status after 5 s: it may still be stopping, or may have missed the signal. Check `ninja status {same}`. Cancelling again repeats the signal",
+            "Error: asked {what} to stop, but it had recorded no exit status after 5 s: it may still be stopping, or may have missed the signal. Check `stimela-ninja status {same}`. Cancelling again repeats the signal",
         ),
         ("GONE", [], 1, "Error: not cancelled on cluster: no process 4242 was found there"),
     ],
@@ -197,9 +202,9 @@ def test_cancel_suggests_commands_that_find_the_same_launch(host, tmp_path, monk
         ([str(handle)], f"'{handle}'"),
         ([str(handle.parent.relative_to(tmp_path))], f"'a b/.shinobi/{FIRST}'"),
     ):
-        assert f"Read `ninja logs {same}`" in CliRunner().invoke(main, ["cancel", *args]).output
+        assert f"Read `stimela-ninja logs {same}`" in CliRunner().invoke(main, ["cancel", *args]).output
     monkeypatch.chdir(base)
-    assert f"Read `ninja logs {FIRST}`" in CliRunner().invoke(main, ["cancel", NAME]).output
+    assert f"Read `stimela-ninja logs {FIRST}`" in CliRunner().invoke(main, ["cancel", NAME]).output
 
 
 def test_cancel_passes_the_wait_to_the_host(host, tmp_path):
@@ -223,7 +228,7 @@ def test_cancel_does_not_claim_to_know_what_a_lost_connection_did(host, tmp_path
     assert result.exit_code == 1
     assert "Connection to cluster closed by remote host." in result.output
     assert "may or may not have been signalled" in result.output
-    assert "`ninja status` shows what became of it" in result.output
+    assert "`stimela-ninja status` shows what became of it" in result.output
 
 
 def test_interrupting_a_cancel_says_what_is_not_known(monkeypatch, tmp_path):
@@ -237,7 +242,7 @@ def test_interrupting_a_cancel_says_what_is_not_known(monkeypatch, tmp_path):
     assert result.exit_code == 130
     assert (
         result.output
-        == f"interrupted while cancelling {NAME} ({FIRST}) on cluster; the run may or may not have been signalled. Check it with `ninja status {FIRST} --workdir {tmp_path}`\n"
+        == f"interrupted while cancelling {NAME} ({FIRST}) on cluster; the run may or may not have been signalled. Check it with `stimela-ninja status {FIRST} --workdir {tmp_path}`\n"
     )
 
 
