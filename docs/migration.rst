@@ -331,9 +331,15 @@ installed ``ninja`` build system.
 * **Python imports are unchanged.** Code still imports ``shinobi``
   (``from shinobi import Recipe``).
 * **Remote SSH launches.** ``stimela-ninja run --remote`` invokes
-  ``stimela-ninja run`` on the remote host and writes
-  ``stimela-ninja-run-<timestamp>-<id>.log`` / ``.exit`` files. Make sure
-  the remote environment has a matching ``stimela-ninja`` release installed.
+  ``stimela-ninja run`` on the remote host, checks that the launcher resolves
+  before detaching, and writes ``stimela-ninja-run-<timestamp>-<id>.log`` /
+  ``.exit`` files. Make sure the remote environment has a matching
+  ``stimela-ninja`` release installed; when running a pre-release source build
+  before ``v1.0.0`` is published, provision an explicit matching wheel or
+  source reference via ``--venv sync --venv-package 'stimela-ninja @ git+https://github.com/shinobi-dosho/stimela-ninja.git@<ref>'``.
   Existing handles written by older releases (including ``ninja-run-*.log``
   files) remain readable by ``stimela-ninja status``, ``stimela-ninja runs``,
-  ``stimela-ninja logs``, and ``stimela-ninja cancel``.
+  and ``stimela-ninja logs``. Cancellation via ``stimela-ninja cancel``
+  requires a handle with a verifiable ``launch_id`` and a supported
+  ``wrapper_version``; handles produced by ``0.2.0b1`` lack a launch ID and
+  are refused with instructions to stop the process on the host.

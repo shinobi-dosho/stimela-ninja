@@ -54,7 +54,7 @@ The annotation describes the Measurement Set format and its versioned profile;
 
 .. code-block:: console
 
-   pip install "stimela-ninja[ms]>=0.2.0b1"
+   pip install "stimela-ninja[ms] @ git+https://github.com/shinobi-dosho/stimela-ninja.git"
 
 A run with a strict MSv2 contract needs the extra wherever datasets are
 observed, even when no step reads an existing dataset, because every dataset

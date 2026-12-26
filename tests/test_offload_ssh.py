@@ -318,7 +318,9 @@ def test_launch_remote_wraps_the_run_so_it_can_be_cancelled(monkeypatch):
     monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", fake_run)
     handle = launch_remote(RemoteSpec("host", "/p"), "recipe.py:tool", ["--text", "hi"], venv="off")
 
-    *detach, wrapped = shlex.split(shlex.split(commands[0])[2])[:7]
+    tokens = shlex.split(shlex.split(commands[0])[2])
+    start = tokens.index("setsid")
+    *detach, wrapped = tokens[start : start + 7]
     assert detach == ["setsid", "env", "-u", "POSIXLY_CORRECT", "bash", "-c"]
     assert wrapped == (
         f": shinobi-launch={handle.launch_id}; shinobi_signalled=; "
@@ -400,7 +402,8 @@ def test_launch_remote_quotes_env_values(monkeypatch):
     # <inner>` and `setsid env ... bash -c <wrapped>` -- so unwrap them the way the
     # remote shells will, rather than matching the doubly-escaped text.
     inner = shlex.split(captured["args"][-1])[2]
-    wrapped = shlex.split(inner)[6]
+    tokens = shlex.split(inner)
+    wrapped = tokens[tokens.index("setsid") + 6]
     assert "export EVIL='x; rm -rf /'" in wrapped  # one word, not a command separator
 
 
@@ -1051,3 +1054,75 @@ def test_a_remote_that_reports_no_cwd_keeps_todays_behaviour(fake_remote, lock_s
     fake_remote(cwd="", sentinel="")
     resolved = resolve_remote_venv(RemoteSpec("host", "rel/p"), "sync", lock_source)
     assert resolved.path.startswith("rel/p/")
+
+
+def _make_fake_venv(venv_dir, *, executables: dict[str, str]) -> None:
+    bin_dir = venv_dir / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "activate").write_text(f'export PATH={shlex.quote(str(bin_dir))}:"$PATH"\n')
+    for name, script in executables.items():
+        exe = bin_dir / name
+        exe.write_text(script)
+        exe.chmod(0o755)
+
+
+def test_launch_remote_fails_before_detaching_when_launcher_missing_in_venv(tmp_path, monkeypatch):
+    """A remote venv with only the legacy `ninja` entry point (e.g. 0.2.0b1)
+    must fail synchronously before detaching instead of returning a handle
+    whose wrapper later exits 127."""
+    import subprocess as real_subprocess
+
+    real_run = real_subprocess.run
+    remote_dir = tmp_path / "remote"
+    _make_fake_venv(remote_dir / "venv", executables={"ninja": "#!/bin/sh\nexit 0\n"})
+
+    def run_locally(args, **kwargs):
+        assert args[:3] == ["ssh", "--", "host"]
+        # Strip `bash -lc` login flag so host login profiles cannot leak another PATH.
+        inner = shlex.split(args[-1])[2]
+        return real_run(
+            ["bash", "-c", inner],
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
+        )
+
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", run_locally)
+    with pytest.raises(BackendError, match="launcher 'stimela-ninja' not found"):
+        launch_remote(RemoteSpec("host", str(remote_dir)), "recipe.py:tool", [], venv="use")
+
+    assert list(remote_dir.glob("*.log")) == []
+    assert list(remote_dir.glob("*.exit")) == []
+
+
+def test_launch_remote_detaches_when_launcher_exists_in_venv(tmp_path, monkeypatch):
+    """When the venv provides `stimela-ninja`, the preflight check passes and
+    the detached wrapper runs it and records the exit status."""
+    import subprocess as real_subprocess
+    import time
+
+    real_run = real_subprocess.run
+    remote_dir = tmp_path / "remote"
+    _make_fake_venv(remote_dir / "venv", executables={"stimela-ninja": '#!/bin/sh\necho "ran:$*"\n'})
+
+    def run_locally(args, **kwargs):
+        assert args[:3] == ["ssh", "--", "host"]
+        inner = shlex.split(args[-1])[2]
+        return real_run(
+            ["bash", "-c", inner],
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
+        )
+
+    monkeypatch.setattr("shinobi.offload.ssh.subprocess.run", run_locally)
+    handle = launch_remote(RemoteSpec("host", str(remote_dir)), "recipe.py:tool", ["--flag"], venv="use")
+    assert handle.pid.isdigit()
+
+    exit_file = remote_dir / handle.exit_file
+    deadline = time.monotonic() + 5.0
+    while not exit_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert exit_file.exists(), "detached wrapper did not write exit file"
+    assert exit_file.read_text().strip() == f"0 {handle.launch_id}"
+    assert "ran:run recipe.py:tool --flag" in (remote_dir / handle.log_file).read_text()

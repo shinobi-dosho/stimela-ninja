@@ -15,11 +15,12 @@ its Python packages separate from your other projects:
 
     $ python3 -m venv .venv
     $ source .venv/bin/activate
-    $ pip install "stimela-ninja>=0.2.0b1"
+    $ pip install "git+https://github.com/shinobi-dosho/stimela-ninja.git"
 
 If you already have a Python environment for this work, activate it and run
-just the last command. The examples in these docs use Shinobi 0.2.0b1
-and Dosho 0.2.0b2 or newer.
+just the last command. Until ``v1.0.0`` is published on PyPI, install from
+source (or a locally built wheel): the earlier ``0.2.0b1`` beta on PyPI
+installed only ``ninja`` and does not provide the ``stimela-ninja`` command.
 
 The installation includes the ``stimela-ninja`` command, the ``shinobi`` Python
 package, and Dosho's ready-made tool definitions. Python dependencies are
@@ -71,19 +72,19 @@ checks. For Measurement Sets:
 
 .. code-block:: console
 
-    $ pip install "stimela-ninja[ms]>=0.2.0b1"
+    $ pip install "stimela-ninja[ms] @ git+https://github.com/shinobi-dosho/stimela-ninja.git"
 
 For FITS images and tables:
 
 .. code-block:: console
 
-    $ pip install "stimela-ninja[fits]>=0.2.0b1"
+    $ pip install "stimela-ninja[fits] @ git+https://github.com/shinobi-dosho/stimela-ninja.git"
 
 For both:
 
 .. code-block:: console
 
-    $ pip install "stimela-ninja[ms,fits]>=0.2.0b1"
+    $ pip install "stimela-ninja[ms,fits] @ git+https://github.com/shinobi-dosho/stimela-ninja.git"
 
 The imaging and masking quickstart needs ``fits``. Recipes using strict
 Measurement Set definitions from Dosho may need both extras.

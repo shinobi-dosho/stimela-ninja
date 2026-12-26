@@ -976,6 +976,15 @@ Two things specific to clusters:
 * **Provisioning executes build backends** for any source distribution
   involved, under your account. That is a real difference from a container
   image, which executes nothing when it is pulled.
+* **Pre-release source builds:** When running an unpublished development
+  version (such as ``1.0.0.dev0``) without a project lockfile, default
+  ``--venv sync`` cannot resolve ``stimela-ninja==<dev-version>`` from PyPI.
+  Supply an explicit matching wheel or source reference with
+  ``--venv-package`` (for example,
+  ``--venv-package 'stimela-ninja @ git+https://github.com/shinobi-dosho/stimela-ninja.git@<ref>'``
+  or a remote wheel path). ``launch_remote`` verifies that the launcher
+  executable resolves in the target environment before detaching or writing a
+  handle.
 
 ``stimela-ninja compile`` has no equivalent: its jobs run whatever ``sbatch`` finds on
 the node, so a container runtime (``--container-runtime``) is the reproducible

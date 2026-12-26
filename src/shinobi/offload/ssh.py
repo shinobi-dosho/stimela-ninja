@@ -818,6 +818,14 @@ def launch_remote(
             raise ValueError(f"{name!r} is not a valid environment variable name -- it is emitted into an `export`, so anything else would be shell syntax rather than a setting")
         env_snippet += f"export {name}={shlex.quote(value)}; "
 
+    missing_launcher = f"launcher {launcher[0]!r} not found in remote environment"
+    preflight = (
+        f"(cd {shlex.quote(remote.path)} || exit 1; "
+        f"{venv_snippet}{env_snippet}"
+        f"type -P -- {shlex.quote(launcher[0])} >/dev/null 2>&1 || "
+        f"{{ printf '%s\\n' {shlex.quote(missing_launcher)} >&2; exit 127; }}) >/dev/null || exit $?; "
+    )
+
     inner = f"cd {shlex.quote(remote.path)}; {venv_snippet}{env_snippet}exec -- {shlex.join(launcher)} {shlex.quote(remote_target)} {shlex.join(argv)}"
     # The listener before the trap: `cancel_command` takes the trap as the sign
     # that the pipe is there. The launcher must not inherit the pipe, or
@@ -828,7 +836,7 @@ def launch_remote(
     )
     # POSIX mode before bash 5.1 has no `>(...)`, and the wrapper would not even
     # parse. `env` execs bash, so the pid and argv are what they were.
-    remote_cmd = f"setsid env -u POSIXLY_CORRECT bash -c {shlex.quote(wrapped)} </dev/null >{shlex.quote(log_path)} 2>&1 & echo $!"
+    remote_cmd = f"{preflight}setsid env -u POSIXLY_CORRECT bash -c {shlex.quote(wrapped)} </dev/null >{shlex.quote(log_path)} 2>&1 & echo $!"
 
     proc = _ssh(remote.host, remote_cmd)
     if proc.returncode != 0:
